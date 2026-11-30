@@ -1,0 +1,328 @@
+// Update 219: the derived `clone` of types that link to one another, copied
+// by the runtime in one loop (`cb_clone_walk`, impl/cbrt/src/rt_refs.c).
+//
+// `front/derive.cb` gives such a type `N` two functions beside its `clone`:
+// `N::clone$now(self)`, whether the copy leaves its calls for the loop, and
+// `N::clone$walk(self)`, the copy made by the loop. Their bodies are written
+// here, as `std`'s native bodies are (`natives::lower_native`):
+//   N::clone$now    return cb_clone_now();        the thread's stack is deep
+//   N::clone$walk   cb_clone_walk(&out, self, N's type id); out is the result
+// and the runtime is told, in a table the program registers before it
+// starts (`cb_clone_rows`, written with the type descriptors), what each
+// type the copy reaches is: a `Box`, a `Vec`, a `HashMap`, or a type with a
+// `clone` of its own, which the loop calls through an instance of `std`'s
+// `clone_into` (lowered as any function). A struct or an enum with a derived
+// `clone` has no row: the loop copies it by its descriptor, field by field.
+//
+// A type whose values the loop cannot copy keeps the bodies `derive.cb`
+// wrote (`false`, `N::clone(self)`): one holding a type this file has no
+// rule for.
+
+import std;
+import ast;
+import state;
+import layout;
+import typeops;
+
+// What `walkable` found below a type.
+const u8 WALK_NO = 0;
+const u8 WALK_YES = 1;
+
+// `name` is one of the two helpers of a derived `clone`.
+export fn is_walk_helper(StringView name, ref<FnDecl, shared> f) : bool
+{
+    f.derived && (f.name == "clone$now" || f.name == "clone$walk") && Vec::len(&f.params) == 1
+}
+
+// The native body of `N::clone$now` or `N::clone$walk` at `targs`, where
+// the loop can copy `N<targs>`.
+export fn walk_helper_body(
+    ref<Gen, exclusive> g,
+    ref<String, shared> name,
+    ref<FnDecl, shared> f,
+    ref<Vec<Type>, shared> targs,
+    ref<String, shared> ret_c,
+) : Option<String>
+{
+    if (!is_walk_helper(name, f))
+    {
+        return None;
+    }
+    HashMap<String, Type> subst = subst_of(&f.type_params, targs);
+    Type t = match (&f.params[0].ty)
+    {
+        Type::TRef(m) : apply(&Box::get(m).inner, &subst),
+        _             : return None,
+    };
+    u8 how = walkable(g, &t);
+    if (how == WALK_NO)
+    {
+        return None;
+    }
+    if (f.name == "clone$now")
+    {
+        return Some("    return cb_clone_now();\n");
+    }
+    u32 tid = type_id(g, &t);
+    String b = String::new();
+    String::append(&mut b, "    cb_frame_push();\n");
+    String::appendf(&mut b, "    %s out;\n", ret_c);
+    String::appendf(&mut b, "    cb_clone_walk(&out, p_self.p, %vu);\n", tid);
+    // The copy bound, moved out and sent as a body's result is
+    // (`native_vec::send_out`).
+    String::appendf(&mut b, "    uint64_t oo = cb_new(&out, %vu, CB_NOLOC, 0);\n", tid);
+    String::append(&mut b, "    uint64_t root = cb_bind(oo);\n");
+    String::append(&mut b, "    uint64_t ot = cb_take(root, CB_NOLOC, 0);\n");
+    String::appendf(&mut b, "    %s res = out;\n", ret_c);
+    String::append(&mut b, "    cb_move_to(ot, &res);\n");
+    String::append(&mut b, "    cb_send(ot);\n");
+    String::append(&mut b, "    cb_frame_pop();\n");
+    String::append(&mut b, "    return res;\n");
+    Some(b)
+}
+
+// `std::clone_into<T>` in a decided program: the copy written to the
+// cells as its bytes, with no object over them, as the loop's own copies
+// are there (`cw_bare` in impl/cbrt/src/rt_refs.c; where the run keeps a
+// record, the loop gives the value its object, `cw_object`). `std`'s body
+// would put one over the cells (`[Rawptr-Move-In]`), and a program that can
+// do so loses `CB_QUIET_CELLS` for the whole run (`gen::quiet_cells`).
+// Elsewhere `std`'s body, lowered as any function.
+export fn clone_into_body(ref<Gen, exclusive> g, ref<String, shared> name, ref<Vec<Type>, shared> targs) : Option<String>
+{
+    if (!g.decided || *name != "std::clone_into" || Vec::len(targs) != 1)
+    {
+        return None;
+    }
+    ref<Type, shared> t = &targs[0];
+    ref<NamedTy, shared> n = match (named_of(t))
+    {
+        Some(n) : n,
+        None    : return None,
+    };
+    String key = sprintf("%s::clone", &n.name);
+    if (Option::is_none(&HashMap::get(&g.prog.table.fns, &key)))
+    {
+        return None;
+    }
+    String c = request_fn(g, &key, clone(&n.args));
+    String ct = ctype(g, t);
+    Some(sprintf("    *((%s *)p_dst) = %s(p_src);\n", &ct, &c))
+}
+
+// Whether the loop can copy a value of `t`: every type the copy reaches is
+// looked at once for each root that does not already have its answer (a
+// root reached from another gives its own), and its row is written the
+// first time (`clone_rows`).
+fn walkable(ref<Gen, exclusive> g, ref<Type, shared> t) : u8
+{
+    String key = type_code(t);
+    match (HashMap::get(&g.clone_roots, &key))
+    {
+        Some(how) : return *how,
+        None      : {},
+    }
+    HashSet<String> seen = HashSet::new();
+    Vec<Type> todo = Vec::new();
+    _ = HashSet::insert(&mut seen, String::clone(&key));
+    Vec::push(&mut todo, clone(t));
+    u8 how = WALK_YES;
+    while (how != WALK_NO)
+    {
+        Type x = match (Vec::pop(&mut todo))
+        {
+            Some(x) : x,
+            None    : break,
+        };
+        Vec<Type> parts = Vec::new();
+        if (walk_parts(g, &x, &mut parts) == WALK_NO)
+        {
+            how = WALK_NO;
+        }
+        foreach (p in &parts)
+        {
+            String code = type_code(p);
+            match (HashMap::get(&g.clone_roots, &code))
+            {
+                Some(known) :
+                {
+                    if (*known == WALK_NO)
+                    {
+                        how = WALK_NO;
+                    }
+                    continue;
+                },
+                None        : {},
+            }
+            if (HashSet::insert(&mut seen, code))
+            {
+                Vec::push(&mut todo, clone(p));
+            }
+        }
+    }
+    _ = HashMap::insert(&mut g.clone_roots, key, how);
+    how
+}
+
+fn named_of(ref<Type, shared> t) : Option<ref<NamedTy, shared>>
+{
+    match (t)
+    {
+        Type::TNamed(b) : Some(Box::get(b)),
+        _               : None,
+    }
+}
+
+// One row of the program's table (cbrt.h's `cb_clone_row`), once for a type.
+fn add_row(ref<Gen, exclusive> g, ref<Type, shared> t, u8 kind, u32 part, u64 align, StringView call)
+{
+    String code = type_code(t);
+    if (!HashSet::insert(&mut g.clone_rowed, code))
+    {
+        return;
+    }
+    u32 tid = type_id(g, t);
+    Vec::push(&mut g.clone_rows, sprintf("    { %vu, %vu, %vu, %vu, %v },\n", tid, kind, part, align, call));
+}
+
+// The types a copy of `t` goes on to (`out`), and what `t` itself is to the
+// loop; its row written where it has one.
+fn walk_parts(ref<Gen, exclusive> g, ref<Type, shared> t, ref<Vec<Type>, exclusive> out) : u8
+{
+    // Its descriptor is the loop's account of it, whatever it is.
+    _ = type_id(g, t);
+    if (!is_resource(g, t))
+    {
+        // Copied as its bytes: a read (spec/12 `[T-Clone]`); the runtime
+        // copies the holds of the references it has where a record of them
+        // is kept.
+        return WALK_YES;
+    }
+    ref<NamedTy, shared> n = match (named_of(t))
+    {
+        Some(n) : n,
+        None    : return WALK_NO,
+    };
+    if ((n.name == "std::Box" || n.name == "std::Vec") && Vec::len(&n.args) == 1)
+    {
+        ref<Type, shared> part = &n.args[0];
+        u8 kind = if (n.name == "std::Box") { 2 } else { 3 };
+        u32 pid = type_id(g, part);
+        add_row(g, t, kind, pid, size_align(g, part).align, "0");
+        Vec::push(out, clone(part));
+        return WALK_YES;
+    }
+    if (n.name == "std::HashMap" && Vec::len(&n.args) == 2)
+    {
+        // Its entries' type, as `std` declares the map's first field
+        // (`Vec<HashEntry<K, V>>`).
+        Option<Type> entry = None;
+        match (HashMap::get(&g.prog.table.structs, &n.name))
+        {
+            Some(sd) :
+            {
+                if (Vec::len(&sd.fields) == 3)
+                {
+                    HashMap<String, Type> sub = subst_of(&sd.type_params, &n.args);
+                    Type ft = apply(&sd.fields[0].ty, &sub);
+                    match (named_of(&ft))
+                    {
+                        Some(v) :
+                        {
+                            if (v.name == "std::Vec" && Vec::len(&v.args) == 1)
+                            {
+                                entry = Some(clone(&v.args[0]));
+                            }
+                        },
+                        None    : {},
+                    }
+                }
+            },
+            None     : {},
+        }
+        Type e = match (entry)
+        {
+            Some(e) : e,
+            None    : return WALK_NO,
+        };
+        u32 eid = type_id(g, &e);
+        add_row(g, t, 4, eid, size_align(g, &e).align, "0");
+        Vec::push(out, e);
+        return WALK_YES;
+    }
+    // A struct or an enum: by its fields where its `clone` is derived (and
+    // `HashSet`'s, which copies its one field, a map), else its own `clone`,
+    // called.
+    String ckey = sprintf("%s::clone", &n.name);
+    bool by_fields = n.name == "std::HashSet" || match (HashMap::get(&g.prog.table.fns, &ckey))
+    {
+        Some(f) : f.derived,
+        None    : return WALK_NO,
+    };
+    if (!by_fields)
+    {
+        Vec<Type> targs = Vec::new();
+        Vec::push(&mut targs, clone(t));
+        String c = request_fn(g, "std::clone_into", targs);
+        add_row(g, t, 1, 0, 0, &c);
+        return WALK_YES;
+    }
+    match (HashMap::get(&g.prog.table.structs, &n.name))
+    {
+        Some(sd) :
+        {
+            if (Option::is_some(&sd.bits))
+            {
+                return WALK_NO;
+            }
+            HashMap<String, Type> sub = subst_of(&sd.type_params, &n.args);
+            foreach (f in &sd.fields)
+            {
+                Vec::push(out, apply(&f.ty, &sub));
+            }
+            return WALK_YES;
+        },
+        None     : {},
+    }
+    match (HashMap::get(&g.prog.table.enums, &n.name))
+    {
+        Some(ed) :
+        {
+            HashMap<String, Type> sub = subst_of(&ed.type_params, &n.args);
+            foreach (v in &ed.variants)
+            {
+                match (&v.payload)
+                {
+                    Some(p) : Vec::push(out, apply(p, &sub)),
+                    None    : {},
+                }
+            }
+            return WALK_YES;
+        },
+        None     : {},
+    }
+    WALK_NO
+}
+
+// The table, after the type descriptors: its rows, and the constructor that
+// gives them to the runtime before the program starts.
+export fn clone_table(ref<Gen, shared> g) : String
+{
+    String out = String::new();
+    if (Vec::len(&g.clone_rows) == 0)
+    {
+        return out;
+    }
+    String::append(&mut out, "static const cb_clone_row cb_clone_rows[] = {\n");
+    foreach (r in &g.clone_rows)
+    {
+        String::append(&mut out, r);
+    }
+    String::append(&mut out, "};\n");
+    String::appendf(
+        &mut out,
+        "__attribute__((constructor)) static void cb_clone_start(void) { cb_clone_table(cb_clone_rows, %vu); }\n",
+        Vec::len(&g.clone_rows),
+    );
+    out
+}

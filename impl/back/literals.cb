@@ -1,0 +1,1506 @@
+// Calls with closure literals (`sort_by`, predicates, `from_fn`; D-0274
+// stage 3). Each entry returns `None` where the call is not its shape.
+
+import std;
+import values;
+import ast;
+import state;
+import layout;
+import typeops;
+import cnames;
+import direct;
+import natives;
+import stage1a;
+import gen;
+import rt;
+import uses;
+
+// A predicate's or a closure's code, as `closure_source` gives it: the C
+// function to call, its `self` argument if it has one, the capturing
+// closure's value built for the call (`env`), and the result type.
+struct ClosureSrc
+{
+    String fname;
+    Option<String> selfr;
+    Option<EnvVal> env;
+    Type rt;
+}
+
+// A capturing closure's value: its C type, its C name, and the one exclusive
+// borrow of it the loop holds.
+struct EnvVal
+{
+    String cc;
+    String c;
+    String st;
+}
+
+// The other branch for a `fn` value: the borrow's token, then the call.
+struct Fallback
+{
+    String pre;
+    String call;
+}
+
+fn vec_type(ref<Type, shared> elem) : Type
+{
+    Vec<Type> ta = Vec::new();
+    Vec::push(&mut ta, clone(elem));
+    Type::TNamed(Box::new(NamedTy { .name = "std::Vec", .args = ta }))
+}
+
+// The element type of `std::Vec<T>`, if `t` is one.
+fn vec_elem(ref<Type, shared> t) : Option<Type>
+{
+    match (t)
+    {
+        Type::TNamed(n) :
+        {
+            if (Box::get(n).name == "std::Vec" && Vec::len(&Box::get(n).args) == 1)
+            {
+                return Some(clone(&Box::get(n).args[0]));
+            }
+            None
+        },
+        _               : None,
+    }
+}
+
+// `ref<elem, shared>`.
+fn ref_elem(ref<Type, shared> t, ref<Type, shared> elem) : bool
+{
+    match (t)
+    {
+        Type::TRef(m) : Box::get(m).mode == Mode::Shared && type_eq(&Box::get(m).inner, elem),
+        _             : false,
+    }
+}
+
+fn usize_ty() : Type
+{
+    Type::TInt(IntTy::Usize)
+}
+
+fn result_usize() : Type
+{
+    Vec<Type> ta = Vec::new();
+    Vec::push(&mut ta, usize_ty());
+    Vec::push(&mut ta, usize_ty());
+    Type::TNamed(Box::new(NamedTy { .name = "std::Result", .args = ta }))
+}
+
+fn option_usize() : Type
+{
+    Vec<Type> ta = Vec::new();
+    Vec::push(&mut ta, usize_ty());
+    Type::TNamed(Box::new(NamedTy { .name = "std::Option", .args = ta }))
+}
+
+// The place's root: through fields, indexes and derefs.
+fn place_root(ref<Expr, shared> e) : ref<Expr, shared>
+{
+    match (&strip_parens(e).kind)
+    {
+        ExprKind::EField(f) : place_root(&Box::get(f).e),
+        ExprKind::EIndex(p) : place_root(&Box::get(p).a),
+        ExprKind::EDeref(a) : place_root(Box::get(a)),
+        _                   : e,
+    }
+}
+
+// `fname(self?, args…)`, the position set first to the program's call `at`:
+// the predicate's own statements move it, and a requirement of a named
+// function is located at the program's call of `std` (`[Requires-Fail]`,
+// bug 036).
+fn pred_call(ref<String, shared> fname, ref<Option<String>, shared> selfr, Vec<String> args, ref<String, shared> at) : String
+{
+    Vec<String> a = Vec::new();
+    match (selfr)
+    {
+        Some(s) : Vec::push(&mut a, String::clone(s)),
+        None    : {},
+    }
+    foreach (s in &args)
+    {
+        Vec::push(&mut a, String::clone(s));
+    }
+    if (*at == NOLOC)
+    {
+        return sprintf("%s(%s)", fname, &String::join(&a, ", "));
+    }
+    sprintf("(cb_at(%s), %s(%s))", at, fname, &String::join(&a, ", "))
+}
+
+fn el(str i) : String
+{
+    sprintf("((cb_ref){ (void *)&v->ptr[%s], 0 })", i)
+}
+
+fn args1(String a) : Vec<String>
+{
+    Vec<String> v = Vec::new();
+    Vec::push(&mut v, a);
+    v
+}
+
+fn args2(String a, String b) : Vec<String>
+{
+    Vec<String> v = Vec::new();
+    Vec::push(&mut v, a);
+    Vec::push(&mut v, b);
+    v
+}
+
+// `Vec::sort_by(&mut x, [](ref<T, shared> a, ref<T, shared> b) : bool
+// { … })` for a plain `T`, the closure capturing nothing and using `a` and
+// `b` only as `*a`/`*b` or projection bases -- never lent, stored or handed
+// on (`direct_uses` with no callee). Each comparison's element borrows are
+// then unobservable: unheld, ended with their statement, and against a
+// vector the call holds exclusively. The prelude's merge sort runs natively,
+// in the same order of comparisons (the closure may print or fault), calling
+// the closure's code with bare addresses; then the elements' cells are
+// released and the vector written, as `apply_order` and native `sort` do.
+// The closure value itself, never observed, is not formed.
+export fn lower_sort_by_literal(
+    ref<Gen, exclusive> g,
+    ref<Fx, exclusive> x,
+    StringView name,
+    ref<FnDecl, shared> f,
+    ref<Vec<Expr>, shared> args,
+) : Option<V>
+{
+    if (name != "std::Vec::sort_by" || !in_prelude(name, f))
+    {
+        return None;
+    }
+    if (Vec::len(args) != 2)
+    {
+        return None;
+    }
+    ref<Expr, shared> a0 = &args[0];
+    ref<Expr, shared> a1 = &args[1];
+    // `&mut place`, or an exclusive `Vec` reference written bare (a
+    // parameter `v`: the place `*v`).
+    bool through = match (&a0.kind)
+    {
+        ExprKind::EBorrow(b) :
+        {
+            if (Box::get(b).mode != Mode::Exclusive)
+            {
+                return None;
+            }
+            false
+        },
+        ExprKind::EPath(_)   :
+        {
+            Type t0 = probe_type(g, x, a0, None);
+            bool excl = match (&t0)
+            {
+                Type::TRef(m) : Box::get(m).mode == Mode::Exclusive,
+                _             : false,
+            };
+            if (!excl)
+            {
+                return None;
+            }
+            true
+        },
+        _                    : return None,
+    };
+    Expr held = if (through) { deref_of(g, a0) } else { clone(a0) };
+    ref<Expr, shared> inner = if (through)
+    {
+        &held
+    }
+    else
+    {
+        match (&a0.kind)
+        {
+            ExprKind::EBorrow(b) : &Box::get(b).e,
+            _                    : &held,
+        }
+    };
+    // Update 219: or a named function of that shape whose parameters are pure
+    // direct (`pred_ok`), called the same way, with no `self`.
+    Option<ref<ClosureExpr, shared>> lit = match (&a1.kind)
+    {
+        ExprKind::EClosure(c) : Some(Box::get(c)),
+        ExprKind::EPath(_)    : None,
+        _                     : return None,
+    };
+    match (&lit)
+    {
+        Some(cl) :
+        {
+            if (Vec::len(&cl.captures) != 0 || Vec::len(&cl.params) != 2)
+            {
+                return None;
+            }
+        },
+        None     : {},
+    }
+    Type it = probe_type(g, x, inner, None);
+    Type elem = match (vec_elem(&it))
+    {
+        Some(e) : e,
+        None    : return None,
+    };
+    if (size_align(g, &elem).size == 0 || !plain_data(g, &elem))
+    {
+        return None;
+    }
+    match (&lit)
+    {
+        Some(cl) :
+        {
+            CalleeTest never_t = CalleeTest::Never;
+            foreach (p in &cl.params)
+            {
+                if (!ref_elem(&apply(&p.ty, &x.subst), &elem) || !direct_uses(g, &cl.body, &p.name, &never_t))
+                {
+                    return None;
+                }
+            }
+            if (HashSet::len(&direct_refs_of(g, &cl.params, &cl.body, &x.subst)) != 2)
+            {
+                return None;
+            }
+        },
+        None     :
+        {
+            Option<String> none = None;
+            if (!pred_ok(g, x, a1, 2, &elem, &none))
+            {
+                return None;
+            }
+        },
+    }
+    P p = lower_place(g, x, inner);
+    String base = match (&p.base)
+    {
+        Some(b) : String::clone(b),
+        None    : return None,
+    };
+    String lc = loc(g, x.std_body, a0.line);
+    em_rt4(x, RT_BORROW_CHECK, &base, &projs_args(x, &p.projs), "CB_EXCLUSIVE", &lc);
+    // The closure's code alone (`lower_closure` without its value), or the
+    // named function's.
+    u64 id = closure_id(g);
+    String cln = String::new();
+    str self_arg = "((cb_ref){ 0, 0 }), ";
+    match (&lit)
+    {
+        Some(cl) :
+        {
+            Vec<Type> ptypes = Vec::new();
+            foreach (pd in &cl.params)
+            {
+                Vec::push(&mut ptypes, apply(&pd.ty, &x.subst));
+            }
+            cln = vm(x, VK_BINARY, "cl_%s", 1, &sprintf("%v", id), "", "", "", "");
+            HashMap::insert(
+                &mut g.closures,
+                id,
+                ClosureInfo { .fields = Vec::new(), .is_move = cl.is_move, .params = ptypes, .ret = Type::TVoid, .cname = String::clone(&cln), .writes_self = false },
+            );
+            Type rt = match (&cl.ret)
+            {
+                Some(r) : lower_closure_body(g, x, id, &cl.params, Some(r), &cl.body),
+                None    : lower_closure_body(g, x, id, &cl.params, None, &cl.body),
+            };
+            match (HashMap::get_mut(&mut g.closures, id))
+            {
+                Some(ci) : ci.ret = clone(&rt),
+                None     : {},
+            }
+            match (&rt)
+            {
+                Type::TBool : {},
+                _           : assert(false, "cobc: sort_by comparator not bool"),
+            }
+        },
+        None     :
+        {
+            ClosureSrc src = pred_source(g, x, a1);
+            cln = String::clone(&src.fname);
+            self_arg = "";
+        },
+    }
+    String vec_c = ctype(g, &vec_type(&elem));
+    String elem_c = reg_ctype(g, &elem);
+    u64 size = size_align(g, &elem).size;
+    String helper = vm(x, VK_BINARY, "sort_by_%s", 1, &sprintf("%v", id), "", "", "", "");
+    String h = String::new();
+    String::appendf(&mut h, "void %s(%s *v)\n{\n", &helper, &vec_c);
+    String::append(&mut h, "    uint64_t n = v->len;\n");
+    String::append(&mut h, "    if (n < 2) return;\n");
+    String::append(&mut h, "    uint64_t *a = (uint64_t *)malloc(n * 2 * sizeof(uint64_t));\n");
+    String::appendf(&mut h, "    %s *out = (%s *)malloc(n * sizeof(%s));\n", &elem_c, &elem_c, &elem_c);
+    String::append(&mut h, "    if (!a || !out) cb_fault(\"diag.alloc-failure\", CB_NOLOC, 0);\n");
+    String::append(&mut h, "    uint64_t *b = a + n;\n");
+    String::append(&mut h, "    for (uint64_t i = 0; i < n; i++) { a[i] = i; b[i] = 0; }\n");
+    String::append(&mut h, "    uint64_t width = 1;\n");
+    String::append(&mut h, "    while (width < n) {\n");
+    String::append(&mut h, "        uint64_t lo = 0;\n");
+    String::append(&mut h, "        while (lo < n) {\n");
+    String::append(&mut h, "            uint64_t mid = n - lo > width ? lo + width : n;\n");
+    String::append(&mut h, "            uint64_t hi = n - mid > width ? mid + width : n;\n");
+    String::append(&mut h, "            uint64_t l = lo, r = mid, k = lo;\n");
+    String::append(&mut h, "            while (k < hi) {\n");
+    String::appendf(
+        &mut h,
+        "                int take_left = l < mid && (r >= hi || !%s(%s((cb_ref){ (void *)&v->ptr[a[r]], 0 }), ((cb_ref){ (void *)&v->ptr[a[l]], 0 })));\n",
+        &cln,
+        self_arg,
+    );
+    String::append(&mut h, "                if (take_left) b[k] = a[l++]; else b[k] = a[r++];\n");
+    String::append(&mut h, "                k++;\n");
+    String::append(&mut h, "            }\n");
+    String::append(&mut h, "            lo = hi;\n");
+    String::append(&mut h, "        }\n");
+    String::append(&mut h, "        uint64_t *t = a; a = b; b = t;\n");
+    String::append(&mut h, "        width = width > n ? n : width * 2;\n");
+    String::append(&mut h, "    }\n");
+    String::append(&mut h, "    for (uint64_t i = 0; i < n; i++) out[i] = v->ptr[a[i]];\n");
+    String::appendf(&mut h, "    memcpy(v->ptr, out, n * sizeof(%s));\n", &elem_c);
+    String::append(&mut h, "    free(a < b ? a : b);\n");
+    String::append(&mut h, "    free(out);\n");
+    String::appendf(&mut h, "    cb_vec_drop_plain((uint8_t *)v->ptr, n, %vu);\n", size);
+    String::appendf(&mut h, "    cb_release((uint8_t *)v->ptr, n * %vu);\n", size);
+    String::append(&mut h, "}\n\n");
+    String::appendf(&mut g.protos, "void %s(%s *v);\n", &helper, &vec_c);
+    fns_text(g, &h);
+    em_call(x, &helper, &vm(x, VK_ADDR, "&(%e)", 1, &p.c, "", "", "", ""));
+    Some(unit())
+}
+
+// D-0189, D-0190, D-0191: `Vec::retain(v, p)`, `Vec::position(v, p)` and
+// `Vec::binary_search_by(v, key, less)` for a plain `T`, where the predicate
+// is a closure literal whose parameters are used only directly
+// (`direct_uses`), or a named function whose parameters are pure direct
+// (`pure_direct`): its code is called with bare element addresses, in the
+// body's order (`pred_source`). The body's checks are kept: the vector's
+// borrow (`cb_borrow_check`), each element's borrow for the predicate
+// (`cb_elem_access`, shared: it meets an element's object, if any, as
+// `index_shared` does), and, for `retain`, the exclusive borrows of the two
+// elements each move swaps, then one release of the cells `truncate` pops.
+export fn lower_pred_literal(
+    ref<Gen, exclusive> g,
+    ref<Fx, exclusive> x,
+    StringView name,
+    ref<FnDecl, shared> f,
+    ref<Vec<Expr>, shared> args,
+    usize line,
+) : Option<V>
+{
+    bool retain = name == "std::Vec::retain";
+    bool search = name == "std::Vec::binary_search_by";
+    // Update 219: `any`, `all` and `count`, as `position` is.
+    bool any = name == "std::Vec::any";
+    bool all = name == "std::Vec::all";
+    bool count = name == "std::Vec::count";
+    if (!(retain || search || any || all || count || name == "std::Vec::position") || !in_prelude(name, f))
+    {
+        return None;
+    }
+    usize na = Vec::len(args);
+    if (!((na == 2 && !search) || (na == 3 && search)))
+    {
+        return None;
+    }
+    ref<Expr, shared> a0 = &args[0];
+    Option<ref<Expr, shared>> akey = if (search) { Some(&args[1]) } else { None };
+    ref<Expr, shared> ap = &args[na - 1];
+    bool through = match (&a0.kind)
+    {
+        ExprKind::EBorrow(_) : false,
+        ExprKind::EPath(_)   :
+        {
+            Type t0 = probe_type(g, x, a0, None);
+            bool is_ref = match (&t0)
+            {
+                Type::TRef(_) : true,
+                _             : false,
+            };
+            if (!is_ref)
+            {
+                return None;
+            }
+            true
+        },
+        _                    : return None,
+    };
+    Expr held = if (through) { deref_of(g, a0) } else { clone(a0) };
+    ref<Expr, shared> inner = if (through)
+    {
+        &held
+    }
+    else
+    {
+        match (&a0.kind)
+        {
+            ExprKind::EBorrow(b) : &Box::get(b).e,
+            _                    : &held,
+        }
+    };
+    Type it = probe_type(g, x, inner, None);
+    Type elem = match (vec_elem(&it))
+    {
+        Some(e) : e,
+        None    : return None,
+    };
+    u64 size = size_align(g, &elem).size;
+    if (size == 0 || !movable_elem(g, &elem))
+    {
+        return None;
+    }
+    bool res_elem = !plain_data(g, &elem);
+    usize arity = if (search) { 2 } else { 1 };
+    Option<String> root_name = path_name(strip_parens(place_root(inner)));
+    // A `fn` value in a local (D-0191): which function it holds is known
+    // only when the call runs. Read once (a local: no effect), its handle
+    // says whether it keeps nothing of its arguments (`cb_fn_pure`): then
+    // the loop below, through its thunk; else the prelude's body, called as
+    // the call would call it.
+    Option<Type> opaque = if (pred_ok(g, x, ap, arity, &elem, &root_name))
+    {
+        None
+    }
+    else
+    {
+        bool local = match (&ap.kind)
+        {
+            ExprKind::EPath(pe) : Vec::len(&Box::get(pe).segs) == 1 && Vec::len(&Box::get(pe).targs) == 0 && is_bound(
+                x,
+                &Box::get(pe).segs[0],
+            ),
+            _ : false,
+        };
+        if (!local)
+        {
+            return None;
+        }
+        Type ft = probe_type(g, x, ap, None);
+        bool shape = match (&ft)
+        {
+            Type::TFn(b) :
+            {
+                bool ok = Vec::len(&Box::get(b).params) == arity && match (&Box::get(b).ret)
+                {
+                    Type::TBool : true,
+                    _           : false,
+                };
+                foreach (t in &Box::get(b).params)
+                {
+                    ok = ok && ref_elem(t, &elem);
+                }
+                ok
+            },
+            _            : false,
+        };
+        if (!shape)
+        {
+            return None;
+        }
+        Some(ft)
+    };
+    if (in_prelude(name, f))
+    {
+        at(g, x, line);
+    }
+    P p = lower_place(g, x, inner);
+    str mode = if (retain) { "CB_EXCLUSIVE" } else { "CB_SHARED" };
+    match (&p.base)
+    {
+        Some(base) :
+        {
+            String lc = loc(g, x.std_body, a0.line);
+            em_rt4(x, RT_BORROW_CHECK, base, &projs_args(x, &p.projs), mode, &lc);
+        },
+        None       : {},
+    }
+    // The key, as the call's argument (a reference: its path formed, as the
+    // body's binding of it holds one), before the predicate.
+    Option<String> key = None;
+    match (akey)
+    {
+        Some(k) :
+        {
+            Type kref = ref_ty(clone(&elem), Mode::Shared);
+            // For a literal or a named function, the key reaches only
+            // parameters that read it (direct or pure direct): a place is
+            // passed as its address after its borrow's check, a temporary as
+            // the address of its value, no path minted (as `native_key`).
+            bool done = false;
+            if (Option::is_none(&opaque))
+            {
+                match (&k.kind)
+                {
+                    ExprKind::EBorrow(b) :
+                    {
+                        ref<Expr, shared> place = &Box::get(b).e;
+                        if (Box::get(b).mode == Mode::Shared && is_place_expr(place) && root_bound(x, place))
+                        {
+                            P pl = lower_place(g, x, place);
+                            match (&pl.base)
+                            {
+                                Some(base) :
+                                {
+                                    if (Option::is_none(&pl.raw))
+                                    {
+                                        String lc = loc(g, x.std_body, k.line);
+                                        em_rt4(x, RT_BORROW_UNMINTED, base, &projs_args(x, &pl.projs), "CB_SHARED", &lc);
+                                    }
+                                },
+                                None       : {},
+                            }
+                            String ad = fresh(g, "ad");
+                            em_declp_expr(x, "void *", &ad, &vm(x, VK_BINARY, "(void *)&(%e)", 1, &pl.c, "", "", "", ""));
+                            key = Some(vm(x, VK_COMPOUND, "((cb_ref){ %e, 0 })", 1, &ad, "", "", "", ""));
+                            done = true;
+                        }
+                        else if (Box::get(b).mode == Mode::Shared && !is_place_expr(place) && !res_elem)
+                        {
+                            V v = lower_expr(g, x, place, Some(&elem));
+                            if (is_never(&v.ty))
+                            {
+                                return Some(never());
+                            }
+                            String kc = ctype(g, &elem);
+                            String kt = fresh(g, "key");
+                            em_decl_value(x, &kc, &kt, &v.c);
+                            key = Some(vm(x, VK_COMPOUND, "((cb_ref){ (void *)&%e, 0 })", 1, &kt, "", "", "", ""));
+                            done = true;
+                        }
+                    },
+                    _                    : {},
+                }
+            }
+            if (!done)
+            {
+                V kv = lower_expr(g, x, k, Some(&kref));
+                if (is_never(&kv.ty))
+                {
+                    return Some(never());
+                }
+                key = Some(into_temp_c(g, x, kv, k.line));
+            }
+        },
+        None    : {},
+    }
+    Option<String> opaque_h = None;
+    ClosureSrc src = match (&opaque)
+    {
+        None     : pred_source(g, x, ap),
+        Some(ft) :
+        {
+            V hv = lower_expr(g, x, ap, Some(ft));
+            String hc = into_temp_c(g, x, hv, ap.line);
+            opaque_h = Some(String::clone(&hc));
+            ClosureSrc { .fname = thunk(g, ft), .selfr = Some("h"), .env = None, .rt = Type::TBool }
+        },
+    };
+    String vec_c = ctype(g, &vec_type(&elem));
+    String elem_c = reg_ctype(g, &elem);
+    u32 tid = type_id(g, &elem);
+    // Named as `sort_by_`'s helper is, by a closure id: unique in the
+    // program. `g.uid` alone is reset for each of a function's bodies
+    // (frozen and checked, CHG-0237; fast and slow, D-0188), so two bodies
+    // emitted the one name with two closure types (CHG-0337).
+    str kind = if (retain) { "retain" } else if (search) { "search_by" } else if (any) { "any" } else if (all) { "all" } else if (count) { "count" } else { "position" };
+    String helper = vm(x, VK_BINARY, "%s_%s", 2, kind, &sprintf("%v", closure_id(g)), "", "", "");
+    String h = String::new();
+    String envp = String::new();
+    String enva = String::new();
+    match (&src.env)
+    {
+        Some(e) :
+        {
+            envp = vm(x, VK_BINARY, ", %e *c, uint64_t ct", 1, &e.cc, "", "", "", "");
+            enva = vm(x, VK_BINARY, ", &(%e), %e", 2, &e.c, &e.st, "", "", "");
+        },
+        None    : {},
+    }
+    match (&key)
+    {
+        Some(k) :
+        {
+            String::append(&mut envp, ", cb_ref k");
+            String na = if (StringView::len(&enva) == 0) { vm(x, VK_BINARY, ", %e", 1, k, "", "", "", "") } else { vm(x, VK_BINARY, "%e, %e", 2, &enva, k, "", "", "") };
+            enva = na;
+        },
+        None    : {},
+    }
+    match (&opaque_h)
+    {
+        Some(oh) :
+        {
+            String::append(&mut envp, ", void *h");
+            String na = if (StringView::len(&enva) == 0) { vm(x, VK_BINARY, ", %e", 1, oh, "", "", "", "") } else { vm(x, VK_BINARY, "%e, %e", 2, &enva, oh, "", "", "") };
+            enva = na;
+        },
+        None     : {},
+    }
+    // An element access that clashes faults at the call (as the prelude's
+    // body would, its own lines having no location), not at whatever line
+    // the predicate's body last recorded.
+    String call_loc = loc(g, x.std_body, line);
+    String sig = String::new();
+    if (retain)
+    {
+        sig = vm(x, VK_BINARY, "void %s(%s *v%s)", 3, &helper, &vec_c, &envp, "", "");
+        String::appendf(&mut h, "%s\n{\n", &sig);
+        String::append(&mut h, "    uint64_t n = v->len, w = 0;\n");
+        String::append(&mut h, "    for (uint64_t i = 0; i < n; i++) {\n");
+        String::appendf(
+            &mut h,
+            "        cb_elem_access(&v->ptr[i], sizeof(v->ptr[0]), %vu, CB_SHARED, 0u, %s);\n",
+            tid,
+            &call_loc,
+        );
+        String::appendf(&mut h, "        if (%s) {\n", &pred_call(&src.fname, &src.selfr, args1(el("i")), &call_loc));
+        String::append(&mut h, "            if (w != i) {\n");
+        String::appendf(
+            &mut h,
+            "                cb_elem_access(&v->ptr[w], sizeof(v->ptr[0]), %vu, CB_EXCLUSIVE, 1u, %s);\n",
+            tid,
+            &call_loc,
+        );
+        String::appendf(
+            &mut h,
+            "                cb_elem_access(&v->ptr[i], sizeof(v->ptr[0]), %vu, CB_EXCLUSIVE, 1u, %s);\n",
+            tid,
+            &call_loc,
+        );
+        String::appendf(&mut h, "                %s t = v->ptr[w]; v->ptr[w] = v->ptr[i]; v->ptr[i] = t;\n", &elem_c);
+        String::append(&mut h, "            }\n");
+        String::append(&mut h, "            w++;\n");
+        String::append(&mut h, "        }\n");
+        String::append(&mut h, "    }\n");
+        if (res_elem)
+        {
+            // `truncate`'s pops: the elements not kept destroyed, last first.
+            String::appendf(
+                &mut h,
+                "    if (w < n) { for (uint64_t k = n; k > w; k--) { v->len = k - 1; cb_drop_local((uint8_t *)&v->ptr[k - 1], %vu); } cb_release_plain((uint8_t *)(v->ptr + w), (n - w) * %vu); v->len = w; }\n",
+                tid,
+                size,
+            );
+        }
+        else
+        {
+            String::appendf(
+                &mut h,
+                "    if (w < n) { cb_release_plain((uint8_t *)(v->ptr + w), (n - w) * %vu); v->len = w; }\n",
+                size,
+            );
+        }
+        String::append(&mut h, "}\n\n");
+    }
+    else if (search)
+    {
+        // `binary_search_by`'s body: `less(v[mid], key)` halving, then
+        // `!less(key, v[lo])` for a match, each element borrowed for its
+        // call.
+        String res_c = ctype(g, &result_usize());
+        sig = sprintf("%s %s(%s *v%s)", &res_c, &helper, &vec_c, &envp);
+        String::appendf(&mut h, "%s\n{\n", &sig);
+        String::appendf(&mut h, "    %s r;\n", &res_c);
+        String::append(&mut h, "    uint64_t lo = 0, hi = v->len;\n");
+        String::append(&mut h, "    while (lo < hi) {\n");
+        String::append(&mut h, "        uint64_t mid = lo + (hi - lo) / 2;\n");
+        String::appendf(
+            &mut h,
+            "        cb_elem_access(&v->ptr[mid], sizeof(v->ptr[0]), %vu, CB_SHARED, 0u, %s);\n",
+            tid,
+            &call_loc,
+        );
+        String::appendf(
+            &mut h,
+            "        if (%s) lo = mid + 1; else hi = mid;\n",
+            &pred_call(&src.fname, &src.selfr, args2(el("mid"), "k"), &call_loc),
+        );
+        String::append(&mut h, "    }\n");
+        String::append(&mut h, "    if (lo < v->len) {\n");
+        String::appendf(
+            &mut h,
+            "        cb_elem_access(&v->ptr[lo], sizeof(v->ptr[0]), %vu, CB_SHARED, 0u, %s);\n",
+            tid,
+            &call_loc,
+        );
+        String::appendf(
+            &mut h,
+            "        if (!%s) { r.tag = 0u; r.u.v0 = lo; return r; }\n",
+            &pred_call(&src.fname, &src.selfr, args2("k", el("lo")), &call_loc),
+        );
+        String::append(&mut h, "    }\n");
+        String::append(&mut h, "    r.tag = 1u;\n");
+        String::append(&mut h, "    r.u.v1 = lo;\n");
+        String::append(&mut h, "    return r;\n");
+        String::append(&mut h, "}\n\n");
+    }
+    else if (any || all || count)
+    {
+        // `any`, `all`, `count`: each element in order, `any` and `all` not
+        // past the first that decides.
+        str rc0 = if (count) { "uint64_t" } else { "uint8_t" };
+        sig = sprintf("%s %s(%s *v%s)", rc0, &helper, &vec_c, &envp);
+        String::appendf(&mut h, "%s\n{\n", &sig);
+        if (count)
+        {
+            String::append(&mut h, "    uint64_t nc = 0;\n");
+        }
+        String::append(&mut h, "    for (uint64_t i = 0; i < v->len; i++) {\n");
+        String::appendf(
+            &mut h,
+            "        cb_elem_access(&v->ptr[i], sizeof(v->ptr[0]), %vu, CB_SHARED, 0u, %s);\n",
+            tid,
+            &call_loc,
+        );
+        String call = pred_call(&src.fname, &src.selfr, args1(el("i")), &call_loc);
+        if (any)
+        {
+            String::appendf(&mut h, "        if (%s) return 1;\n", &call);
+        }
+        else if (all)
+        {
+            String::appendf(&mut h, "        if (!%s) return 0;\n", &call);
+        }
+        else
+        {
+            String::appendf(&mut h, "        if (%s) nc++;\n", &call);
+        }
+        String::append(&mut h, "    }\n");
+        if (any)
+        {
+            String::append(&mut h, "    return 0;\n");
+        }
+        else if (all)
+        {
+            String::append(&mut h, "    return 1;\n");
+        }
+        else
+        {
+            String::append(&mut h, "    return nc;\n");
+        }
+        String::append(&mut h, "}\n\n");
+    }
+    else
+    {
+        String opt_c = ctype(g, &option_usize());
+        sig = sprintf("%s %s(%s *v%s)", &opt_c, &helper, &vec_c, &envp);
+        String::appendf(&mut h, "%s\n{\n", &sig);
+        String::appendf(&mut h, "    %s r;\n", &opt_c);
+        String::append(&mut h, "    for (uint64_t i = 0; i < v->len; i++) {\n");
+        String::appendf(
+            &mut h,
+            "        cb_elem_access(&v->ptr[i], sizeof(v->ptr[0]), %vu, CB_SHARED, 0u, %s);\n",
+            tid,
+            &call_loc,
+        );
+        String::appendf(
+            &mut h,
+            "        if (%s) { r.tag = 0u; r.u.v0 = i; return r; }\n",
+            &pred_call(&src.fname, &src.selfr, args1(el("i")), &call_loc),
+        );
+        String::append(&mut h, "    }\n");
+        String::append(&mut h, "    r.tag = 1u;\n");
+        String::append(&mut h, "    return r;\n");
+        String::append(&mut h, "}\n\n");
+    }
+    // The helper's first line, its signature, as its prototype.
+    String::appendf(&mut g.protos, "%s;\n", &sig);
+    fns_text(g, &h);
+    String target = if (StringView::len(&enva) == 0)
+    {
+        vm(x, VK_CALL, "%s(&(%e))", 2, &helper, &p.c, "", "", "")
+    }
+    else
+    {
+        vm(x, VK_CALL, "%s(&(%e)%e)", 3, &helper, &p.c, &enva, "", "")
+    };
+    // The other branch for a `fn` value: the prelude's function, the vector
+    // borrowed as the call borrows it (a direct one has no path).
+    Option<Fallback> fallback = match (&opaque_h)
+    {
+        Some(oh) :
+        {
+            String tk = fresh(g, "tk");
+            String lc = loc(g, x.std_body, a0.line);
+            String tok = match (&p.base)
+            {
+                Some(base) : vm(x, VK_CALL, "cb_borrow(%e, %e, %e, %s)", 4, base, &projs_args(x, &p.projs), mode, &lc, ""),
+                None       : "0",
+            };
+            Vec<Type> ta = Vec::new();
+            Vec::push(&mut ta, clone(&elem));
+            String std_fn = request_fn(g, name, ta);
+            Vec<String> fa = Vec::new();
+            Vec::push(&mut fa, vm(x, VK_COMPOUND, "((cb_ref){ (void *)&(%e), %e })", 2, &p.c, &tk, "", "", ""));
+            match (&key)
+            {
+                Some(k) : Vec::push(&mut fa, String::clone(k)),
+                None    : {},
+            }
+            Vec::push(&mut fa, String::clone(oh));
+            Some(Fallback {
+                .pre = sprintf("uint64_t %s = %s;", &tk, &tok),
+                .call = vml(x, VK_CALL, "%s(%L)", 1, &std_fn, "", "", "", &fa),
+            })
+        },
+        None     : None,
+    };
+    if (retain)
+    {
+        match (&fallback)
+        {
+            Some(fb) :
+            {
+                String oh = Option::expect(clone(&opaque_h), "a fn value's handle");
+                emit(
+                    x,
+                    &sprintf(
+                        "if (cb_fn_pure(%s)) %s; else { %s %s; }",
+                        &oh,
+                        &target,
+                        &fb.pre,
+                        &fb.call,
+                    ),
+                );
+            },
+            None     : em_eval(x, &target),
+        }
+        return Some(unit());
+    }
+    Type rty = if (search) { result_usize() } else if (any || all) { Type::TBool } else if (count) { usize_ty() } else { option_usize() };
+    String rc = ctype(g, &rty);
+    String t = fresh(g, "t");
+    match (&fallback)
+    {
+        Some(fb) :
+        {
+            String oh = Option::expect(clone(&opaque_h), "a fn value's handle");
+            em_decl(x, &rc, &t);
+            emit(
+                x,
+                &sprintf(
+                    "if (cb_fn_pure(%s)) %s = %s; else { %s %s = %s; }",
+                    &oh,
+                    &t,
+                    &target,
+                    &fb.pre,
+                    &t,
+                    &fb.call,
+                ),
+            );
+        },
+        None     : em_decl_value(x, &rc, &t, &target),
+    }
+    Some(V { .c = t, .ty = rty, .obj = None })
+}
+
+// D-0192: `Vec::from_fn(n, [](usize i) : T { … })` for a plain `T`: the
+// closure's code called for each `i` in order (it may print, fault or write
+// what it captures), each result stored in place, the buffer grown as the
+// body's pushes grow it (4, then doubling: an allocation fails at the same
+// `i`). The vector is the call's result, an object of this statement
+// (`register_temp`).
+export fn lower_from_fn_literal(
+    ref<Gen, exclusive> g,
+    ref<Fx, exclusive> x,
+    StringView name,
+    ref<FnDecl, shared> f,
+    ref<Vec<Expr>, shared> args,
+    usize line,
+) : Option<V>
+{
+    if (name != "std::Vec::from_fn" || !in_prelude(name, f))
+    {
+        return None;
+    }
+    if (Vec::len(args) != 2)
+    {
+        return None;
+    }
+    ref<Expr, shared> an = &args[0];
+    ref<Expr, shared> af = &args[1];
+    match (&af.kind)
+    {
+        ExprKind::EClosure(c) :
+        {
+            ref<ClosureExpr, shared> cl = Box::get(c);
+            if (Vec::len(&cl.params) != 1 || !type_eq(&apply(&cl.params[0].ty, &x.subst), &usize_ty()))
+            {
+                return None;
+            }
+        },
+        // Update 219: or a named function of one `usize` parameter, called
+        // the same way (`closure_source`), with no `self`.
+        ExprKind::EPath(pe)   :
+        {
+            ref<PathExpr, shared> path = Box::get(pe);
+            if (Vec::len(&path.segs) == 1 && is_bound(x, &path.segs[0]))
+            {
+                return None;
+            }
+            String key = String::join(&path.segs, "::");
+            FnDecl gf = match (get_fn(g, &key))
+            {
+                Some(d) : d,
+                None    : return None,
+            };
+            // A generic one given its type arguments (`at<i64>`) is that
+            // instance.
+            Vec<Type> targs = Vec::new();
+            foreach (t in &path.targs)
+            {
+                Vec::push(&mut targs, apply(t, &x.subst));
+            }
+            HashMap<String, Type> fsub = subst_of(&gf.type_params, &targs);
+            bool shape = !in_prelude(&key, &gf) && Vec::len(&gf.type_params) == Vec::len(&targs)
+                && Vec::len(&gf.params) == 1 && type_eq(&apply(&gf.params[0].ty, &fsub), &usize_ty());
+            give_fn(g, &key, gf);
+            if (!shape)
+            {
+                return None;
+            }
+        },
+        _                     : return None,
+    }
+    Type pt = probe_type(g, x, af, None);
+    Type ft = match (&pt)
+    {
+        Type::TClosure(id) :
+        {
+            // The answer may name the typer's record of a closure not
+            // lowered yet (`Gen::tclosures`).
+            match (closure_info(g, *id))
+            {
+                Some(i) : Type::TFn(Box::new(FnTy { .params = clone(&i.params), .ret = clone(&i.ret) })),
+                None    : Type::TVoid,
+            }
+        },
+        _                  : clone(&pt),
+    };
+    Type elem = match (&ft)
+    {
+        Type::TFn(b) : clone(&Box::get(b).ret),
+        _            : return None,
+    };
+    if (is_void(&elem) || is_never(&elem) || size_align(g, &elem).size == 0 || !plain_data(g, &elem))
+    {
+        return None;
+    }
+    if (in_prelude(name, f))
+    {
+        at(g, x, line);
+    }
+    Type ut = usize_ty();
+    V nv = lower_expr(g, x, an, Some(&ut));
+    if (is_never(&nv.ty))
+    {
+        return Some(never());
+    }
+    String n = into_temp_c(g, x, nv, an.line);
+    ClosureSrc src = closure_source(g, x, af, None);
+    if (!type_eq(&src.rt, &elem))
+    {
+        assert(false, "cobc: from_fn's closure result changed type");
+    }
+    Type vec_ty = vec_type(&elem);
+    String vec_c = ctype(g, &vec_ty);
+    String elem_c = ctype(g, &elem);
+    SizeAlign sa = size_align(g, &elem);
+    u64 size = sa.size;
+    u64 align = sa.align;
+    String selfa = match (&src.selfr)
+    {
+        Some(sr) :
+        {
+            match (&src.env)
+            {
+                Some(e) : vm(x, VK_COMPOUND, "((cb_ref){ (void *)&(%e), %e }), ", 2, &e.c, &e.st, "", "", ""),
+                None    : vm(x, VK_BINARY, "%e, ", 1, sr, "", "", "", ""),
+            }
+        },
+        None     : String::new(),
+    };
+    String out = fresh(g, "out");
+    String i = fresh(g, "i");
+    emit(
+        x,
+        &sprintf(
+            "%s %s; %s.ptr = (%s *)%v; %s.len = 0; %s.cap = 0;",
+            &vec_c,
+            &out,
+            &out,
+            &elem_c,
+            align,
+            &out,
+            &out,
+        ),
+    );
+    _ = vlf(x, VK_LOCAL, String::clone(&out));
+    em_open(x, &sprintf("for (uint64_t %s = 0; %s < %s; %s++) {", &i, &i, &n, &i));
+    emit(x, &sprintf("    %s x = %s(%s%s);", &elem_c, &src.fname, &selfa, &i));
+    String grow = sprintf(
+        "    if (%s.len == %s.cap) { uint64_t nc = %s.cap == 0 ? 4 : %s.cap * 2; uint64_t nb; if (__builtin_mul_overflow(nc, (uint64_t)%vu, &nb)) cb_fault(\"diag.arith-overflow\", CB_NOLOC, 0); ",
+        &out,
+        &out,
+        &out,
+        &out,
+        size,
+    );
+    String::appendf(
+        &mut grow,
+        "uint8_t *np = cb_reallocate_plain((uint8_t *)%s.ptr, %s.cap * %vu, nb, %vu); if (!np) cb_fault(\"diag.alloc-failure\", CB_NOLOC, 0); %s.ptr = (%s *)np; %s.cap = nc; }",
+        &out,
+        &out,
+        size,
+        align,
+        &out,
+        &elem_c,
+        &out,
+    );
+    emit(x, &grow);
+    emit(x, &sprintf("    %s.ptr[%s.len++] = x;", &out, &out));
+    em_close(x);
+    Some(register_temp(g, x, out, vec_ty, line))
+}
+
+// Update 219: whether the local `l` holds one named function for good: a
+// `fn` local declared with the function's path (not a local's), which the
+// body never assigns, borrows, captures or drops. The path, if so: a native
+// form that takes a named function reads it in the local's place
+// (`fn_alias_args`), so that a `fn` value holding a named function costs
+// what the function written there costs. A `fn` value cannot be moved away
+// (it is copied), so the local holds the function at every read.
+// The same for a local declared with a closure literal that captures
+// nothing, or captures by shared borrow only (no `move`, and its body writes
+// none of its captures, `spec/15` §6): the literal, read at a native form in
+// the local's place, borrows the same variables shared once more (the
+// local's closure holds them shared for as long as the local lives, so
+// nothing has written them) and reads what the local's closure reads, where
+// each name it mentions still names what it named at the declaration
+// (`fn_alias_arg`).
+export fn fn_alias_of(ref<Gen, shared> g, ref<Fx, shared> x, ref<LetStmt, shared> l) : Option<Expr>
+{
+    bool fty = match (&l.ty)
+    {
+        Some(t) : match (t)
+        {
+            Type::TFn(_) : true,
+            _            : false,
+        },
+        None : false,
+    };
+    if (!fty)
+    {
+        return None;
+    }
+    if (HashSet::contains(&x.assigned, &l.name) || HashSet::contains(&x.pinned, &l.name)
+        || HashSet::contains(&x.pinned, &sprintf("= %s", &l.name)))
+    {
+        return None;
+    }
+    ref<Expr, shared> e = match (&l.init)
+    {
+        Some(e) : e,
+        None    : return None,
+    };
+    match (&e.kind)
+    {
+        ExprKind::EPath(pe)   :
+        {
+            ref<PathExpr, shared> p = Box::get(pe);
+            if (Vec::len(&p.segs) == 0 || (Vec::len(&p.segs) == 1 && is_bound(x, &p.segs[0])))
+            {
+                return None;
+            }
+            String key = String::join(&p.segs, "::");
+            if (!HashMap::contains(&g.prog.table.fns, &key))
+            {
+                return None;
+            }
+            Some(clone(e))
+        },
+        ExprKind::EClosure(c) :
+        {
+            ref<ClosureExpr, shared> cl = Box::get(c);
+            if (cl.is_move && Vec::len(&cl.captures) > 0)
+            {
+                return None;
+            }
+            foreach (cap in &cl.captures)
+            {
+                if (body_writes(&cl.body, cap))
+                {
+                    return None;
+                }
+            }
+            Some(clone(e))
+        },
+        _                     : None,
+    }
+}
+
+// The named function a `fn` local `a` holds for good (`fn_alias_of`), where
+// its path still names it here (no local of the path's name declared since);
+// or the closure literal it holds, where each name the literal mentions
+// still names what it named at the local's declaration (`Fx::fn_alias_env`).
+fn fn_alias_arg(ref<Fx, shared> x, ref<Expr, shared> a) : Option<Expr>
+{
+    ref<PathExpr, shared> p = match (&a.kind)
+    {
+        ExprKind::EPath(pe) : Box::get(pe),
+        _                   : return None,
+    };
+    if (Vec::len(&p.segs) != 1 || Vec::len(&p.targs) != 0)
+    {
+        return None;
+    }
+    ref<Binding, shared> b = match (lookup_ref(x, &p.segs[0]))
+    {
+        Some(b) : b,
+        None    : return None,
+    };
+    ref<Expr, shared> fe = match (HashMap::get(&x.fn_alias, &b.c))
+    {
+        Some(e) : e,
+        None    : return None,
+    };
+    match (&fe.kind)
+    {
+        ExprKind::EPath(q)    :
+        {
+            if (Vec::len(&Box::get(q).segs) == 1 && is_bound(x, &Box::get(q).segs[0]))
+            {
+                return None;
+            }
+        },
+        ExprKind::EClosure(_) :
+        {
+            ref<Vec<String>, shared> env = match (HashMap::get(&x.fn_alias_env, &b.c))
+            {
+                Some(e) : e,
+                None    : return None,
+            };
+            for (usize i = 0; i + 1 < Vec::len(env); i += 2)
+            {
+                bool same = match (lookup_ref(x, &env[i]))
+                {
+                    Some(nb) : nb.c == env[i + 1],
+                    None     : StringView::len(&env[i + 1]) == 0,
+                };
+                if (!same)
+                {
+                    return None;
+                }
+            }
+        },
+        _                     : return None,
+    }
+    Some(clone(fe))
+}
+
+// The arguments of a call to one of `std`'s functions with a native form
+// for a named function (`lower_pred_literal`, `lower_sort_by_literal`,
+// `lower_from_fn_literal`), its function argument read as the named function
+// a `fn` local holds for good; `None` where nothing is read so.
+export fn fn_alias_args(ref<Gen, shared> g, ref<Fx, shared> x, StringView name, ref<Vec<Expr>, shared> args) : Option<Vec<Expr>>
+{
+    if (boot(g, 2))
+    {
+        return None;
+    }
+    if (!(name == "std::Vec::retain" || name == "std::Vec::position" || name == "std::Vec::binary_search_by"
+        || name == "std::Vec::sort_by" || name == "std::Vec::from_fn" || name == "std::Vec::any" || name == "std::Vec::all"
+        || name == "std::Vec::count"))
+    {
+        return None;
+    }
+    usize na = Vec::len(args);
+    if (na == 0)
+    {
+        return None;
+    }
+    Expr fe = match (fn_alias_arg(x, &args[na - 1]))
+    {
+        Some(e) : e,
+        None    : return None,
+    };
+    Vec<Expr> out = Vec::new();
+    for (usize i = 0; i + 1 < na; i += 1)
+    {
+        Vec::push(&mut out, clone(&args[i]));
+    }
+    Vec::push(&mut out, fe);
+    Some(out)
+}
+
+// Whether `a` is a predicate `lower_pred_literal` can call with bare
+// addresses: a closure literal of `arity` parameters, each `ref<elem,
+// shared>` and used only directly, capturing nothing of the vector's root;
+// or a named, non-generic function of that shape whose parameters are pure
+// direct, returning `bool`.
+fn pred_ok(
+    ref<Gen, exclusive> g,
+    ref<Fx, exclusive> x,
+    ref<Expr, shared> a,
+    usize arity,
+    ref<Type, shared> elem,
+    ref<Option<String>, shared> root,
+) : bool
+{
+    match (&a.kind)
+    {
+        ExprKind::EClosure(c) :
+        {
+            ref<ClosureExpr, shared> cl = Box::get(c);
+            if (Vec::len(&cl.params) != arity)
+            {
+                return false;
+            }
+            match (root)
+            {
+                Some(r) :
+                {
+                    foreach (cap in &cl.captures)
+                    {
+                        if (*cap == *r)
+                        {
+                            return false;
+                        }
+                    }
+                },
+                None    : {},
+            }
+            if (plain_data(g, elem))
+            {
+                CalleeTest never_t = CalleeTest::Never;
+                foreach (p in &cl.params)
+                {
+                    if (!ref_elem(&apply(&p.ty, &x.subst), elem) || !direct_uses(g, &cl.body, &p.name, &never_t))
+                    {
+                        return false;
+                    }
+                }
+                return HashSet::len(&direct_refs_of(g, &cl.params, &cl.body, &x.subst)) == arity;
+            }
+            // D-0192: a resource element (`String`): each parameter only
+            // read through and handed to reader parameters (`reader_uses`, as
+            // `foreach_alias` admits), so its address alone serves.
+            CalleeTest reads = CalleeTest::ClosureReads(bound_names(&cl.body));
+            foreach (p in &cl.params)
+            {
+                if (!(ref_elem(&apply(&p.ty, &x.subst), elem) && reader_uses(g, &cl.body, &p.name, false, &reads)))
+                {
+                    return false;
+                }
+            }
+            true
+        },
+        ExprKind::EPath(pe)   :
+        {
+            ref<PathExpr, shared> path = Box::get(pe);
+            if (Vec::len(&path.segs) == 1 && is_bound(x, &path.segs[0]))
+            {
+                return false;
+            }
+            String key = String::join(&path.segs, "::");
+            FnDecl gf = match (get_fn(g, &key))
+            {
+                Some(d) : d,
+                None    : return false,
+            };
+            // Update 219: a generic function given its type arguments
+            // (`small<i64>`) is that instance, for a plain element: its
+            // parameters' types and purity read with them given.
+            Vec<Type> targs = Vec::new();
+            foreach (t in &path.targs)
+            {
+                Vec::push(&mut targs, apply(t, &x.subst));
+            }
+            if (Vec::len(&targs) != Vec::len(&gf.type_params) || (Vec::len(&targs) > 0 && !plain_data(g, elem)))
+            {
+                return false;
+            }
+            HashMap<String, Type> tsub = HashMap::new();
+            for (usize i = 0; i < Vec::len(&targs); i += 1)
+            {
+                HashMap::insert(&mut tsub, String::clone(&gf.type_params[i]), clone(&targs[i]));
+            }
+            Type gret = apply(&gf.ret, &tsub);
+            bool ret_bool = match (&gret)
+            {
+                Type::TBool : true,
+                _           : false,
+            };
+            if (in_prelude(&key, &gf) || Vec::len(&gf.params) != arity || !ret_bool)
+            {
+                return false;
+            }
+            for (usize j = 0; j < Vec::len(&gf.params); j += 1)
+            {
+                bool pure = if (Vec::len(&targs) > 0) { pure_direct_inst(g, &key, &targs, j) } else { pure_direct(g, &key, j) };
+                if (!(ref_elem(&apply(&gf.params[j].ty, &tsub), elem) && pure))
+                {
+                    return false;
+                }
+            }
+            true
+        },
+        _                     : false,
+    }
+}
+
+// The predicate `pred_ok` accepted: the C function to call, its `self`
+// argument if it has one, and, for a capturing closure, the value built here
+// (as the call's argument would be: its C type, its C name, and one
+// exclusive borrow of it for the loop, which nothing else reaches meanwhile;
+// its body binds `self` and its parameters directly,
+// `pending_pred_closure`).
+fn pred_source(ref<Gen, exclusive> g, ref<Fx, exclusive> x, ref<Expr, shared> a) : ClosureSrc
+{
+    Type b = Type::TBool;
+    closure_source(g, x, a, Some(&b))
+}
+
+// `pred_source` for a closure literal of any result type (`want`, if given,
+// checked): also the result type.
+fn closure_source(
+    ref<Gen, exclusive> g,
+    ref<Fx, exclusive> x,
+    ref<Expr, shared> a,
+    Option<ref<Type, shared>> want,
+) : ClosureSrc
+{
+    match (&a.kind)
+    {
+        ExprKind::EClosure(c) :
+        {
+            ref<ClosureExpr, shared> cl = Box::get(c);
+            if (Vec::len(&cl.captures) == 0)
+            {
+                u64 id = closure_id(g);
+                Vec<Type> ptypes = Vec::new();
+                foreach (pd in &cl.params)
+                {
+                    Vec::push(&mut ptypes, apply(&pd.ty, &x.subst));
+                }
+                String cln = vm(x, VK_BINARY, "cl_%s", 1, &sprintf("%v", id), "", "", "", "");
+                HashMap::insert(
+                    &mut g.closures,
+                    id,
+                    ClosureInfo { .fields = Vec::new(), .is_move = cl.is_move, .params = ptypes, .ret = Type::TVoid, .cname = String::clone(&cln), .writes_self = false },
+                );
+                g.pending_pred_closure = true;
+                Type rt = match (&cl.ret)
+                {
+                    Some(r) : lower_closure_body(g, x, id, &cl.params, Some(r), &cl.body),
+                    None    : lower_closure_body(g, x, id, &cl.params, None, &cl.body),
+                };
+                g.pending_pred_closure = false;
+                match (HashMap::get_mut(&mut g.closures, id))
+                {
+                    Some(ci) : ci.ret = clone(&rt),
+                    None     : {},
+                }
+                match (want)
+                {
+                    Some(w) :
+                    {
+                        if (!type_eq(w, &rt))
+                        {
+                            assert(false, "cobc: a predicate that is not bool");
+                        }
+                    },
+                    None    : {},
+                }
+                return ClosureSrc { .fname = cln, .selfr = Some("((cb_ref){ 0, 0 })"), .env = None, .rt = rt };
+            }
+            g.pending_pred_closure = true;
+            V v = lower_expr(g, x, a, None);
+            g.pending_pred_closure = false;
+            u64 id = match (&v.ty)
+            {
+                Type::TClosure(i) : *i,
+                _                 :
+                {
+                    assert(false, "cobc: a closure literal of another type");
+                    0
+                },
+            };
+            ClosureInfo info = clone(Option::expect(HashMap::get(&g.closures, id), "a lowered closure"));
+            match (want)
+            {
+                Some(w) :
+                {
+                    if (!type_eq(w, &info.ret))
+                    {
+                        assert(false, "cobc: a predicate that is not bool");
+                    }
+                },
+                None    : {},
+            }
+            V t = into_temp(g, x, v, a.line);
+            String lc = loc(g, x.std_body, a.line);
+            String o = match (&t.obj)
+            {
+                Some(o) : String::clone(o),
+                None    :
+                {
+                    u32 tid = type_id(g, &t.ty);
+                    String o = fresh(g, "o");
+                    em_decl_rt3(x, "uint64_t", &o, RT_NEW, &vm(x, VK_ADDR, "&%e", 1, &t.c, "", "", "", ""), &vlf(x, VK_CONST, sprintf("%vu", tid)), &lc);
+                    o
+                },
+            };
+            String tok = fresh(g, "tok");
+            em_decl_rt1(x, "uint64_t", &tok, RT_TEMP_PATH, &o);
+            String st = fresh(g, "tok");
+            em_decl_rt5(x, "uint64_t", &st, RT_BORROW, &tok, "NULL", "0", "CB_EXCLUSIVE", &lc);
+            String cc = ctype(g, &t.ty);
+            ClosureSrc {
+                .fname = String::clone(&info.cname),
+                .selfr = Some("((cb_ref){ (void *)c, ct })"),
+                .env = Some(EnvVal { .cc = cc, .c = String::clone(&t.c), .st = st }),
+                .rt = clone(&info.ret),
+            }
+        },
+        ExprKind::EPath(pe)   :
+        {
+            // A named function with pure direct parameters: called as a call
+            // to it would be, its arguments' addresses alone.
+            String key = String::join(&Box::get(pe).segs, "::");
+            Vec<Type> targs = Vec::new();
+            foreach (t in &Box::get(pe).targs)
+            {
+                Vec::push(&mut targs, apply(t, &x.subst));
+            }
+            String cname = request_fn(g, &key, clone(&targs));
+            String fname = String::clone(&cname);
+            Type rt = match (get_fn(g, &key))
+            {
+                Some(d) :
+                {
+                    HashMap<String, Type> tsub = HashMap::new();
+                    for (usize i = 0; i < Vec::len(&targs) && i < Vec::len(&d.type_params); i += 1)
+                    {
+                        HashMap::insert(&mut tsub, String::clone(&d.type_params[i]), clone(&targs[i]));
+                    }
+                    // Its `fn` value's entry where it has one (`native_callee`).
+                    fname = native_callee(g, x, &key, &d, &targs, &cname);
+                    apply(&d.ret, &tsub)
+                },
+                None    : Type::TVoid,
+            };
+            ClosureSrc { .fname = fname, .selfr = None, .env = None, .rt = rt }
+        },
+        _                     :
+        {
+            assert(false, "cobc: a predicate pred_ok did not accept");
+            ClosureSrc { .fname = String::new(), .selfr = None, .env = None, .rt = Type::TVoid }
+        },
+    }
+}
