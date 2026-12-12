@@ -1,0 +1,796 @@
+// Protocol CIR (step T4): the passes of the stack-check rule over the
+// program's C, on the units' nodes (see `pprog.cb`): a frame's notes where
+// nothing spawns a thread, the stack check where the depth of calls cannot
+// grow, a decided program's small functions inline. The scans of a line, the
+// rule that decides which function keeps its check and the prototypes' part
+// of each pass are `back/stack_checks.cb`'s.
+
+import std;
+import proto;
+import rt;
+import passes;
+import stack_checks;
+import state;
+import pprog;
+
+// The definitions of program functions (`f_…`) in a unit's nodes: a line at
+// the left margin ending in `)` whose next line (past `#line` directives) is
+// `{`, to the next `}` at the left margin.
+fn defs_in_nodes(usize unit, ref<PBuf, shared> b, ref<Vec<StackDef>, exclusive> out)
+{
+    usize n = pbuf_count(b);
+    usize i = 0;
+    while (i < n)
+    {
+        bool starts = false;
+        if (pbuf_ind(b, i) == 0)
+        {
+            StringView l = pbuf_view(b, i);
+            slice<u8, shared> lb = StringView::as_bytes(l);
+            starts = slice_len(lb) > 0 && lb[0] != b'{' && lb[0] != b'}' && lb[0] != b'#'
+                && StringView::ends_with(l, ")");
+        }
+        if (starts)
+        {
+            usize j = i + 1;
+            while (j < n && pbuf_line_starts(b, j, "#line"))
+            {
+                j += 1;
+            }
+            if (j < n && pbuf_line_is(b, j, "{"))
+            {
+                match (def_name(pbuf_view(b, i)))
+                {
+                    Some(name) :
+                    {
+                        // Only a program function (`f_…`) takes part.
+                        if (StringView::starts_with(name, "f_"))
+                        {
+                            usize k = j + 1;
+                            while (k < n && !pbuf_line_is(b, k, "}"))
+                            {
+                                k += 1;
+                            }
+                            Option<usize> check = None;
+                            for (usize m = j + 1; m < k; m += 1)
+                            {
+                                // The stack check is a node that says so.
+                                if (pbuf_stmt_rt(b, m) == RT_STACK_CHECK)
+                                {
+                                    check = Some(m);
+                                    break;
+                                }
+                            }
+                            Vec::push(
+                                out,
+                                StackDef {
+                                    .unit = unit,
+                                    .name = String::copy(name),
+                                    .open = j,
+                                    .close = k,
+                                    .check = check,
+                                },
+                            );
+                            i = k + 1;
+                            continue;
+                        }
+                    },
+                    None       : {},
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// D-0309 (1b): `cb_stack_check();` taken out of every function of `units`
+// the rule lets go without one (`stack_checks::prune_decide`), and (D-0315,
+// step 6) the location stores only a quiet callee could read
+// (`stack_checks::quiet_locations_in`). `others`: the rest of the program's
+// C, read for addresses taken; `types`: where the structs' sizes are stated;
+// `fresh`: the program's `main` (empty for a library).
+export fn prune_stack_checks_nodes(
+    ref<Vec<Unit>, exclusive> units,
+    ref<Vec<String>, shared> others,
+    ref<String, shared> types,
+    StringView fresh,
+)
+{
+    HashMap<String, u64> sizes = struct_sizes(types);
+    Vec<StackDef> defs = Vec::new();
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        defs_in_nodes(u, &units[u].nodes, &mut defs);
+    }
+    Option<HashMap<String, usize>> ids = def_ids(&defs);
+    if (Option::is_none(&ids))
+    {
+        return;
+    }
+    HashMap<String, usize> id = Option::unwrap(ids);
+    usize n = Vec::len(&defs);
+    StackScan s = stack_scan_new(n);
+    Vec<u64> frame = Vec::filled(n, 0);
+    // D-0315: each unit's definitions, in order (each unit visits its own).
+    Vec<Vec<usize>> by_unit = Vec::new();
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        Vec::push(&mut by_unit, Vec::new());
+    }
+    for (usize k = 0; k < n; k += 1)
+    {
+        if (defs[k].unit < Vec::len(&by_unit))
+        {
+            Vec::push(&mut by_unit[defs[k].unit], k);
+        }
+    }
+    Vec<bool> checked = Vec::new();
+    Vec<HashSet<usize>> quiet_gone = Vec::new();
+    {
+        // Every unit's lines, each node's text in place.
+        Vec<Vec<StringView>> unit_lines = Vec::new();
+        for (usize u = 0; u < Vec::len(units); u += 1)
+        {
+            Vec::push(&mut unit_lines, pbuf_views(&units[u].nodes));
+        }
+        for (usize u = 0; u < Vec::len(units); u += 1)
+        {
+            ref<Vec<StringView>, shared> lines = &unit_lines[u];
+            Vec<bool> inside = Vec::filled(Vec::len(lines), false);
+            foreach (kk in &by_unit[u])
+            {
+                usize k = *kk;
+                for (usize m = defs[k].open + 1; m < defs[k].close; m += 1)
+                {
+                    scan_idents(lines[m], &id, &mut s, Some(k), fresh);
+                }
+                frame[k] = frame_of(lines, defs[k].open + 1, defs[k].close, &sizes);
+                for (usize m = defs[k].open; m <= defs[k].close && m < Vec::len(lines); m += 1)
+                {
+                    inside[m] = true;
+                }
+            }
+            for (usize m = 0; m < Vec::len(lines); m += 1)
+            {
+                if (!inside[m])
+                {
+                    scan_idents(lines[m], &id, &mut s, None, "");
+                }
+            }
+            // `stack_checks::foreign_calls`: a node's view has no
+            // indentation, so the margin is read from the node.
+            Vec<bool> margin = Vec::new();
+            for (usize m = 0; m < Vec::len(lines); m += 1)
+            {
+                Vec::push(&mut margin, pbuf_ind(&units[u].nodes, m) == 0 && StringView::len(lines[m]) > 0);
+            }
+            foreign_calls(lines, &margin, &inside, &defs, &id, &sizes, &mut s, fresh);
+        }
+        foreach (t in others)
+        {
+            scan_idents(t, &id, &mut s, None, fresh);
+            other_calls(t, &defs, &id, &sizes, &mut s, fresh);
+        }
+        checked = prune_decide(&defs, &s, &frame, fresh);
+        // D-0315 (step 6): and a location stored only for a quiet callee goes.
+        quiet_gone = quiet_locations_in(&unit_lines, &defs, &s.edges, &checked);
+    }
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        HashSet<usize> gone = replace(&mut quiet_gone[u], HashSet::new());
+        foreach (kk in &by_unit[u])
+        {
+            usize k = *kk;
+            if (!checked[k])
+            {
+                match (defs[k].check)
+                {
+                    Some(line) :
+                    {
+                        HashSet::insert(&mut gone, line);
+                    },
+                    None       : {},
+                }
+            }
+        }
+        if (HashSet::len(&gone) == 0)
+        {
+            continue;
+        }
+        Vec<bool> marks = Vec::filled(pbuf_count(&units[u].nodes), false);
+        foreach (m in &gone)
+        {
+            if (*m < Vec::len(&marks))
+            {
+                marks[*m] = true;
+            }
+        }
+        pbuf_drop_marked(&mut units[u].nodes, &marks);
+    }
+}
+
+// CHG-0430: in a decided program, a small function of its own, in a unit
+// that is not pure `std`, is defined `CB_SMALL`, and its prototype with it
+// (the rule is stated at `stack_checks::INLINE_LINES`).
+// `folded`: the lines `pfold::fold_temps_nodes` took from a function, by
+// its C name; the body is counted as it was before the fold.
+export fn inline_small_nodes(ref<Vec<Unit>, exclusive> units, ref<String, exclusive> protos, ref<HashMap<String, usize>, shared> folded)
+{
+    HashSet<String> names = HashSet::new();
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        // CHG-0433: not a pure `std` unit's.
+        if (units[u].pure_std)
+        {
+            continue;
+        }
+        Vec<StackDef> defs = Vec::new();
+        defs_in_nodes(0, &units[u].nodes, &mut defs);
+        Vec<usize> heads = Vec::new();
+        foreach (d in &defs)
+        {
+            ref<PBuf, shared> b = &units[u].nodes;
+            // The definition's own line: the last before `{` that is no `#line`.
+            usize i = d.open;
+            bool found = false;
+            while (i > 0)
+            {
+                i -= 1;
+                if (!pbuf_line_starts(b, i, "#line"))
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || pbuf_ind(b, i) != 0)
+            {
+                continue;
+            }
+            StringView l = pbuf_view(b, i);
+            if (!StringView::starts_with(l, "static ") || StringView::contains(l, "__attribute__")
+                || StringView::starts_with(l, "static inline"))
+            {
+                continue;
+            }
+            usize count = match (HashMap::get(folded, &d.name))
+            {
+                Some(c) : *c,
+                None    : 0,
+            };
+            bool bad = false;
+            for (usize m = d.open + 1; m < d.close; m += 1)
+            {
+                if (!pbuf_line_starts(b, m, "#line"))
+                {
+                    count += 1;
+                }
+                if (inline_bad(pbuf_view(b, m)))
+                {
+                    bad = true;
+                }
+            }
+            if (bad || count > INLINE_LINES)
+            {
+                continue;
+            }
+            Vec::push(&mut heads, i);
+            HashSet::insert(&mut names, String::clone(&d.name));
+        }
+        foreach (h in &heads)
+        {
+            String line = pbuf_text(&units[u].nodes, *h);
+            StringView whole = &line;
+            pbuf_replace(&mut units[u].nodes, *h, 0, &sprintf("%s%v", ALWAYS_INLINE, &whole[7..$]));
+        }
+    }
+    inline_small_protos(protos, &names);
+}
+
+// Whether a line of `b` calls `cb_spawn` (`stack_checks::spawns`).
+fn spawns_nodes(ref<PBuf, shared> b) : bool
+{
+    if (!StringView::contains(&b.pool, "cb_spawn("))
+    {
+        return false;
+    }
+    for (usize i = 0; i < pbuf_count(b); i += 1)
+    {
+        if (spawns_line(pbuf_view(b, i)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Update 219: whether the program calls `cb_spawn` (a line of a unit's or of
+// `others`, the tail and the thunks): `gen::prefix` then says `CB_SPAWNS`.
+export fn program_spawns_nodes(ref<Vec<Unit>, shared> units, ref<Vec<String>, shared> others) : bool
+{
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        if (spawns_nodes(&units[u].nodes))
+        {
+            return true;
+        }
+    }
+    foreach (t in others)
+    {
+        if (spawns(t))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the text of `b` has the line `NOTES_ALWAYS` (a statement four
+// columns in): the statement at four columns or more, or the whole of it
+// within a line.
+fn notes_always_nodes(ref<PBuf, shared> b) : bool
+{
+    StringView whole = NOTES_ALWAYS;
+    StringView stmt = StringView::trim_start(whole);
+    usize lead = StringView::len(whole) - StringView::len(stmt);
+    if (!StringView::contains(&b.pool, stmt))
+    {
+        return false;
+    }
+    for (usize i = 0; i < pbuf_count(b); i += 1)
+    {
+        StringView v = pbuf_view(b, i);
+        if ((pbuf_ind(b, i) >= lead && StringView::starts_with(v, stmt)) || StringView::contains(v, whole))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// D-0309: a frame's notes (D-0269, `cb_nt`) go where no part of the program
+// calls `cb_spawn`; a table registered on every call (D-0315, step 4) stays.
+export fn drop_unused_notes_nodes(ref<Vec<Unit>, exclusive> units, ref<Vec<String>, shared> others)
+{
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        if (spawns_nodes(&units[u].nodes))
+        {
+            return;
+        }
+    }
+    foreach (t in others)
+    {
+        if (spawns(t))
+        {
+            return;
+        }
+    }
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        // A noted value's own registration (`cb_notes_push(&cb_nt[k], 1u)`)
+        // keeps the table it lies in (Update 219).
+        if (!pbuf_has(&units[u].nodes, "cb_nt") || notes_always_nodes(&units[u].nodes) || pbuf_has(&units[u].nodes, "cb_notes_push(&cb_nt["))
+        {
+            continue;
+        }
+        PBuf res = pbuf_like(&units[u].nodes);
+        for (usize i = 0; i < pbuf_count(&units[u].nodes); i += 1)
+        {
+            StringView l = pbuf_view(&units[u].nodes, i);
+            if (note_line(StringView::trim_start(l)))
+            {
+                continue;
+            }
+            if (!StringView::contains(l, "cb_nt["))
+            {
+                pbuf_copy(&mut res, &units[u].nodes, i);
+                continue;
+            }
+            // The line without its ` cb_nt[k].live = 0;` (the end of a drop).
+            String kept = String::new();
+            append_without_live(&mut kept, l);
+            usize ind = pbuf_ind(&units[u].nodes, i);
+            // The space before the statement goes with it: before a node's
+            // first statement that space is the last of the node's
+            // indentation.
+            if (ind > 0 && StringView::starts_with(l, "cb_nt["))
+            {
+                String spaced = sprintf(" %v", l);
+                String probe = String::new();
+                append_without_live(&mut probe, &spaced);
+                if (StringView::len(&probe) == StringView::len(&kept))
+                {
+                    ind -= 1;
+                }
+            }
+            pbuf_push(&mut res, ind, &kept);
+        }
+        units[u].nodes = res;
+    }
+}
+
+// Report 376: in a program that spawns, a function whose direct slice
+// parameters are tested at entry (`uint8_t lv_p_s = cb_live_in(…);`,
+// `gen::bind_direct_live`) runs its body with those flags as constants 0
+// when every test found no object over the slice: the body becomes an
+// always-inline helper `NAME__lvb` taking the flags, and `NAME` computes
+// them and calls it twice, once with zeros, so the C compiler drops the
+// element checks from the common copy as `CB_QUIET_CELLS` drops them in a
+// program that never spawns. What the body checks is unchanged: its flags
+// are the values the tests gave. A program that never spawns keeps its C.
+export fn version_live_entry_nodes(ref<Vec<Unit>, exclusive> units, ref<Vec<String>, shared> others)
+{
+    bool spawning = false;
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        if (spawns_nodes(&units[u].nodes))
+        {
+            spawning = true;
+        }
+    }
+    foreach (t in others)
+    {
+        if (spawns(t))
+        {
+            spawning = true;
+        }
+    }
+    if (!spawning)
+    {
+        return;
+    }
+    // Report 376 (Update 218): nor where no call can put an object over raw
+    // cells (`gen::quiet_cells`, an element's borrow counted as one here):
+    // that program is `CB_QUIET_CELLS`, its flags constants 0 already.
+    Vec<String> makers = Vec::new();
+    Vec::push(&mut makers, "cb_reclaim");
+    Vec::push(&mut makers, "cb_raw_move_in");
+    Vec::push(&mut makers, "cb_lib_enter");
+    Vec::push(&mut makers, "cb_entries_on");
+    Vec::push(&mut makers, "cb_elem_borrow");
+    Vec::push(&mut makers, "cb_elem_borrow_here");
+    Vec::push(&mut makers, "cb_elem_borrow_datum");
+    if (no_makers_nodes(units, others, &makers))
+    {
+        return;
+    }
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        if (units[u].pure_std || !StringView::contains(&units[u].nodes.pool, "uint8_t lv_p_"))
+        {
+            continue;
+        }
+        Vec<StackDef> defs = Vec::new();
+        defs_in_nodes(0, &units[u].nodes, &mut defs);
+        Vec<LiveSplit> splits = Vec::new();
+        foreach (d in &defs)
+        {
+            match (live_split_of(&units[u].nodes, d))
+            {
+                Some(s) : Vec::push(&mut splits, s),
+                None    : {},
+            }
+        }
+        if (Vec::len(&splits) == 0)
+        {
+            continue;
+        }
+        PBuf res = pbuf_like(&units[u].nodes);
+        usize next = 0;
+        usize n = pbuf_count(&units[u].nodes);
+        for (usize i = 0; i < n; i += 1)
+        {
+            if (next < Vec::len(&splits) && i == splits[next].head)
+            {
+                ref<LiveSplit, shared> s = &splits[next];
+                ref<PBuf, shared> b = &units[u].nodes;
+                // The helper: the body without its tests, the flags its
+                // parameters.
+                pbuf_push(&mut res, 0, &sprintf("static inline __attribute__((always_inline)) %s %s__lvb(%s, %s)", &s.ret, &s.name, &s.params, &s.flag_params));
+                for (usize m = s.head + 1; m <= s.close; m += 1)
+                {
+                    if (!HashSet::contains(&s.tests, m))
+                    {
+                        pbuf_copy(&mut res, b, m);
+                    }
+                }
+                // The function: the tests, then the helper.
+                pbuf_push(&mut res, 0, &pbuf_text(b, s.head));
+                pbuf_push(&mut res, 0, "{");
+                foreach (t in &s.test_lines)
+                {
+                    pbuf_copy(&mut res, b, *t);
+                }
+                String zeros = String::new();
+                for (usize k = 0; k < Vec::len(&s.flags); k += 1)
+                {
+                    String::append(&mut zeros, ", 0");
+                }
+                String vals = String::new();
+                foreach (f in &s.flags)
+                {
+                    String::appendf(&mut vals, ", %s", f);
+                }
+                String test = String::join(&s.flags, " | ");
+                if (s.ret == "void")
+                {
+                    pbuf_push(&mut res, 4, &sprintf("if (__builtin_expect((%s) == 0, 1)) { %s__lvb(%s%s); return; }", &test, &s.name, &s.args, &zeros));
+                    pbuf_push(&mut res, 4, &sprintf("%s__lvb(%s%s);", &s.name, &s.args, &vals));
+                }
+                else
+                {
+                    pbuf_push(&mut res, 4, &sprintf("if (__builtin_expect((%s) == 0, 1)) return %s__lvb(%s%s);", &test, &s.name, &s.args, &zeros));
+                    pbuf_push(&mut res, 4, &sprintf("return %s__lvb(%s%s);", &s.name, &s.args, &vals));
+                }
+                pbuf_push(&mut res, 0, "}");
+                i = s.close;
+                next += 1;
+                continue;
+            }
+            pbuf_copy(&mut res, &units[u].nodes, i);
+        }
+        units[u].nodes = res;
+    }
+}
+
+// One function `version_live_entry_nodes` splits: its definition's line
+// (`head`) to its closing brace (`close`), its return type, name,
+// parameters (as declared, and their names as arguments), the entry tests'
+// nodes (`tests`, in order `test_lines`) and flags (`flags`, declared as
+// the helper's `flag_params`).
+struct LiveSplit
+{
+    usize head;
+    usize close;
+    String ret;
+    String name;
+    String params;
+    String args;
+    HashSet<usize> tests;
+    Vec<usize> test_lines;
+    Vec<String> flags;
+    String flag_params;
+}
+
+// The split of `d` when it applies: a `static` definition (not inline, no
+// attribute), parameters each a declaration ending in its name (no function
+// pointer, no array), at least one entry test of a parameter before any
+// label or other test, and a body with no self tail call (its jump target
+// would precede the tests), `setjmp`, `alloca` or `va_` (which an
+// always-inline function may not hold).
+fn live_split_of(ref<PBuf, shared> b, ref<StackDef, shared> d) : Option<LiveSplit>
+{
+    usize head = d.open;
+    bool found = false;
+    while (head > 0)
+    {
+        head -= 1;
+        if (!pbuf_line_starts(b, head, "#line"))
+        {
+            found = true;
+            break;
+        }
+    }
+    if (!found || pbuf_ind(b, head) != 0)
+    {
+        return None;
+    }
+    StringView sig = pbuf_view(b, head);
+    if (!StringView::starts_with(sig, "static ") || StringView::contains(sig, "inline") || StringView::contains(sig, "__attribute__")
+        || StringView::contains(sig, "..."))
+    {
+        return None;
+    }
+    StringView name = def_name(sig)?;
+    usize at = StringView::find(sig, name)?;
+    StringView ret = StringView::trim(&sig[7..at]);
+    StringView after = &sig[at + StringView::len(name)..$];
+    if (!StringView::starts_with(after, "(") || !StringView::ends_with(after, ")"))
+    {
+        return None;
+    }
+    StringView plist = &after[1..StringView::len(after) - 1];
+    if (StringView::contains(plist, "(") || StringView::contains(plist, "[") || StringView::len(StringView::trim(plist)) == 0
+        || StringView::trim(plist) == "void")
+    {
+        return None;
+    }
+    Vec<String> names = Vec::new();
+    Vec<StringView> pieces = StringView::split(plist, ",");
+    foreach (p in &pieces)
+    {
+        StringView tp = StringView::trim(*p);
+        slice<u8, shared> pb = StringView::as_bytes(tp);
+        usize e = slice_len(pb);
+        usize s = e;
+        while (s > 0 && live_idb(pb[s - 1]))
+        {
+            s -= 1;
+        }
+        if (s == e || s == 0)
+        {
+            return None;
+        }
+        Vec::push(&mut names, String::copy(&tp[s..e]));
+    }
+    HashSet<usize> tests = HashSet::new();
+    Vec<usize> test_lines = Vec::new();
+    Vec<String> flags = Vec::new();
+    bool tests_over = false;
+    for (usize m = d.open + 1; m < d.close; m += 1)
+    {
+        StringView l = pbuf_view(b, m);
+        if (StringView::contains(l, "self_tail") || StringView::contains(l, "setjmp") || StringView::contains(l, "alloca")
+            || StringView::contains(l, "va_start") || StringView::contains(l, "__builtin_va"))
+        {
+            return None;
+        }
+        if (StringView::starts_with(l, "uint8_t lv_p_") && StringView::contains(l, " = cb_live_in((void *)(p_") && pbuf_ind(b, m) == 4)
+        {
+            if (tests_over)
+            {
+                return None;
+            }
+            StringView rest = &l[8..$];
+            usize eq = StringView::find(rest, " ")?;
+            Vec::push(&mut flags, String::copy(&rest[0..eq]));
+            HashSet::insert(&mut tests, m);
+            Vec::push(&mut test_lines, m);
+            continue;
+        }
+        if (Vec::len(&flags) > 0 && !pbuf_line_starts(b, m, "#line"))
+        {
+            tests_over = true;
+        }
+        if (Vec::len(&flags) == 0 && StringView::ends_with(l, ":;"))
+        {
+            return None;
+        }
+    }
+    if (Vec::len(&flags) == 0)
+    {
+        return None;
+    }
+    // A flag assigned in the body would differ between the copies.
+    for (usize m = d.open + 1; m < d.close; m += 1)
+    {
+        if (HashSet::contains(&tests, m))
+        {
+            continue;
+        }
+        StringView l = pbuf_view(b, m);
+        foreach (f in &flags)
+        {
+            if (StringView::contains(l, &sprintf("%s =", f)) || StringView::contains(l, &sprintf("&%s", f)))
+            {
+                return None;
+            }
+        }
+    }
+    Vec<String> fps = Vec::new();
+    foreach (f in &flags)
+    {
+        Vec::push(&mut fps, sprintf("uint8_t %s", f));
+    }
+    Some(LiveSplit {
+        .head = head,
+        .close = d.close,
+        .ret = String::copy(ret),
+        .name = String::copy(name),
+        .params = String::copy(plist),
+        .args = String::join(&names, ", "),
+        .tests = tests,
+        .test_lines = test_lines,
+        .flags = flags,
+        .flag_params = String::join(&fps, ", "),
+    })
+}
+
+// A byte of a C identifier.
+fn live_idb(u8 c) : bool
+{
+    ascii_is_alnum(c) || c == b'_'
+}
+
+// Update 218 (reports 376, 401): a frame's table of notes (D-0269,
+// `gen::notes_finish`) registered when its first entry is written, not on
+// entry. An entry not yet written is not live, and the unwind of a contained
+// fault ends only live entries (`end_note_table`), so a table registered
+// later ends the same values; a call that returns before writing any (a
+// merge sort's leaf) registers nothing. `cb_nt_on` is 0 (no thread), 1 (to
+// register) or 2 (registered). Only in a body that pushes no frame or
+// statement scope of the runtime's, so the depth the registration records
+// (`note_t::depth`, which orders the table among frames in the unwind) is the
+// same as at entry, and with no `setjmp`.
+export fn lazy_note_tables_nodes(ref<Vec<Unit>, exclusive> units)
+{
+    for (usize u = 0; u < Vec::len(units); u += 1)
+    {
+        if (!StringView::contains(&units[u].nodes.pool, "cb_notes_push(memset(cb_nt, 0, sizeof cb_nt), "))
+        {
+            continue;
+        }
+        Vec<StackDef> defs = Vec::new();
+        defs_in_nodes(0, &units[u].nodes, &mut defs);
+        // The push line of each body that qualifies, and its size text.
+        HashMap<usize, String> push_at = HashMap::new();
+        HashSet<usize> inside = HashSet::new();
+        foreach (d in &defs)
+        {
+            ref<PBuf, shared> b = &units[u].nodes;
+            Option<usize> push = None;
+            String count = String::new();
+            bool ok = true;
+            for (usize m = d.open + 1; m < d.close; m += 1)
+            {
+                StringView l = pbuf_view(b, m);
+                if (StringView::contains(l, "cb_frame_push") || StringView::contains(l, "cb_stmt_push") || StringView::contains(l, "setjmp"))
+                {
+                    ok = false;
+                }
+                if (StringView::starts_with(l, "if (cb_nt_on) cb_notes_push(memset(cb_nt, 0, sizeof cb_nt), ") && pbuf_ind(b, m) == 4)
+                {
+                    if (Option::is_some(&push))
+                    {
+                        ok = false;
+                    }
+                    push = Some(m);
+                    usize from = StringView::len("if (cb_nt_on) cb_notes_push(memset(cb_nt, 0, sizeof cb_nt), ");
+                    count = String::copy(&l[from..StringView::len(l) - 2]);
+                }
+            }
+            match (push)
+            {
+                Some(p) :
+                {
+                    if (ok)
+                    {
+                        HashMap::insert(&mut push_at, p, count);
+                        for (usize m = d.open + 1; m < d.close; m += 1)
+                        {
+                            HashSet::insert(&mut inside, m);
+                        }
+                    }
+                },
+                None    : {},
+            }
+        }
+        if (HashMap::len(&push_at) == 0)
+        {
+            continue;
+        }
+        PBuf res = pbuf_like(&units[u].nodes);
+        String cur = String::new();
+        for (usize i = 0; i < pbuf_count(&units[u].nodes); i += 1)
+        {
+            match (HashMap::get(&push_at, i))
+            {
+                Some(c) :
+                {
+                    cur = String::clone(c);
+                    continue;
+                },
+                None    : {},
+            }
+            if (!HashSet::contains(&inside, i))
+            {
+                pbuf_copy(&mut res, &units[u].nodes, i);
+                continue;
+            }
+            StringView l = pbuf_view(&units[u].nodes, i);
+            usize ind = pbuf_ind(&units[u].nodes, i);
+            if (StringView::contains(l, "] = (struct cb_note){"))
+            {
+                pbuf_push(&mut res, ind, &sprintf("if (cb_nt_on == 1) { cb_nt_on = 2; cb_notes_push(memset(cb_nt, 0, sizeof cb_nt), %s); }", &cur));
+            }
+            if (StringView::contains(l, "if (cb_nt_on) cb_notes_pop();"))
+            {
+                String t = StringView::replace(l, "if (cb_nt_on) cb_notes_pop();", "if (cb_nt_on == 2) cb_notes_pop();");
+                pbuf_push(&mut res, ind, &t);
+                continue;
+            }
+            pbuf_copy(&mut res, &units[u].nodes, i);
+        }
+        units[u].nodes = res;
+    }
+}

@@ -1,0 +1,239 @@
+// H1 on the loopback: the patched std::http server and client with each other.
+// Usage: h1loop CERTS-DIR. Each case prints `ok` or `FAIL`; the last line is the tally.
+//   - bind_tls with a configuration; Response.url and .tls; HttpConnection::tls_info
+//   - a cnsa2 server and client (ML-KEM-1024, an ML-DSA-87 chain) through HttpClient.tls
+//   - a client certificate through HttpClient.tls.identity, required by the server
+//   - a cnsa2 client against a classical server: refused, HttpTlsFailure
+//   - https_only: an http URL is InsecureUrl and nothing connects
+//   - a same-server redirect chain: Response.url is the last URL
+import std;
+
+fn group_name(TlsGroup g) : str
+{
+    match (g)
+    {
+        GroupX25519         : "x25519",
+        GroupP256           : "p256",
+        GroupP384           : "p384",
+        GroupX25519MlKem768 : "x25519mlkem768",
+        GroupP256MlKem768   : "secp256r1mlkem768",
+        GroupP384MlKem1024  : "secp384r1mlkem1024",
+        GroupMlKem768       : "mlkem768",
+        GroupMlKem1024      : "mlkem1024",
+    }
+}
+
+fn tls_text(ref<Option<TlsInfo>, shared> t) : String
+{
+    match (t)
+    {
+        Some(i) : sprintf("%s pq=%v", group_name(i.group), i.post_quantum),
+        None    : String::copy("-"),
+    }
+}
+
+fn file(StringView dir, StringView family, StringView name) : String
+{
+    String path = String::copy(dir);
+    String::append(&mut path, "/");
+    String::append(&mut path, family);
+    String::append(&mut path, "/");
+    String::append(&mut path, name);
+    Result::unwrap(read_file(&path))
+}
+
+// Serves `count` connections, one request each: `/hop` redirects to `/end`, everything else
+// answers with what the server's side of the handshake negotiated. The result is the text of
+// the first failure, or empty.
+fn serve(HttpServer s, usize count) : String
+{
+    String failure = String::new();
+    foreach (i in 0..count)
+    {
+        HttpConnection c = match (HttpServer::accept(&mut s))
+        {
+            Ok(c)  : c,
+            Err(e) : return String::copy(HttpError::text(&e)),
+        };
+        // Before the handshake there is nothing to report.
+        if (Option::is_some(&HttpConnection::tls_info(&c)) || Vec::len(&HttpConnection::peer_certificates(&c)) != 0)
+        {
+            return String::copy("tls_info before the handshake");
+        }
+        match (HttpConnection::request(&mut c))
+        {
+            Ok(Some(r)) :
+            {
+                String body = tls_text(&HttpConnection::tls_info(&c));
+                Vec<Header> headers = Vec::new();
+                if (r.url == "/who")
+                {
+                    // The client's certificates as the handshake kept them.
+                    Vec<Certificate> sent = HttpConnection::peer_certificates(&c);
+                    overwrite(&mut body, sprintf("certs=%v", Vec::len(&sent)));
+                    foreach (one in &sent)
+                    {
+                        String::append(&mut body, " [");
+                        String::append(&mut body, &one.common_name);
+                        String::append(&mut body, "]");
+                    }
+                }
+                if (r.url == "/hop")
+                {
+                    Vec::push(&mut headers, Header::new("Location", "/end?x=1"));
+                    _ = HttpConnection::respond(&mut c, 302, &headers, &Vec::new<u8>());
+                }
+                else
+                {
+                    _ = HttpConnection::respond(&mut c, 200, &headers, StringView::as_bytes(&body));
+                }
+            },
+            Ok(None)    : {},
+            Err(e)      :
+            {
+                if (StringView::len(&failure) == 0)
+                {
+                    overwrite(&mut failure, String::copy(HttpError::text(&e)));
+                }
+            },
+        }
+        HttpConnection::close(&mut c);
+    }
+    failure
+}
+
+struct Tally
+{
+    usize ok;
+    usize bad;
+}
+
+fn check(ref<Tally, exclusive> t, StringView name, StringView got, StringView want)
+{
+    if (got == want)
+    {
+        t.ok += 1;
+        printf("ok   %v: %v\n", name, got);
+    }
+    else
+    {
+        t.bad += 1;
+        printf("FAIL %v: got [%v] want [%v]\n", name, got, want);
+    }
+}
+
+// One GET of `path` from a server of `family` under `server_config`, by a client under
+// `client_config`: "STATUS URL-PATH client=TLS server=BODY; server: FAILURE" or "err TEXT; server: FAILURE".
+fn run(
+    StringView dir,
+    StringView family,
+    TlsConfig server_config,
+    TlsConfig client_config,
+    StringView path,
+    usize connections,
+) : String
+{
+    PrivateKey key = Result::unwrap(PrivateKey::from_pem(&file(dir, family, "leaf.key")));
+    Vec<Certificate> chain = certificates_from_pem(&file(dir, family, "full.pem"));
+    Vec<Certificate> root = certificates_from_pem(&file(dir, family, "root.pem"));
+    TrustStore roots = TrustStore::new();
+    TrustStore::add(&mut roots, Certificate::clone(&root[0]));
+    HttpServer s = Result::unwrap(HttpServer::bind_tls(SocketAddr::new(IpAddr::localhost_v4(), 0), key, chain, server_config));
+    s.timeout_ms = 10000;
+    u16 port = HttpServer::local_addr(&s).port;
+    auto server = spawn(serve, s, connections);
+    HttpClient c = HttpClient::new();
+    overwrite(&mut c.roots, Some(roots));
+    overwrite(&mut c.tls, client_config);
+    c.timeout_ms = 10000;
+    Request req = Request::new("GET", &sprintf("https://localhost:%u%v", port, path));
+    String out = match (HttpClient::send(&mut c, &req))
+    {
+        Ok(r)  :
+        {
+            Url u = Result::unwrap(Url::parse(&r.url));
+            bool same_port = u.port == port && u.scheme == "https" && u.host == "localhost";
+            sprintf("%u %v%v client=%v server=%v", r.status, if (same_port) { "" } else { "WRONG-ORIGIN " }, &Url::target(&u), &tls_text(&r.tls), &Result::unwrap(Response::text(&r)))
+        },
+        Err(e) : sprintf("err %s", HttpError::text(&e)),
+    };
+    String failure = join(server);
+    String::append(&mut out, "; server: ");
+    if (StringView::len(&failure) == 0)
+    {
+        String::append(&mut out, "fine");
+    }
+    else
+    {
+        String::append(&mut out, &failure);
+    }
+    out
+}
+
+fn with_identity(TlsConfig c, StringView dir, StringView family) : TlsConfig
+{
+    PrivateKey key = Result::unwrap(PrivateKey::from_pem(&file(dir, family, "client.key")));
+    Vec<Certificate> chain = certificates_from_pem(&file(dir, family, "client_full.pem"));
+    overwrite(&mut c.identity, Some(ClientIdentity { .key = key, .chain = chain }));
+    c
+}
+
+fn asking(TlsConfig c, StringView dir, StringView family) : TlsConfig
+{
+    Vec<Certificate> root = certificates_from_pem(&file(dir, family, "root.pem"));
+    TrustStore roots = TrustStore::new();
+    TrustStore::add(&mut roots, Certificate::clone(&root[0]));
+    overwrite(&mut c.client_roots, Some(roots));
+    c.require_client_certificate = true;
+    c
+}
+
+// cnsa2 without the status requirement (the staple and CRL cases are std::tls's own).
+fn cnsa2_no_status() : TlsConfig
+{
+    TlsConfig c = TlsConfig::cnsa2();
+    c.certificates.require_status = false;
+    c.request_status = false;
+    c
+}
+
+fn main() : u8
+{
+    String dir = Result::unwrap(arg(0));
+    Tally t = Tally { .ok = 0, .bad = 0 };
+    check(&mut t, "standard both sides", &run(&dir, "p256", TlsConfig::standard(), TlsConfig::standard(), "/a?b=c", 1),
+          "200 /a?b=c client=x25519mlkem768 pq=true server=x25519mlkem768 pq=true; server: fine");
+    check(&mut t, "cnsa2 both sides, an ML-DSA-87 chain", &run(&dir, "mldsa87", cnsa2_no_status(), cnsa2_no_status(), "/", 1),
+          "200 / client=mlkem1024 pq=true server=mlkem1024 pq=true; server: fine");
+    check(&mut t, "a classical-only server configuration reaches the handshake", &run(&dir, "p384", TlsConfig::cnsa1(), TlsConfig::standard(), "/", 1),
+          "200 / client=p384 pq=false server=p384 pq=false; server: fine");
+    check(&mut t, "a cnsa2 client, a cnsa1 server: refused", &run(&dir, "p384", TlsConfig::cnsa1(), cnsa2_no_status(), "/", 1),
+          "err the peer refused the handshake (alert 40): it found no cipher suite, key-exchange group or signature algorithm in common; server: TLS handshake failed");
+    check(&mut t, "a client certificate, required", &run(&dir, "p256", asking(TlsConfig::standard(), &dir, "p256"), with_identity(TlsConfig::standard(), &dir, "p256"), "/", 1),
+          "200 / client=x25519mlkem768 pq=true server=x25519mlkem768 pq=true; server: fine");
+    check(&mut t, "the client's certificates on the connection", &run(&dir, "p256", asking(TlsConfig::standard(), &dir, "p256"), with_identity(TlsConfig::standard(), &dir, "p256"), "/who", 1),
+          "200 /who client=x25519mlkem768 pq=true server=certs=1 [p256 client]; server: fine");
+    check(&mut t, "a client chain of three: all of them, the client's own first", &run(&dir, "mldsa87x2", asking(cnsa2_no_status(), &dir, "mldsa87x2"), with_identity(cnsa2_no_status(), &dir, "mldsa87x2"), "/who", 1),
+          "200 /who client=mlkem1024 pq=true server=certs=3 [mldsa87x2 client] [mldsa87x2 intermediate 2] [mldsa87x2 intermediate 1]; server: fine");
+    check(&mut t, "no client certificate asked: none on the connection", &run(&dir, "p256", TlsConfig::standard(), with_identity(TlsConfig::standard(), &dir, "p256"), "/who", 1),
+          "200 /who client=x25519mlkem768 pq=true server=certs=0; server: fine");
+    check(&mut t, "a client certificate required, none configured", &run(&dir, "p256", asking(TlsConfig::standard(), &dir, "p256"), TlsConfig::standard(), "/", 1),
+          "err the peer requires a client certificate (alert 116); server: TLS handshake failed");
+    check(&mut t, "a redirect on the same origin: the last URL", &run(&dir, "p256", TlsConfig::standard(), TlsConfig::standard(), "/hop", 2),
+          "200 /end?x=1 client=x25519mlkem768 pq=true server=x25519mlkem768 pq=true; server: fine");
+    // https_only: an http URL is refused before anything connects (the listener sees no one).
+    TcpListener plain = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    TcpListener::set_accept_timeout_ms(&mut plain, 300);
+    HttpClient c = HttpClient::new();
+    c.https_only = true;
+    Request req = Request::new("GET", &sprintf("http://localhost:%u/", TcpListener::local_addr(&plain).port));
+    String got = match (HttpClient::send(&mut c, &req))
+    {
+        Ok(_)  : String::copy("answered"),
+        Err(e) : String::copy(HttpError::text(&e)),
+    };
+    String::append(&mut got, if (Result::is_ok(&TcpListener::accept(&mut plain))) { "; a connection arrived" } else { "; no connection" });
+    check(&mut t, "https_only, an http URL", &got, "an http URL was refused: the client is https only; no connection");
+    printf("h1loop: %v passed, %v failed\n", t.ok, t.bad);
+    if (t.bad == 0) { 0 } else { 1 }
+}

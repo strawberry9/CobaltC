@@ -1,0 +1,331 @@
+// The targets of the constant-time harness (impl/tests/ct): each marks its
+// secret bytes for valgrind's memcheck (ct_driver.c), runs one operation,
+// and marks the results public before it looks at them. run.sh runs each
+// under valgrind and reads the reports. Usage: ct_targets TARGET, one of
+//   leak-branch leak-index leak-random   toys that must be reported
+//   x25519 digest-eq secretbytes-eq
+//   mlkem768-keygen mlkem768-encaps mlkem768-decaps (and mlkem1024-...)
+//   mldsa44-keygen mldsa44-sign mldsa44-sign-det (and mldsa65-..., mldsa87-...)
+// A target prints one line; outside valgrind it only runs the operation.
+import std;
+extern "./ct_driver.c";
+
+unsafe extern fn ct_secret(rawptr<u8> p, usize n);
+
+unsafe extern fn ct_public(rawptr<u8> p, usize n);
+
+unsafe extern fn ct_phase(i32 n);
+
+unsafe extern fn ct_random_secret(i32 on);
+
+// trusted: [Extern-Call] ct_secret only tells valgrind about the slice's own bytes; it writes nothing.
+fn mark_secret(slice<u8, exclusive> s)
+{
+    if (slice_len(s) > 0)
+    {
+        rawptr<u8> p = rawptr_of(&mut s[0]);
+        unsafe
+        {
+            ct_secret(p, slice_len(s));
+        }
+    }
+}
+
+// trusted: [Extern-Call] ct_public only tells valgrind about the slice's own bytes; it writes nothing.
+fn mark_public(slice<u8, exclusive> s)
+{
+    if (slice_len(s) > 0)
+    {
+        rawptr<u8> p = rawptr_of(&mut s[0]);
+        unsafe
+        {
+            ct_public(p, slice_len(s));
+        }
+    }
+}
+
+// A result computed from secrets, made public so that the target can branch
+// on it: through memory, which is what valgrind tracks.
+fn public_bool(bool b) : bool
+{
+    array<bool, 1> r = [b];
+    rawptr<bool> p = rawptr_of(&mut r[0]);
+    // trusted: [Extern-Call] ct_public is told about the one byte of r.
+    unsafe
+    {
+        ct_public(reinterpret_ptr<u8>(p), 1);
+    }
+    r[0]
+}
+
+// trusted: [Extern-Call] the two calls pass numbers only.
+fn phase(i32 n)
+{
+    unsafe
+    {
+        ct_phase(n);
+    }
+}
+
+// trusted: [Extern-Call] the call passes a number only.
+fn random_secret(i32 on)
+{
+    unsafe
+    {
+        ct_random_secret(on);
+    }
+}
+
+// A copy of a secret's bytes, marked public, to print a check value from.
+fn published(slice<u8, shared> s) : Vec<u8>
+{
+    Vec<u8> v = Vec::from_slice(s);
+    mark_public(&mut v);
+    v
+}
+
+fn pattern(usize n, u8 seed) : Vec<u8>
+{
+    Vec<u8> v = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut v, seed ^ narrow_wrapping<u8>(i * 37 + 11));
+    }
+    v
+}
+
+// The toy that leaks by a branch: a comparison that stops at the first
+// difference.
+fn leaky_eq(slice<u8, shared> a, slice<u8, shared> b) : bool
+{
+    for (usize i = 0; i < slice_len(a); i += 1)
+    {
+        if (a[i] != b[i])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The toy that leaks by an address: a table read at a secret index.
+fn leaky_lookup(ref<array<u8, 256>, shared> table, slice<u8, shared> key) : u8
+{
+    u8 acc = 0;
+    for (usize i = 0; i < slice_len(key); i += 1)
+    {
+        acc = acc ^ table[widen<usize>(key[i])];
+    }
+    acc
+}
+
+fn mlkem(MlKemParams p, StringView op) : u8
+{
+    Vec<u8> seed = pattern(64, 0x5C);
+    if (op == "keygen")
+    {
+        // Secret: the seed. The matrix seed rho is derived from it and is
+        // public by the algorithm: reports under sample_ntt are expected.
+        mark_secret(&mut seed);
+        phase(1);
+        MlKemKey key = Option::unwrap(MlKemKey::from_seed(p, &seed));
+        phase(2);
+        Vec<u8> ek = published(&MlKemKey::encapsulation_key(&key));
+        printf("keygen ek[0..4] %s\n", &to_hex(&ek[0..4]));
+        return 0;
+    }
+    if (op == "encaps")
+    {
+        // Secret: the randomness (everything the secure source gives during
+        // the call). The key is public.
+        MlKemKey key = Option::unwrap(MlKemKey::from_seed(p, &seed));
+        Vec<u8> ek = MlKemKey::encapsulation_key(&key);
+        random_secret(1);
+        phase(1);
+        MlKemEncapsulation e = Option::unwrap(ml_kem_encapsulate(p, &ek));
+        phase(2);
+        random_secret(0);
+        Vec<u8> c = published(&e.ciphertext);
+        Vec<u8> k = published(SecretBytes::as_slice(&e.shared_secret));
+        printf("encaps c[0..4] %s k[0..4] %s\n", &to_hex(&c[0..4]), &to_hex(&k[0..4]));
+        return 0;
+    }
+    // decaps. Secret: the key (made from a secret seed; phase 0 is that key
+    // generation, with its expected reports) and the result. The ciphertexts
+    // are public: one valid, one changed (implicit rejection), and the two
+    // must take the same path.
+    MlKemKey pub_key = Option::unwrap(MlKemKey::from_seed(p, &seed));
+    MlKemEncapsulation e = Option::unwrap(ml_kem_encapsulate(p, &MlKemKey::encapsulation_key(&pub_key)));
+    Vec<u8> good = Vec::clone(&e.ciphertext);
+    Vec<u8> bad = Vec::clone(&e.ciphertext);
+    bad[9] = bad[9] ^ 0x20;
+    mark_secret(&mut seed);
+    MlKemKey key = Option::unwrap(MlKemKey::from_seed(p, &seed));
+    phase(1);
+    SecretBytes k1 = Option::unwrap(MlKemKey::decapsulate(&key, &good));
+    SecretBytes k2 = Option::unwrap(MlKemKey::decapsulate(&key, &bad));
+    phase(2);
+    Vec<u8> a = published(SecretBytes::as_slice(&k1));
+    Vec<u8> b = published(SecretBytes::as_slice(&k2));
+    Vec<u8> want = published(SecretBytes::as_slice(&e.shared_secret));
+    printf("decaps valid agrees %v, changed differs %v\n", digest_eq(&a, &want), !digest_eq(&b, &want));
+    0
+}
+
+fn mldsa(MlDsaParams p, StringView op) : u8
+{
+    Vec<u8> seed = pattern(32, 0x3A);
+    Vec<u8> msg = pattern(48, 0x71);
+    if (op == "keygen")
+    {
+        // Secret: the seed. The matrix seed rho and the public key are
+        // derived from it and are public by the algorithm; the secret
+        // vectors are drawn by rejection (FIPS 204 Algorithm 33), which
+        // decides on values that are then discarded.
+        mark_secret(&mut seed);
+        phase(1);
+        MlDsaKey key = Option::unwrap(MlDsaKey::from_seed(p, &seed));
+        phase(2);
+        Vec<u8> pk = published(&MlDsaKey::public_key(&key));
+        printf("keygen pk[0..4] %s\n", &to_hex(&pk[0..4]));
+        return 0;
+    }
+    // sign (hedged) and sign-det. Secret: the key (made from a secret seed
+    // before phase 1) and, for the hedged form, the randomness. The message
+    // and the context are public. Only the decision whether an attempt is
+    // kept may be reported.
+    mark_secret(&mut seed);
+    MlDsaKey key = Option::unwrap(MlDsaKey::from_seed(p, &seed));
+    Vec<u8> none = Vec::new();
+    if (op == "sign")
+    {
+        random_secret(1);
+    }
+    phase(1);
+    Option<Vec<u8>> made = if (op == "sign") { MlDsaKey::sign(&key, &msg, &none) } else { MlDsaKey::sign_deterministic(&key, &msg, &none) };
+    phase(2);
+    random_secret(0);
+    Vec<u8> sig = published(&Option::unwrap(made));
+    Vec<u8> pk = published(&MlDsaKey::public_key(&key));
+    printf("%v sig[0..4] %s verifies %v\n", op, &to_hex(&sig[0..4]), ml_dsa_verify(p, &pk, &msg, &none, &sig));
+    0
+}
+
+fn main() : u8
+{
+    if (arg_count() != 1)
+    {
+        eprintf("usage: ct_targets TARGET\n");
+        return 2;
+    }
+    String target = Result::unwrap(arg(0));
+    Vec<u8> a = pattern(32, 1);
+    Vec<u8> b = pattern(32, 1);
+    b[20] = b[20] ^ 1;
+    if (target == "leak-branch")
+    {
+        mark_secret(&mut a);
+        phase(1);
+        bool r = leaky_eq(&a, &b);
+        phase(2);
+        printf("leak-branch %v\n", public_bool(r));
+        return 0;
+    }
+    if (target == "leak-index")
+    {
+        array<u8, 256> table = [0; 256];
+        for (usize i = 0; i < 256; i += 1)
+        {
+            table[i] = narrow_wrapping<u8>(i * 5 + 1);
+        }
+        mark_secret(&mut a);
+        phase(1);
+        array<u8, 1> r = [leaky_lookup(&table, &a)];
+        phase(2);
+        mark_public(&mut r);
+        printf("leak-index %d\n", r[0]);
+        return 0;
+    }
+    if (target == "leak-random")
+    {
+        // Proves that bytes from the secure random source are marked: the
+        // same early-exit comparison, on random bytes.
+        array<u8, 32> r = [0; 32];
+        random_secret(1);
+        os_random_bytes(&mut r);
+        random_secret(0);
+        phase(1);
+        bool e = leaky_eq(&r, &b);
+        phase(2);
+        printf("leak-random %v\n", public_bool(e));
+        return 0;
+    }
+    if (target == "x25519")
+    {
+        // Secret: the private key, in both functions.
+        array<u8, 32> peer = x25519_public_key(&b);
+        mark_secret(&mut a);
+        phase(1);
+        array<u8, 32> mine = x25519_public_key(&a);
+        Option<array<u8, 32>> shared = x25519(&a, &peer);
+        phase(2);
+        mark_public(&mut mine);
+        match (shared)
+        {
+            Some(s) :
+            {
+                array<u8, 32> t = s;
+                mark_public(&mut t);
+                printf("x25519 %s %s\n", &to_hex(&mine[0..4]), &to_hex(&t[0..4]));
+            },
+            None    : printf("x25519 none\n"),
+        }
+        return 0;
+    }
+    if (target == "digest-eq")
+    {
+        mark_secret(&mut a);
+        mark_secret(&mut b);
+        phase(1);
+        bool r = digest_eq(&a, &b);
+        phase(2);
+        printf("digest-eq %v\n", public_bool(r));
+        return 0;
+    }
+    if (target == "secretbytes-eq")
+    {
+        mark_secret(&mut a);
+        mark_secret(&mut b);
+        SecretBytes x = SecretBytes::from_slice(&a);
+        SecretBytes y = SecretBytes::from_slice(&b);
+        SecretBytes z = SecretBytes::from_slice(&a);
+        phase(1);
+        bool r1 = SecretBytes::eq(&x, &y);
+        bool r2 = SecretBytes::eq(&x, &z);
+        phase(2);
+        printf("secretbytes-eq %v %v\n", public_bool(r1), public_bool(r2));
+        return 0;
+    }
+    if (StringView::starts_with(&target, "mlkem768-"))
+    {
+        return mlkem(MlKem768, &target[9..$]);
+    }
+    if (StringView::starts_with(&target, "mlkem1024-"))
+    {
+        return mlkem(MlKem1024, &target[10..$]);
+    }
+    if (StringView::starts_with(&target, "mldsa44-"))
+    {
+        return mldsa(MlDsa44, &target[8..$]);
+    }
+    if (StringView::starts_with(&target, "mldsa65-"))
+    {
+        return mldsa(MlDsa65, &target[8..$]);
+    }
+    if (StringView::starts_with(&target, "mldsa87-"))
+    {
+        return mldsa(MlDsa87, &target[8..$]);
+    }
+    eprintf("unknown target\n");
+    2
+}

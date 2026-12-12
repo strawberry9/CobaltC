@@ -1,0 +1,1398 @@
+// `std::crypto::mldsa` (spec/21 §2m): ML-DSA-44, ML-DSA-65 and ML-DSA-87, the
+// module-lattice digital signature of FIPS 204. Key generation from a 32-byte
+// seed, signing (hedged and deterministic, pure ML-DSA with a context) and
+// verification. Written from the standard; the algorithm numbers in the
+// comments are FIPS 204's.
+//
+// Timing. Key generation and signing touch secrets: no branch, no array index
+// and no division depends on one, except where the standard itself decides by
+// a secret value and each such place says so: the rejection sampling of the
+// secret vectors from their seed (`rej_bounded_poly`), the challenge of an
+// attempt (`sample_in_ball`, over a value the signature publishes when the
+// attempt is kept), and the one decision of the signing loop, whether an
+// attempt is kept. The arithmetic on secret coefficients wraps (`wrapping_*`
+// and masks; each function states the ranges that keep it from wrapping), so
+// no overflow check stands on a secret either. Verification, over public
+// values only, need not be constant-time.
+
+// Clears a polynomial that held secret coefficients, by the volatile store.
+fn wipe_poly(ref<array<i32, 256>, exclusive> p)
+{
+    zeroize_value<array<i32, 256>>(p);
+}
+
+fn wipe_polys(ref<Vec<array<i32, 256>>, exclusive> v)
+{
+    for (usize i = 0; i < Vec::len(v); i += 1)
+    {
+        wipe_poly(&mut v[i]);
+    }
+}
+
+// ---- Parameters (FIPS 204 §4, table 1) ----
+
+/// An ML-DSA parameter set (FIPS 204 §4).
+///
+/// - `MlDsa44`: security category 2; public key 1312 bytes, signature 2420. Approved by neither CNSA 2.0
+///   nor the Australian ISM; here because peers present it.
+/// - `MlDsa65`: category 3; public key 1952 bytes, signature 3309.
+/// - `MlDsa87`: category 5; public key 2592 bytes, signature 4627. The set CNSA 2.0 requires.
+export enum MlDsaParams
+{
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+}
+
+// The modulus q = 2^23 - 2^13 + 1 and the number of dropped bits d.
+const i32 MLDSA_Q = 8380417;
+const u32 MLDSA_D = 13;
+
+// q⁻¹ mod 2^32; 2^32 mod q; 2^64 mod q; 2^64 / 256 mod q.
+const i32 MLDSA_QINV = 58728449;
+const i32 MLDSA_R = 4193792;
+const i32 MLDSA_R2 = 2365951;
+const i32 MLDSA_INV256_R2 = 41978;
+
+// The gamma2 of ML-DSA-44, (q - 1) / 88, and of the other two, (q - 1) / 32.
+const i32 GAMMA2_88 = 95232;
+const i32 GAMMA2_32 = 261888;
+
+// One parameter set's numbers: the matrix is k × l; `c_len` is lambda / 4, the
+// bytes of the challenge seed; `z_bits` is 1 + bitlen(gamma1 - 1); `eta_bits`
+// is bitlen(2·eta); `w1_bits` is bitlen((q - 1) / (2·gamma2) - 1).
+struct Shape
+{
+    usize k;
+    usize l;
+    i32 eta;
+    u32 eta_bits;
+    usize tau;
+    usize c_len;
+    i32 gamma1;
+    u32 z_bits;
+    i32 gamma2;
+    u32 w1_bits;
+    usize omega;
+    i32 beta;
+}
+
+fn shape_of(MlDsaParams p) : Shape
+{
+    match (p)
+    {
+        MlDsa44 : Shape {
+            .k = 4,
+            .l = 4,
+            .eta = 2,
+            .eta_bits = 3,
+            .tau = 39,
+            .c_len = 32,
+            .gamma1 = 131072,
+            .z_bits = 18,
+            .gamma2 = GAMMA2_88,
+            .w1_bits = 6,
+            .omega = 80,
+            .beta = 78,
+        },
+        MlDsa65 : Shape {
+            .k = 6,
+            .l = 5,
+            .eta = 4,
+            .eta_bits = 4,
+            .tau = 49,
+            .c_len = 48,
+            .gamma1 = 524288,
+            .z_bits = 20,
+            .gamma2 = GAMMA2_32,
+            .w1_bits = 4,
+            .omega = 55,
+            .beta = 196,
+        },
+        MlDsa87 : Shape {
+            .k = 8,
+            .l = 7,
+            .eta = 2,
+            .eta_bits = 3,
+            .tau = 60,
+            .c_len = 64,
+            .gamma1 = 524288,
+            .z_bits = 20,
+            .gamma2 = GAMMA2_32,
+            .w1_bits = 4,
+            .omega = 75,
+            .beta = 120,
+        },
+    }
+}
+
+// The lengths of the encodings (FIPS 204 table 2).
+fn public_len(ref<Shape, shared> s) : usize
+{
+    32 + 320 * s.k
+}
+
+fn signature_len(ref<Shape, shared> s) : usize
+{
+    s.c_len + s.l * 32 * widen<usize>(s.z_bits) + s.omega + s.k
+}
+
+fn expanded_len(ref<Shape, shared> s) : usize
+{
+    128 + 32 * ((s.k + s.l) * widen<usize>(s.eta_bits) + 13 * s.k)
+}
+
+/// The length in bytes of a public key of the set `p`: 1312, 1952 or 2592.
+export fn ml_dsa_public_key_len(MlDsaParams p) : usize
+{
+    public_len(&shape_of(p))
+}
+
+/// The length in bytes of a signature of the set `p`: 2420, 3309 or 4627.
+export fn ml_dsa_signature_len(MlDsaParams p) : usize
+{
+    signature_len(&shape_of(p))
+}
+
+// ---- Arithmetic modulo q ----
+//
+// A coefficient is an `i32`. Products go through Montgomery reduction with
+// R = 2^32; sums are left unreduced while they fit, and each function says
+// what it needs of its input and gives of its output.
+
+// a / 2^32 mod q, strictly between -q and q, for |a| below 2^31 · q.
+// Constant-time: one multiplication each way and a shift.
+fn mont_reduce(i64 a) : i32
+{
+    i32 t = wrapping_mul(narrow_wrapping<i32>(a), MLDSA_QINV);
+    narrow_wrapping<i32>(wrapping_sub(a, widen<i64>(t) * widen<i64>(MLDSA_Q)) >> 32)
+}
+
+// a · b / 2^32 mod q, between -q and q.
+fn mldsa_mont_mul(i32 a, i32 b) : i32
+{
+    mont_reduce(widen<i64>(a) * widen<i64>(b))
+}
+
+// A value congruent to a, between -6283008 and 6283008, for any a up to
+// 2^31 - 2^22 - 1: q is 2^23 - 2^13 + 1, so the bits from 23 up fold down.
+fn reduce32(i32 a) : i32
+{
+    i32 t = wrapping_add(a, 4194304) >> 23;
+    wrapping_sub(a, wrapping_mul(t, MLDSA_Q))
+}
+
+// a + q when a is negative: mask, no branch.
+fn add_q_if_negative(i32 a) : i32
+{
+    wrapping_add(a, (a >> 31) & MLDSA_Q)
+}
+
+// The representative of a in [0, q).
+fn freeze(i32 a) : i32
+{
+    add_q_if_negative(reduce32(a))
+}
+
+// For a in [0, q): the representative in [-(q-1)/2, (q-1)/2]. Mask, no branch.
+fn centered(i32 a) : i32
+{
+    i32 over = wrapping_sub(4190208, a) >> 31;
+    wrapping_sub(a, over & MLDSA_Q)
+}
+
+// The powers of the 512th root of unity 1753 in the order the transform
+// uses them (FIPS 204 appendix B): `z[i]` is 1753^brv(i) · 2^32 mod q, brv
+// the 8-bit reversal. Computed, not written out, to keep `std` small; the
+// values are public.
+fn zetas_table() : array<i32, 256>
+{
+    array<i32, 256> z = [0; 256];
+    i64 power = 1;
+    for (usize i = 0; i < 256; i += 1)
+    {
+        usize r = 0;
+        for (u32 b = 0; b < 8; b += 1)
+        {
+            r = r | (((i >> b) & 1) << (7 - b));
+        }
+        z[r] = narrow<i32>(power * widen<i64>(MLDSA_R) % widen<i64>(MLDSA_Q));
+        power = power * 1753 % widen<i64>(MLDSA_Q);
+    }
+    z
+}
+
+// The number-theoretic transform, in place (algorithm 41). Input
+// coefficients below q in size; output below 9q in size.
+fn mldsa_ntt(ref<array<i32, 256>, exclusive> w, ref<array<i32, 256>, shared> zetas)
+{
+    usize m = 0;
+    usize len = 128;
+    while (len >= 1)
+    {
+        usize start = 0;
+        while (start < 256)
+        {
+            m += 1;
+            i32 z = zetas[m];
+            for (usize j = start; j < start + len; j += 1)
+            {
+                i32 t = mldsa_mont_mul(z, w[j + len]);
+                w[j + len] = wrapping_sub(w[j], t);
+                w[j] = wrapping_add(w[j], t);
+            }
+            start += 2 * len;
+        }
+        len = len / 2;
+    }
+}
+
+// The inverse transform, in place (algorithm 42), times 2^32: it undoes the
+// 2^-32 one `mldsa_mont_mul` of transformed values leaves. Input coefficients
+// below q in size; output between -q and q.
+fn inv_ntt(ref<array<i32, 256>, exclusive> w, ref<array<i32, 256>, shared> zetas)
+{
+    usize m = 256;
+    usize len = 1;
+    while (len < 256)
+    {
+        usize start = 0;
+        while (start < 256)
+        {
+            m -= 1;
+            i32 z = 0 - zetas[m];
+            for (usize j = start; j < start + len; j += 1)
+            {
+                i32 t = w[j];
+                w[j] = wrapping_add(t, w[j + len]);
+                w[j + len] = mldsa_mont_mul(z, wrapping_sub(t, w[j + len]));
+            }
+            start += 2 * len;
+        }
+        len = len * 2;
+    }
+    for (usize j = 0; j < 256; j += 1)
+    {
+        w[j] = mldsa_mont_mul(MLDSA_INV256_R2, w[j]);
+    }
+}
+
+// acc += a ∘ b / 2^32, coefficient by coefficient in the transform domain.
+// Each product is between -q and q.
+fn mul_acc(ref<array<i32, 256>, exclusive> acc, ref<array<i32, 256>, shared> a, ref<array<i32, 256>, shared> b)
+{
+    for (usize i = 0; i < 256; i += 1)
+    {
+        acc[i] = wrapping_add(acc[i], mldsa_mont_mul(a[i], b[i]));
+    }
+}
+
+// Every coefficient to its representative in [0, q).
+fn freeze_poly(ref<array<i32, 256>, exclusive> p)
+{
+    for (usize i = 0; i < 256; i += 1)
+    {
+        p[i] = freeze(p[i]);
+    }
+}
+
+// Every coefficient to a representative between -6283008 and 6283008.
+fn reduce_poly(ref<array<i32, 256>, exclusive> p)
+{
+    for (usize i = 0; i < 256; i += 1)
+    {
+        p[i] = reduce32(p[i]);
+    }
+}
+
+// All ones when some coefficient of `p`, each in [-(q-1)/2, (q-1)/2], is
+// `bound` or more in size, else 0. Every coefficient is looked at, whatever
+// the others are.
+fn exceeds_mask(ref<array<i32, 256>, shared> p, i32 bound) : i32
+{
+    i32 any = 0;
+    for (usize i = 0; i < 256; i += 1)
+    {
+        i32 a = p[i];
+        i32 sign = a >> 31;
+        i32 size = wrapping_sub(a ^ sign, sign);
+        any = any | (wrapping_sub(wrapping_sub(bound, 1), size) >> 31);
+    }
+    any
+}
+
+// ---- Rounding (FIPS 204 §7.4) ----
+
+// Power2Round (algorithm 35) of r in [0, q): r = r1 · 2^d + r0 with r0 in
+// (-2^(d-1), 2^(d-1)]. Gives r1; r0 is r - (r1 << d).
+fn power2round_high(i32 r) : i32
+{
+    wrapping_add(r, 4095) >> MLDSA_D
+}
+
+// `v`, through a volatile read of a local that holds it: the C compiler can
+// then assume nothing about the value, so a mask made from it stays a mask
+// (as `ct_barrier` in pk.cb).
+// trusted: [Rawptr-Read-Volatile] the address is that of this function's own local, read once while the local lives.
+fn mldsa_barrier(i32 v) : i32
+{
+    i32 held = v;
+    rawptr<i32> p = rawptr_of(&mut held);
+    unsafe
+    {
+        read_volatile(p)
+    }
+}
+
+// The two parts of Decompose (algorithm 36).
+struct MlDsaParts
+{
+    i32 high;
+    i32 low;
+}
+
+// Decompose (algorithm 36) of r in [0, q) for gamma2 = (q-1)/88 or (q-1)/32:
+// r = high · 2·gamma2 + low with low in (-gamma2, gamma2], except that the
+// top band wraps to high = 0, low = r - q. Constant-time and division-free:
+// 2·gamma2 is 2^11 · 93 or 2^9 · 1023, and the quotient by 93 or 1023 is a
+// multiplication and a shift, exact over the whole range (the unit test
+// tries every r).
+fn decompose(i32 r, i32 gamma2) : MlDsaParts
+{
+    // high = floor((r + gamma2 - 1) / (2·gamma2)), then 0 when it reached (q-1)/(2·gamma2).
+    i32 x = wrapping_sub(wrapping_add(r, gamma2), 1);
+    i32 wide = wrapping_sub(gamma2 ^ GAMMA2_88, 1) >> 31; // all ones for gamma2 = (q-1)/88
+    i32 h88 = wrapping_mul(x >> 11, 2819) >> 18;
+    i32 h32 = wrapping_mul(x >> 9, 32801) >> 25;
+    i32 high = (wide & h88) | (~wide & h32);
+    i32 top = (wide & 44) | (~wide & 16);
+    // All ones when high == top; through the barrier, or clang makes the masked choice a jump.
+    i32 wrap = mldsa_barrier(wrapping_sub(high ^ top, 1) >> 31);
+    i32 low = wrapping_sub(wrapping_sub(r, wrapping_mul(high, wrapping_mul(2, gamma2))), wrap & 1);
+    MlDsaParts { .high = high & ~wrap, .low = low }
+}
+
+// MakeHint (algorithm 39) for r in [0, q) and r + z in [0, q), given as
+// `moved`: 1 when adding z changes the high bits of r, 0 otherwise.
+// Constant-time.
+fn make_hint(i32 r, i32 moved, i32 gamma2) : i32
+{
+    i32 x = decompose(r, gamma2).high ^ decompose(moved, gamma2).high;
+    ((x | wrapping_sub(0, x)) >> 31) & 1
+}
+
+// UseHint (algorithm 40): the high bits of r in [0, q), corrected by the
+// hint bit. Public values; not constant-time.
+fn use_hint(i32 hint, i32 r, i32 gamma2) : i32
+{
+    MlDsaParts p = decompose(r, gamma2);
+    if (hint == 0)
+    {
+        return p.high;
+    }
+    i32 m = if (gamma2 == GAMMA2_88) { 44 } else { 16 };
+    if (p.low > 0)
+    {
+        if (p.high == m - 1) { 0 } else { p.high + 1 }
+    }
+    else
+    {
+        if (p.high == 0) { m - 1 } else { p.high - 1 }
+    }
+}
+
+// ---- Bit packing (FIPS 204 §7.1, §7.2) ----
+
+// SimpleBitPack / BitPack (algorithms 16, 17): the 256 coefficients of `p`
+// written `bits` wide each, least significant bit first, at `out[at..]`
+// (32 · bits bytes). With `negate` the value written is `bias - c`, else c
+// itself; either must lie in [0, 2^bits). Constant-time.
+fn pack_poly(slice<u8, exclusive> out, usize at, ref<array<i32, 256>, shared> p, u32 bits, i32 bias, bool negate)
+{
+    u64 acc = 0;
+    u32 fill = 0;
+    usize o = at;
+    u64 mask = (1 << bits) - 1;
+    for (usize i = 0; i < 256; i += 1)
+    {
+        i32 v = if (negate) { wrapping_sub(bias, p[i]) } else { p[i] };
+        acc = acc | ((widen<u64>(reinterpret<u32>(v)) & mask) << fill);
+        fill += bits;
+        while (fill >= 8)
+        {
+            out[o] = narrow_wrapping<u8>(acc);
+            acc = acc >> 8;
+            fill -= 8;
+            o += 1;
+        }
+    }
+}
+
+// SimpleBitUnpack / BitUnpack (algorithms 18, 19): the reverse of
+// `pack_poly`. Every coefficient lies in [0, 2^bits), or in
+// (bias - 2^bits, bias] with `negate`; a caller that needs a narrower range
+// checks it. Constant-time.
+fn unpack_poly(slice<u8, shared> src, usize at, u32 bits, i32 bias, bool negate, ref<array<i32, 256>, exclusive> p)
+{
+    u64 acc = 0;
+    u32 fill = 0;
+    usize o = at;
+    u64 mask = (1 << bits) - 1;
+    for (usize i = 0; i < 256; i += 1)
+    {
+        while (fill < bits)
+        {
+            acc = acc | (widen<u64>(src[o]) << fill);
+            fill += 8;
+            o += 1;
+        }
+        i32 v = narrow_wrapping<i32>(acc & mask);
+        acc = acc >> bits;
+        fill -= bits;
+        p[i] = if (negate) { wrapping_sub(bias, v) } else { v };
+    }
+}
+
+// HintBitPack (algorithm 20): the k polynomials of hint bits, at most omega
+// of them set in all, as omega + k bytes at `out[at..]`: the positions of
+// the set bits of each polynomial in turn, then, in the last k bytes, how
+// many positions were written up to the end of each. Public values.
+fn pack_hints(slice<u8, exclusive> out, usize at, ref<Vec<array<i32, 256>>, shared> h, usize omega)
+{
+    usize k = Vec::len(h);
+    for (usize i = 0; i < omega + k; i += 1)
+    {
+        out[at + i] = 0;
+    }
+    usize index = 0;
+    for (usize i = 0; i < k; i += 1)
+    {
+        for (usize j = 0; j < 256; j += 1)
+        {
+            if (h[i][j] != 0)
+            {
+                out[at + index] = narrow<u8>(j);
+                index += 1;
+            }
+        }
+        out[at + omega + i] = narrow<u8>(index);
+    }
+}
+
+// HintBitUnpack (algorithm 21): the k hint polynomials of the omega + k
+// bytes at `src[at..]`, or None when the encoding is not the one
+// `pack_hints` writes: a count that goes down or passes omega, positions
+// not strictly increasing within a polynomial, or a non-zero byte after the
+// last position.
+fn unpack_hints(slice<u8, shared> src, usize at, usize k, usize omega) : Option<Vec<array<i32, 256>>>
+{
+    Vec<array<i32, 256>> h = Vec::filled(k, [0; 256]);
+    usize index = 0;
+    for (usize i = 0; i < k; i += 1)
+    {
+        usize end = widen<usize>(src[at + omega + i]);
+        if (end < index || end > omega)
+        {
+            return None;
+        }
+        usize first = index;
+        while (index < end)
+        {
+            if (index > first && src[at + index - 1] >= src[at + index])
+            {
+                return None;
+            }
+            h[i][widen<usize>(src[at + index])] = 1;
+            index += 1;
+        }
+    }
+    for (usize i = index; i < omega; i += 1)
+    {
+        if (src[at + i] != 0)
+        {
+            return None;
+        }
+    }
+    Some(h)
+}
+
+// ---- Sampling (FIPS 204 §7.3) ----
+
+fn copy_bytes(slice<u8, exclusive> dst, usize at, slice<u8, shared> src)
+{
+    for (usize i = 0; i < slice_len(src); i += 1)
+    {
+        dst[at + i] = src[i];
+    }
+}
+
+// RejNTTPoly (algorithm 30) on rho ‖ s ‖ r: one polynomial of the public
+// matrix, already in the transform domain, its coefficients uniform in
+// [0, q) by rejection from SHAKE128. Public values; variable-time.
+fn rej_ntt_poly(slice<u8, shared> rho, u8 s, u8 r, ref<array<i32, 256>, exclusive> a)
+{
+    Shake g = Shake::new128();
+    Shake::absorb(&mut g, rho);
+    array<u8, 2> index = [s, r];
+    Shake::absorb(&mut g, &index);
+    array<u8, 168> block = [0; 168];
+    usize j = 0;
+    while (j < 256)
+    {
+        Shake::squeeze_into(&mut g, &mut block);
+        for (usize i = 0; i < 168 && j < 256; i += 3)
+        {
+            // CoeffFromThreeBytes (algorithm 14): 23 bits, kept when below q.
+            i32 z = widen<i32>(block[i]) | (widen<i32>(block[i + 1]) << 8) | (widen<i32>(block[i + 2] & 127) << 16);
+            if (z < MLDSA_Q)
+            {
+                a[j] = z;
+                j += 1;
+            }
+        }
+    }
+}
+
+// ExpandA (algorithm 32): the k × l public matrix from rho, row by row;
+// entry (r, s) is at `r * l + s`.
+fn expand_a(slice<u8, shared> rho, usize k, usize l) : Vec<array<i32, 256>>
+{
+    Vec<array<i32, 256>> a = Vec::filled(k * l, [0; 256]);
+    for (usize r = 0; r < k; r += 1)
+    {
+        for (usize s = 0; s < l; s += 1)
+        {
+            rej_ntt_poly(rho, narrow<u8>(s), narrow<u8>(r), &mut a[r * l + s]);
+        }
+    }
+    a
+}
+
+// RejBoundedPoly (algorithm 31) on rho' ‖ index: one polynomial of a secret
+// vector, its coefficients in [-eta, eta] by rejection from SHAKE256, one
+// half-byte at a time (CoeffFromHalfByte, algorithm 15).
+//
+// Timing: which half-bytes are thrown away depends on the secret stream, as
+// the standard's method does by definition; the half-bytes kept, which are
+// the secret, are turned into coefficients without a branch, an index or a
+// division on them.
+fn rej_bounded_poly(slice<u8, shared> rho_prime, u16 index, i32 eta, ref<array<i32, 256>, exclusive> a)
+{
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, rho_prime);
+    array<u8, 2> ix = [narrow_wrapping<u8>(index), narrow_wrapping<u8>(index >> 8)];
+    Shake::absorb(&mut h, &ix);
+    array<u8, 136> block = [0; 136];
+    i32 limit = if (eta == 2) { 15 } else { 9 };
+    usize j = 0;
+    while (j < 256)
+    {
+        Shake::squeeze_into(&mut h, &mut block);
+        for (usize i = 0; i < 272 && j < 256; i += 1)
+        {
+            i32 b = widen<i32>((block[i / 2] >> (4 * narrow<u32>(i & 1))) & 15);
+            if (b < limit)
+            {
+                // eta 2: 2 - (b mod 5), the quotient by 5 as (b · 205) >> 10, exact below 15.
+                // eta 4: 4 - b.
+                i32 mod5 = b - 5 * ((b * 205) >> 10);
+                a[j] = if (eta == 2) { 2 - mod5 } else { 4 - b };
+                j += 1;
+            }
+        }
+    }
+    zeroize<u8>(&mut block);
+}
+
+// One polynomial of ExpandMask (algorithm 34): coefficients in
+// (-gamma1, gamma1] from SHAKE256(rho'' ‖ index). Constant-time.
+fn expand_mask_poly(slice<u8, shared> rho2, u16 index, ref<Shape, shared> sh, ref<array<i32, 256>, exclusive> y)
+{
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, rho2);
+    array<u8, 2> ix = [narrow_wrapping<u8>(index), narrow_wrapping<u8>(index >> 8)];
+    Shake::absorb(&mut h, &ix);
+    array<u8, 640> v = [0; 640];
+    usize len = 32 * widen<usize>(sh.z_bits);
+    Shake::squeeze_into(&mut h, &mut v[0..len]);
+    unpack_poly(&v, 0, sh.z_bits, sh.gamma1, true, y);
+    zeroize<u8>(&mut v);
+}
+
+// SampleInBall (algorithm 29): the challenge polynomial of the seed
+// `c_tilde`, tau coefficients ±1 and the rest 0.
+//
+// Timing: variable, by rejection on the seed. A signature publishes the
+// seed of the attempt that is kept; the seeds of the attempts thrown away
+// are hashes of commitments that are never used again, and are treated as
+// public, as the standard's own method treats them.
+fn sample_in_ball(slice<u8, shared> c_tilde, usize tau) : array<i32, 256>
+{
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, c_tilde);
+    array<u8, 8> s = [0; 8];
+    Shake::squeeze_into(&mut h, &mut s);
+    u64 signs = read_le<u64>(&s, 0);
+    array<u8, 136> block = [0; 136];
+    usize pos = 136;
+    array<i32, 256> c = [0; 256];
+    for (usize i = 256 - tau; i < 256; i += 1)
+    {
+        usize j = 256;
+        while (j > i)
+        {
+            if (pos == 136)
+            {
+                Shake::squeeze_into(&mut h, &mut block);
+                pos = 0;
+            }
+            j = widen<usize>(block[pos]);
+            pos += 1;
+        }
+        c[i] = c[j];
+        c[j] = 1 - 2 * narrow<i32>(signs & 1);
+        signs = signs >> 1;
+    }
+    c
+}
+
+// ---- Keys ----
+
+// A private key.
+/// An ML-DSA private key (FIPS 204): the 32-byte seed it was made from and the key expanded from it.
+///
+/// Made by `MlDsaKey::generate` or `MlDsaKey::from_seed`; it signs with `MlDsaKey::sign`. The only
+/// serialised form is the seed (`MlDsaKey::seed`). A resource: it is moved, not copied
+/// (`MlDsaKey::clone` copies it), and its secret parts are cleared when it is dropped.
+export resource struct MlDsaKey
+{
+    MlDsaParams params;
+    // Whether `seed` is the seed the key came from; false for a key read from its expanded encoding.
+    bool has_seed;
+    array<u8, 32> seed;
+    // The public seed rho of the matrix, the signing seed K, and tr = H(public key).
+    array<u8, 32> rho;
+    array<u8, 32> k_seed;
+    array<u8, 64> tr;
+    // The secret vectors s1 (l), s2 (k) and t0 (k), in the transform domain.
+    Vec<array<i32, 256>> s1;
+    Vec<array<i32, 256>> s2;
+    Vec<array<i32, 256>> t0;
+    // Public: the encoded public key, the matrix (k × l, in the transform domain) and the zetas.
+    Vec<u8> public;
+    Vec<array<i32, 256>> a;
+    array<i32, 256> zetas;
+}
+
+/// Clears the seed and the secret vectors; the destructor, not called by programs.
+export fn MlDsaKey::drop(ref<MlDsaKey, exclusive> self)
+{
+    zeroize<u8>(&mut self.seed[0..$]);
+    zeroize<u8>(&mut self.k_seed[0..$]);
+    wipe_polys(&mut self.s1);
+    wipe_polys(&mut self.s2);
+    wipe_polys(&mut self.t0);
+}
+
+// The key of the public seed `rho`, the signing seed `k_seed` and the secret
+// vectors `s1` and `s2` (coefficients in [-eta, eta]), which it takes and
+// clears: the rest of ML-DSA.KeyGen_internal (algorithm 6, from line 5).
+// Constant-time in the secrets.
+fn key_assemble(
+    MlDsaParams p,
+    slice<u8, shared> rho,
+    slice<u8, shared> k_seed,
+    Vec<array<i32, 256>> s1,
+    Vec<array<i32, 256>> s2
+) : MlDsaKey
+{
+    Shape sh = shape_of(p);
+    array<i32, 256> zetas = zetas_table();
+    Vec<array<i32, 256>> a = expand_a(rho, sh.k, sh.l);
+    for (usize j = 0; j < sh.l; j += 1)
+    {
+        mldsa_ntt(&mut s1[j], &zetas);
+    }
+    // t = A·s1 + s2, split into t1 (public) and t0.
+    Vec<array<i32, 256>> t0 = Vec::filled(sh.k, [0; 256]);
+    Vec<u8> public = Vec::filled(public_len(&sh), 0);
+    copy_bytes(&mut public[0..$], 0, rho);
+    array<i32, 256> t1 = [0; 256];
+    for (usize i = 0; i < sh.k; i += 1)
+    {
+        for (usize j = 0; j < sh.l; j += 1)
+        {
+            mul_acc(&mut t0[i], &a[i * sh.l + j], &s1[j]);
+        }
+        reduce_poly(&mut t0[i]);
+        inv_ntt(&mut t0[i], &zetas);
+        for (usize n = 0; n < 256; n += 1)
+        {
+            i32 t = freeze(wrapping_add(t0[i][n], s2[i][n]));
+            t1[n] = power2round_high(t);
+            t0[i][n] = wrapping_sub(t, wrapping_mul(t1[n], 1 << MLDSA_D));
+        }
+        pack_poly(&mut public[0..$], 32 + 320 * i, &t1, 10, 0, false);
+        mldsa_ntt(&mut t0[i], &zetas);
+        mldsa_ntt(&mut s2[i], &zetas);
+    }
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, &public);
+    array<u8, 64> tr = [0; 64];
+    Shake::squeeze_into(&mut h, &mut tr);
+    array<u8, 32> rho_copy = [0; 32];
+    array<u8, 32> k_copy = [0; 32];
+    copy_bytes(&mut rho_copy, 0, rho);
+    copy_bytes(&mut k_copy, 0, k_seed);
+    MlDsaKey {
+        .params = p,
+        .has_seed = false,
+        .seed = [0; 32],
+        .rho = rho_copy,
+        .k_seed = k_copy,
+        .tr = tr,
+        .s1 = s1,
+        .s2 = s2,
+        .t0 = t0,
+        .public = public,
+        .a = a,
+        .zetas = zetas,
+    }
+}
+
+// ML-DSA.KeyGen_internal (algorithm 6) on the 32-byte seed xi.
+fn key_from_seed(MlDsaParams p, slice<u8, shared> xi) : MlDsaKey
+{
+    Shape sh = shape_of(p);
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, xi);
+    array<u8, 2> kl = [narrow<u8>(sh.k), narrow<u8>(sh.l)];
+    Shake::absorb(&mut h, &kl);
+    // rho (32), rho' (64), K (32)
+    array<u8, 128> x = [0; 128];
+    Shake::squeeze_into(&mut h, &mut x);
+    // ExpandS (algorithm 33).
+    Vec<array<i32, 256>> s1 = Vec::filled(sh.l, [0; 256]);
+    Vec<array<i32, 256>> s2 = Vec::filled(sh.k, [0; 256]);
+    for (usize r = 0; r < sh.l; r += 1)
+    {
+        rej_bounded_poly(&x[32..96], narrow<u16>(r), sh.eta, &mut s1[r]);
+    }
+    for (usize r = 0; r < sh.k; r += 1)
+    {
+        rej_bounded_poly(&x[32..96], narrow<u16>(r + sh.l), sh.eta, &mut s2[r]);
+    }
+    MlDsaKey key = key_assemble(p, &x[0..32], &x[96..128], s1, s2);
+    zeroize<u8>(&mut x);
+    key.has_seed = true;
+    copy_bytes(&mut key.seed, 0, xi);
+    key
+}
+
+// skEncode (algorithm 24): rho ‖ K ‖ tr ‖ s1 ‖ s2 ‖ t0, the standard's
+// expanded private key. Constant-time; the buffer is sized once, so no copy
+// of it is left behind by growing.
+fn key_expanded(ref<MlDsaKey, shared> key) : SecretBytes
+{
+    Shape sh = shape_of(key.params);
+    Vec<u8> out = Vec::filled(expanded_len(&sh), 0);
+    copy_bytes(&mut out[0..$], 0, &key.rho);
+    copy_bytes(&mut out[0..$], 32, &key.k_seed);
+    copy_bytes(&mut out[0..$], 64, &key.tr);
+    usize at = 128;
+    usize eta_len = 32 * widen<usize>(sh.eta_bits);
+    array<i32, 256> p = [0; 256];
+    for (usize part = 0; part < 3; part += 1)
+    {
+        usize count = if (part == 0) { sh.l } else { sh.k };
+        for (usize i = 0; i < count; i += 1)
+        {
+            p = if (part == 0) { key.s1[i] } else if (part == 1) { key.s2[i] } else { key.t0[i] };
+            // Out of the transform domain: inv_ntt leaves a factor 2^32, which mont_reduce takes off.
+            reduce_poly(&mut p);
+            inv_ntt(&mut p, &key.zetas);
+            for (usize n = 0; n < 256; n += 1)
+            {
+                p[n] = centered(freeze(mont_reduce(widen<i64>(p[n]))));
+            }
+            if (part == 2)
+            {
+                pack_poly(&mut out[0..$], at, &p, 13, 4096, true);
+                at += 416;
+            }
+            else
+            {
+                pack_poly(&mut out[0..$], at, &p, sh.eta_bits, sh.eta, true);
+                at += eta_len;
+            }
+        }
+    }
+    wipe_poly(&mut p);
+    SecretBytes s = SecretBytes::from_slice(&out);
+    zeroize<u8>(&mut out[0..$]);
+    s
+}
+
+// Whether a and b, of one length, hold the same bytes; every byte is looked at.
+fn same_secret_bytes(slice<u8, shared> a, slice<u8, shared> b) : bool
+{
+    u8 diff = 0;
+    for (usize i = 0; i < slice_len(a); i += 1)
+    {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    diff == 0
+}
+
+// The key of an expanded private key (skDecode, algorithm 25), or None when
+// `bytes` has the wrong length, holds a coefficient of s1 or s2 outside
+// [-eta, eta], or is not what `key_expanded` writes for the key its rho, K,
+// s1 and s2 give (a t0 or tr that does not belong to them). Such a key has
+// no seed. Constant-time in the secret parts; that the encoding is refused
+// is not secret.
+fn key_from_expanded(MlDsaParams p, slice<u8, shared> bytes) : Option<MlDsaKey>
+{
+    Shape sh = shape_of(p);
+    if (slice_len(bytes) != expanded_len(&sh))
+    {
+        return None;
+    }
+    usize eta_len = 32 * widen<usize>(sh.eta_bits);
+    Vec<array<i32, 256>> s1 = Vec::filled(sh.l, [0; 256]);
+    Vec<array<i32, 256>> s2 = Vec::filled(sh.k, [0; 256]);
+    usize at = 128;
+    i32 bad = 0;
+    for (usize i = 0; i < sh.l; i += 1)
+    {
+        unpack_poly(bytes, at, sh.eta_bits, sh.eta, true, &mut s1[i]);
+        bad = bad | exceeds_mask(&s1[i], sh.eta + 1);
+        at += eta_len;
+    }
+    for (usize i = 0; i < sh.k; i += 1)
+    {
+        unpack_poly(bytes, at, sh.eta_bits, sh.eta, true, &mut s2[i]);
+        bad = bad | exceeds_mask(&s2[i], sh.eta + 1);
+        at += eta_len;
+    }
+    if (bad != 0)
+    {
+        wipe_polys(&mut s1);
+        wipe_polys(&mut s2);
+        return None;
+    }
+    MlDsaKey key = key_assemble(p, &bytes[0..32], &bytes[32..64], s1, s2);
+    SecretBytes again = key_expanded(&key);
+    if (!same_secret_bytes(SecretBytes::as_slice(&again), bytes))
+    {
+        return None;
+    }
+    Some(key)
+}
+
+// ---- Signing and verifying (FIPS 204 §6) ----
+
+// mu = H(tr ‖ M', 64) (algorithm 7, line 6), M' being `head ‖ context ‖ message`:
+// `head` is empty for the internal interface, and 0 ‖ len(context) for the
+// external pure one (algorithm 2, line 10).
+fn message_mu(slice<u8, shared> tr, slice<u8, shared> head, slice<u8, shared> context, slice<u8, shared> message) : array<u8, 64>
+{
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, tr);
+    Shake::absorb(&mut h, head);
+    Shake::absorb(&mut h, context);
+    Shake::absorb(&mut h, message);
+    array<u8, 64> mu = [0; 64];
+    Shake::squeeze_into(&mut h, &mut mu);
+    mu
+}
+
+// ML-DSA.Sign_internal (algorithm 7) from the message representative `mu`
+// (64 bytes) and the 32 bytes `rnd`: all zero for the deterministic
+// variant, fresh random bytes for the hedged one.
+//
+// Timing: the loop makes attempts until one is kept, and how many it makes
+// depends on the key and the message, as the standard's method does by
+// definition. Within an attempt nothing depends on a secret but the
+// challenge (`sample_in_ball`) and the one decision at the end, for which
+// all four tests are always made, on every coefficient: which test failed,
+// and where, is not shown. The values of an attempt thrown away are
+// overwritten by the next, and all are cleared before returning.
+fn sign_mu(ref<MlDsaKey, shared> key, slice<u8, shared> mu, slice<u8, shared> rnd) : Vec<u8>
+{
+    Shape sh = shape_of(key.params);
+    // rho'' = H(K ‖ rnd ‖ mu, 64)
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, &key.k_seed);
+    Shake::absorb(&mut h, rnd);
+    Shake::absorb(&mut h, mu);
+    array<u8, 64> rho2 = [0; 64];
+    Shake::squeeze_into(&mut h, &mut rho2);
+
+    Vec<array<i32, 256>> y = Vec::filled(sh.l, [0; 256]);
+    Vec<array<i32, 256>> z = Vec::filled(sh.l, [0; 256]);
+    Vec<array<i32, 256>> w = Vec::filled(sh.k, [0; 256]);
+    Vec<array<i32, 256>> hints = Vec::filled(sh.k, [0; 256]);
+    array<i32, 256> t = [0; 256];
+    array<i32, 256> cs2 = [0; 256];
+    array<i32, 256> ct0 = [0; 256];
+    array<i32, 256> low = [0; 256];
+    usize w1_len = 32 * widen<usize>(sh.w1_bits);
+    Vec<u8> w1_bytes = Vec::filled(sh.k * w1_len, 0);
+    Vec<u8> sig = Vec::filled(signature_len(&sh), 0);
+    usize kappa = 0;
+    while (true)
+    {
+        // y = ExpandMask(rho'', kappa); w = A·y.
+        for (usize j = 0; j < sh.l; j += 1)
+        {
+            expand_mask_poly(&rho2, narrow_wrapping<u16>(kappa + j), &sh, &mut y[j]);
+            z[j] = y[j];
+            mldsa_ntt(&mut z[j], &key.zetas);
+        }
+        kappa += sh.l;
+        for (usize i = 0; i < sh.k; i += 1)
+        {
+            wipe_poly(&mut w[i]);
+            for (usize j = 0; j < sh.l; j += 1)
+            {
+                mul_acc(&mut w[i], &key.a[i * sh.l + j], &z[j]);
+            }
+            reduce_poly(&mut w[i]);
+            inv_ntt(&mut w[i], &key.zetas);
+            // w1 = HighBits(w), encoded for the challenge.
+            for (usize n = 0; n < 256; n += 1)
+            {
+                w[i][n] = freeze(w[i][n]);
+                t[n] = decompose(w[i][n], sh.gamma2).high;
+            }
+            pack_poly(&mut w1_bytes[0..$], i * w1_len, &t, sh.w1_bits, 0, false);
+        }
+        // The challenge seed, straight into the signature, and the challenge.
+        Shake hc = Shake::new256();
+        Shake::absorb(&mut hc, mu);
+        Shake::absorb(&mut hc, &w1_bytes);
+        Shake::squeeze_into(&mut hc, &mut sig[0..sh.c_len]);
+        array<i32, 256> c = sample_in_ball(&sig[0..sh.c_len], sh.tau);
+        mldsa_ntt(&mut c, &key.zetas);
+        i32 bad = 0;
+        // z = y + c·s1, to be below gamma1 - beta.
+        for (usize j = 0; j < sh.l; j += 1)
+        {
+            wipe_poly(&mut t);
+            mul_acc(&mut t, &c, &key.s1[j]);
+            inv_ntt(&mut t, &key.zetas);
+            for (usize n = 0; n < 256; n += 1)
+            {
+                z[j][n] = centered(freeze(wrapping_add(t[n], y[j][n])));
+            }
+            bad = bad | exceeds_mask(&z[j], sh.gamma1 - sh.beta);
+        }
+        // r0 = LowBits(w - c·s2), to be below gamma2 - beta; c·t0, to be
+        // below gamma2; h = MakeHint(-c·t0, w - c·s2 + c·t0), at most omega ones.
+        i32 ones = 0;
+        for (usize i = 0; i < sh.k; i += 1)
+        {
+            wipe_poly(&mut cs2);
+            mul_acc(&mut cs2, &c, &key.s2[i]);
+            inv_ntt(&mut cs2, &key.zetas);
+            wipe_poly(&mut ct0);
+            mul_acc(&mut ct0, &c, &key.t0[i]);
+            inv_ntt(&mut ct0, &key.zetas);
+            for (usize n = 0; n < 256; n += 1)
+            {
+                i32 r = freeze(wrapping_sub(w[i][n], cs2[n]));
+                low[n] = decompose(r, sh.gamma2).low;
+                ct0[n] = centered(freeze(ct0[n]));
+                i32 hint = make_hint(freeze(wrapping_add(r, ct0[n])), r, sh.gamma2);
+                hints[i][n] = hint;
+                ones = wrapping_add(ones, hint);
+            }
+            bad = bad | exceeds_mask(&low, sh.gamma2 - sh.beta) | exceeds_mask(&ct0, sh.gamma2);
+        }
+        bad = bad | (wrapping_sub(narrow<i32>(sh.omega), ones) >> 31);
+        // The one decision that depends on secrets: keep this attempt or make another.
+        if (bad == 0)
+        {
+            break;
+        }
+    }
+    // sigEncode (algorithm 26): c_tilde (already there) ‖ z ‖ h.
+    usize z_len = 32 * widen<usize>(sh.z_bits);
+    for (usize j = 0; j < sh.l; j += 1)
+    {
+        pack_poly(&mut sig[0..$], sh.c_len + j * z_len, &z[j], sh.z_bits, sh.gamma1, true);
+    }
+    pack_hints(&mut sig[0..$], sh.c_len + sh.l * z_len, &hints, sh.omega);
+    zeroize<u8>(&mut rho2);
+    wipe_polys(&mut y);
+    wipe_polys(&mut w);
+    wipe_poly(&mut t);
+    wipe_poly(&mut cs2);
+    wipe_poly(&mut ct0);
+    wipe_poly(&mut low);
+    zeroize<u8>(&mut w1_bytes[0..$]);
+    sig
+}
+
+// ML-DSA.Verify_internal (algorithm 8) from the message representative
+// `mu`: whether `signature` is valid for it under `public_key`. Lengths
+// other than the parameter set's give false. Public values only; not
+// constant-time.
+fn verify_mu(MlDsaParams p, slice<u8, shared> public_key, slice<u8, shared> mu, slice<u8, shared> signature) : bool
+{
+    Shape sh = shape_of(p);
+    if (slice_len(public_key) != public_len(&sh) || slice_len(signature) != signature_len(&sh))
+    {
+        return false;
+    }
+    // sigDecode (algorithm 27): c_tilde, z, h; a hint encoding that is not canonical is refused.
+    usize z_len = 32 * widen<usize>(sh.z_bits);
+    Vec<array<i32, 256>> z = Vec::filled(sh.l, [0; 256]);
+    for (usize j = 0; j < sh.l; j += 1)
+    {
+        unpack_poly(signature, sh.c_len + j * z_len, sh.z_bits, sh.gamma1, true, &mut z[j]);
+        if (exceeds_mask(&z[j], sh.gamma1 - sh.beta) != 0)
+        {
+            return false;
+        }
+    }
+    Vec<array<i32, 256>> hints = match (unpack_hints(signature, sh.c_len + sh.l * z_len, sh.k, sh.omega))
+    {
+        Some(h) : h,
+        None    : return false,
+    };
+    array<i32, 256> zetas = zetas_table();
+    Vec<array<i32, 256>> a = expand_a(&public_key[0..32], sh.k, sh.l);
+    array<i32, 256> c = sample_in_ball(&signature[0..sh.c_len], sh.tau);
+    mldsa_ntt(&mut c, &zetas);
+    for (usize j = 0; j < sh.l; j += 1)
+    {
+        mldsa_ntt(&mut z[j], &zetas);
+    }
+    // w' = A·z - c·t1·2^d; w1' = UseHint(h, w'), encoded.
+    usize w1_len = 32 * widen<usize>(sh.w1_bits);
+    Vec<u8> w1_bytes = Vec::filled(sh.k * w1_len, 0);
+    array<i32, 256> t1 = [0; 256];
+    array<i32, 256> w = [0; 256];
+    for (usize i = 0; i < sh.k; i += 1)
+    {
+        // pkDecode (algorithm 23): t1's coefficients are 10 bits, each one valid.
+        unpack_poly(public_key, 32 + 320 * i, 10, 0, false, &mut t1);
+        for (usize n = 0; n < 256; n += 1)
+        {
+            w[n] = 0;
+            t1[n] = t1[n] << MLDSA_D;
+        }
+        mldsa_ntt(&mut t1, &zetas);
+        for (usize j = 0; j < sh.l; j += 1)
+        {
+            mul_acc(&mut w, &a[i * sh.l + j], &z[j]);
+        }
+        for (usize n = 0; n < 256; n += 1)
+        {
+            w[n] = reduce32(w[n] - mldsa_mont_mul(c[n], t1[n]));
+        }
+        inv_ntt(&mut w, &zetas);
+        for (usize n = 0; n < 256; n += 1)
+        {
+            w[n] = use_hint(hints[i][n], freeze(w[n]), sh.gamma2);
+        }
+        pack_poly(&mut w1_bytes[0..$], i * w1_len, &w, sh.w1_bits, 0, false);
+    }
+    Shake hc = Shake::new256();
+    Shake::absorb(&mut hc, mu);
+    Shake::absorb(&mut hc, &w1_bytes);
+    array<u8, 64> c_again = [0; 64];
+    Shake::squeeze_into(&mut hc, &mut c_again[0..sh.c_len]);
+    same_secret_bytes(&c_again[0..sh.c_len], &signature[0..sh.c_len])
+}
+
+// tr = H(public key, 64).
+fn public_key_hash(slice<u8, shared> public_key) : array<u8, 64>
+{
+    Shake h = Shake::new256();
+    Shake::absorb(&mut h, public_key);
+    array<u8, 64> tr = [0; 64];
+    Shake::squeeze_into(&mut h, &mut tr);
+    tr
+}
+
+// ML-DSA.Sign_internal (algorithm 7) on the formatted message M' = `message`.
+fn sign_internal(ref<MlDsaKey, shared> key, slice<u8, shared> message, slice<u8, shared> rnd) : Vec<u8>
+{
+    array<u8, 64> mu = message_mu(&key.tr, &message[0..0], &message[0..0], message);
+    sign_mu(key, &mu, rnd)
+}
+
+// ML-DSA.Verify_internal (algorithm 8) on the formatted message M' = `message`.
+fn verify_internal(MlDsaParams p, slice<u8, shared> public_key, slice<u8, shared> message, slice<u8, shared> signature) : bool
+{
+    if (slice_len(public_key) != public_len(&shape_of(p)))
+    {
+        return false;
+    }
+    array<u8, 64> tr = public_key_hash(public_key);
+    array<u8, 64> mu = message_mu(&tr, &message[0..0], &message[0..0], message);
+    verify_mu(p, public_key, &mu, signature)
+}
+
+// ML-DSA.Sign (algorithm 2) with the given `rnd`; None when the context is
+// longer than 255 bytes.
+fn sign_external(ref<MlDsaKey, shared> key, slice<u8, shared> message, slice<u8, shared> context, slice<u8, shared> rnd) : Option<Vec<u8>>
+{
+    if (slice_len(context) > 255)
+    {
+        return None;
+    }
+    array<u8, 2> head = [0, narrow<u8>(slice_len(context))];
+    array<u8, 64> mu = message_mu(&key.tr, &head, context, message);
+    Some(sign_mu(key, &mu, rnd))
+}
+
+// ---- The public interface ----
+
+/// A new private key of the set `p`, from 32 bytes of `os_random_bytes` (ML-DSA.KeyGen, FIPS 204 §5.1).
+///
+/// Constant-time in the secret values, apart from the rejection sampling the standard defines.
+export fn MlDsaKey::generate(MlDsaParams p) : MlDsaKey
+{
+    array<u8, 32> seed = [0; 32];
+    os_random_bytes(&mut seed);
+    MlDsaKey key = key_from_seed(p, &seed);
+    zeroize<u8>(&mut seed);
+    key
+}
+
+/// The private key of the set `p` that the 32-byte `seed` gives (ML-DSA.KeyGen_internal, FIPS 204 §6.1).
+///
+/// The same seed always gives the same key; the seed is the private key's serialised form (the `seed`
+/// CHOICE of RFC 9881). `None` unless `seed` is 32 bytes. Constant-time in the seed, apart from the
+/// rejection sampling the standard defines.
+export fn MlDsaKey::from_seed(MlDsaParams p, slice<u8, shared> seed) : Option<MlDsaKey>
+{
+    if (slice_len(seed) != 32)
+    {
+        return None;
+    }
+    Some(key_from_seed(p, seed))
+}
+
+/// The key that the standard's expanded private key `bytes` encodes (skDecode, FIPS 204 §7.2), for
+/// reading the `expandedKey` form of RFC 9881; such a key has no seed.
+///
+/// `None` when `bytes` is not 2560, 4032 or 4896 bytes as `p` has it, when a coefficient of its secret
+/// vectors is out of range, or when its t0 or its public-key hash does not belong to the rest (the whole
+/// encoding is recomputed and compared). Constant-time in the secret parts.
+export fn MlDsaKey::from_expanded(MlDsaParams p, slice<u8, shared> bytes) : Option<MlDsaKey>
+{
+    key_from_expanded(p, bytes)
+}
+
+/// The standard's expanded private key of `k` (skEncode, FIPS 204 §7.2): 2560, 4032 or 4896 bytes. For
+/// comparing with the `expandedKey` form of RFC 9881; keys are written as their seed. Constant-time.
+export fn MlDsaKey::expanded(ref<MlDsaKey, shared> k) : SecretBytes
+{
+    key_expanded(k)
+}
+
+/// The 32-byte seed `k` was made from; empty (length 0) for a key read by `MlDsaKey::from_expanded`,
+/// which has none.
+export fn MlDsaKey::seed(ref<MlDsaKey, shared> k) : SecretBytes
+{
+    if (k.has_seed)
+    {
+        SecretBytes::from_slice(&k.seed)
+    }
+    else
+    {
+        SecretBytes::from_slice(&k.seed[0..0])
+    }
+}
+
+/// The parameter set of `k`.
+export fn MlDsaKey::params(ref<MlDsaKey, shared> k) : MlDsaParams
+{
+    k.params
+}
+
+/// The public key of `k` as FIPS 204 encodes it (pkEncode): 1312, 1952 or 2592 bytes.
+export fn MlDsaKey::public_key(ref<MlDsaKey, shared> k) : Vec<u8>
+{
+    Vec::clone(&k.public)
+}
+
+/// A copy of `k`, cleared on its own when dropped.
+export fn MlDsaKey::clone(ref<MlDsaKey, shared> k) : MlDsaKey
+{
+    MlDsaKey {
+        .params = k.params,
+        .has_seed = k.has_seed,
+        .seed = k.seed,
+        .rho = k.rho,
+        .k_seed = k.k_seed,
+        .tr = k.tr,
+        .s1 = Vec::clone(&k.s1),
+        .s2 = Vec::clone(&k.s2),
+        .t0 = Vec::clone(&k.t0),
+        .public = Vec::clone(&k.public),
+        .a = Vec::clone(&k.a),
+        .zetas = k.zetas,
+    }
+}
+
+/// The ML-DSA signature of `message` by `k` under `context` (ML-DSA.Sign, FIPS 204 §5.2, the hedged
+/// variant): 2420, 3309 or 4627 bytes.
+///
+/// Pure ML-DSA: the message is signed whole, not a digest of it. `context` is a domain-separation string
+/// of at most 255 bytes that the verifier must give too; X.509 and TLS use the empty one. `None` only
+/// when `context` is longer than 255 bytes. Each call mixes 32 fresh bytes of `os_random_bytes` into the
+/// signature, so two signatures of one message differ; both verify.
+///
+/// Timing: the standard's method makes attempts until one passes its tests, so the time varies from call
+/// to call, with the key and the message; nothing else in the time depends on the key.
+export fn MlDsaKey::sign(ref<MlDsaKey, shared> k, slice<u8, shared> message, slice<u8, shared> context) : Option<Vec<u8>>
+{
+    array<u8, 32> rnd = [0; 32];
+    os_random_bytes(&mut rnd);
+    Option<Vec<u8>> sig = sign_external(k, message, context, &rnd);
+    zeroize<u8>(&mut rnd);
+    sig
+}
+
+/// The deterministic ML-DSA signature of `message` by `k` under `context` (FIPS 204 §5.2 with `rnd` all
+/// zero): the same bytes every time for the same key, message and context.
+///
+/// For known-answer tests and for platforms with no source of randomness; prefer `MlDsaKey::sign`, whose
+/// fresh randomness also protects against faults and side channels. `None` only when `context` is longer
+/// than 255 bytes. Timing as for `MlDsaKey::sign`.
+export fn MlDsaKey::sign_deterministic(ref<MlDsaKey, shared> k, slice<u8, shared> message, slice<u8, shared> context) : Option<Vec<u8>>
+{
+    array<u8, 32> rnd = [0; 32];
+    sign_external(k, message, context, &rnd)
+}
+
+/// Whether `signature` is an ML-DSA signature of `message` under `context` by the private key of
+/// `public_key`, for the parameter set `p` (ML-DSA.Verify, FIPS 204 §5.3).
+///
+/// False for anything else: a public key or signature of another length than the set's, a context longer
+/// than 255 bytes, a signature whose hint encoding is not canonical or whose response is out of range,
+/// and a signature that does not verify. Pure ML-DSA only (not HashML-DSA). Not constant-time, and need
+/// not be: it uses public values only.
+export fn ml_dsa_verify(
+    MlDsaParams p,
+    slice<u8, shared> public_key,
+    slice<u8, shared> message,
+    slice<u8, shared> context,
+    slice<u8, shared> signature
+) : bool
+{
+    if (slice_len(context) > 255 || slice_len(public_key) != public_len(&shape_of(p)))
+    {
+        return false;
+    }
+    array<u8, 2> head = [0, narrow<u8>(slice_len(context))];
+    array<u8, 64> tr = public_key_hash(public_key);
+    array<u8, 64> mu = message_mu(&tr, &head, context, message);
+    verify_mu(p, public_key, &mu, signature)
+}
+
+// The seed 00 01 … 1f, the message "abc": the SHA-256 of the public key, of the deterministic signature
+// under the empty context and of the one under the context "ctxt", as Go's crypto/mldsa gives them (the
+// deterministic signatures are also OpenSSL's, byte for byte).
+unittest "ml_dsa: a seed's public key and deterministic signatures, each set"
+{
+    array<u8, 32> seed = [0; 32];
+    for (usize i = 0; i < 32; i += 1)
+    {
+        seed[i] = narrow<u8>(i);
+    }
+    array<MlDsaParams, 3> sets = [MlDsa44, MlDsa65, MlDsa87];
+    array<str, 9> want = [
+        "9f107644c1084526af3bc8098680b05499a2325a644e388fb4f970e058d19d46",
+        "9c2afc5db0e15c199977be79eaee52ca0b538a1b6f8039dcac032a06120cfa87",
+        "7b0702e0d41536a78dd5456898bb32cb40400396cd97860421810f7fe757badb",
+        "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9",
+        "4b01e98dfaa062b0ef64c949f50d2ee923d82f721379727d160ce6fccaa8a6e6",
+        "4286e4678170031ba8c58ddd1e178543acc1dfee1209a9fc12e03258cc59be1e",
+        "91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd",
+        "91e6609815657b405b6868f9d7ef71ee7882e62a3f5609657156007cdd9a2137",
+        "6843baee5e3fee852929069d0fa34d29e533e0e5df2ee059573d2ec70741e1bf",
+    ];
+    Vec<u8> none = Vec::new();
+    foreach (n, p in sets)
+    {
+        MlDsaKey key = Option::unwrap(MlDsaKey::from_seed(p, &seed));
+        Vec<u8> pk = MlDsaKey::public_key(&key);
+        Vec<u8> sig = Option::unwrap(MlDsaKey::sign_deterministic(&key, b"abc", &none));
+        Vec<u8> sig_ctx = Option::unwrap(MlDsaKey::sign_deterministic(&key, b"abc", b"ctxt"));
+        assert(Vec::len(&pk) == ml_dsa_public_key_len(p) && Vec::len(&sig) == ml_dsa_signature_len(p));
+        assert(to_hex(&sha256(&pk)) == want[3 * n]);
+        assert(to_hex(&sha256(&sig)) == want[3 * n + 1]);
+        assert(to_hex(&sha256(&sig_ctx)) == want[3 * n + 2]);
+        assert(ml_dsa_verify(p, &pk, b"abc", &none, &sig));
+        assert(ml_dsa_verify(p, &pk, b"abc", b"ctxt", &sig_ctx));
+        // The context is part of what is signed, and so is every bit of the message.
+        assert(!ml_dsa_verify(p, &pk, b"abc", b"ctxt", &sig));
+        assert(!ml_dsa_verify(p, &pk, b"abd", &none, &sig));
+        // The expanded private key reads back as the same key, without its seed.
+        SecretBytes expanded = MlDsaKey::expanded(&key);
+        MlDsaKey again = Option::unwrap(MlDsaKey::from_expanded(p, SecretBytes::as_slice(&expanded)));
+        assert(slice_eq(&MlDsaKey::public_key(&again), &pk) && SecretBytes::len(&MlDsaKey::seed(&again)) == 0);
+        assert(slice_eq(&Option::unwrap(MlDsaKey::sign_deterministic(&again, b"abc", &none)), &sig));
+    }
+}
+
+unittest "ml_dsa: hedged signatures differ and verify; a changed signature, key or length does not"
+{
+    Vec<u8> none = Vec::new();
+    MlDsaKey key = MlDsaKey::generate(MlDsa65);
+    Vec<u8> pk = MlDsaKey::public_key(&key);
+    Vec<u8> a = Option::unwrap(MlDsaKey::sign(&key, b"message", &none));
+    Vec<u8> b = Option::unwrap(MlDsaKey::sign(&key, b"message", &none));
+    assert(!slice_eq(&a, &b));
+    assert(ml_dsa_verify(MlDsa65, &pk, b"message", &none, &a) && ml_dsa_verify(MlDsa65, &pk, b"message", &none, &b));
+    // One bit of the challenge, of the response, of the hints, of the key.
+    array<usize, 4> places = [0, 100, 3250, 3308];
+    foreach (at in places)
+    {
+        Vec<u8> bad = Vec::clone(&a);
+        bad[at] = bad[at] ^ 1;
+        assert(!ml_dsa_verify(MlDsa65, &pk, b"message", &none, &bad));
+    }
+    Vec<u8> other = Vec::clone(&pk);
+    other[40] = other[40] ^ 0x10;
+    assert(!ml_dsa_verify(MlDsa65, &other, b"message", &none, &a));
+    assert(!ml_dsa_verify(MlDsa65, &pk[0..$ - 1], b"message", &none, &a));
+    assert(!ml_dsa_verify(MlDsa65, &pk, b"message", &none, &a[0..$ - 1]));
+    assert(!ml_dsa_verify(MlDsa87, &pk, b"message", &none, &a));
+    // A context of 256 bytes is refused on both sides; a seed of another length gives no key.
+    Vec<u8> long = Vec::filled(256, 1);
+    assert(Option::is_none(&MlDsaKey::sign(&key, b"message", &long)));
+    assert(Option::is_none(&MlDsaKey::sign_deterministic(&key, b"message", &long)));
+    assert(!ml_dsa_verify(MlDsa65, &pk, b"message", &long, &a));
+    assert(Option::is_none(&MlDsaKey::from_seed(MlDsa65, &long[0..31])));
+}
+
+unittest "ml_dsa: a hint encoding that is not canonical is refused"
+{
+    // omega = 80, k = 4: positions, then the running counts.
+    Vec<u8> h = Vec::filled(84, 0);
+    h[0] = 5;
+    h[1] = 9;
+    h[80] = 2;
+    h[81] = 2;
+    h[82] = 2;
+    h[83] = 2;
+    assert(Option::is_some(&unpack_hints(&h, 0, 4, 80)));
+    h[1] = 5; // not increasing
+    assert(Option::is_none(&unpack_hints(&h, 0, 4, 80)));
+    h[1] = 9;
+    h[2] = 1; // a position beyond the count
+    assert(Option::is_none(&unpack_hints(&h, 0, 4, 80)));
+    h[2] = 0;
+    h[81] = 1; // a count that goes down
+    assert(Option::is_none(&unpack_hints(&h, 0, 4, 80)));
+    h[81] = 2;
+    h[83] = 81; // a count past omega
+    assert(Option::is_none(&unpack_hints(&h, 0, 4, 80)));
+}

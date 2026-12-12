@@ -1,0 +1,518 @@
+// `std::crypto::lms`: verification of the stateful hash-based signatures LMS
+// and HSS. Only verification: signing needs state kept across signatures,
+// which a general library cannot promise (SP 800-208 §8). Everything here
+// works on public data and is not constant-time, and need not be.
+
+// The parameters of an LM-OTS type (RFC 8554 table 1, SP 800-208 §4):
+// the hash (SHA-256 or SHAKE256), the bytes n of its output that are used,
+// the Winternitz width w, the number p of chains and the checksum's shift.
+struct LmotsParams
+{
+    bool shake;
+    usize n;
+    u32 w;
+    usize p;
+    u32 ls;
+}
+
+// The parameters of LM-OTS type code `t`, or `None` for a code that is not
+// one of the sixteen: 1 to 4 SHA-256 (n = 32), 5 to 8 SHA-256/192 (n = 24),
+// 9 to 12 SHAKE256/256, 13 to 16 SHAKE256/192, each with w = 1, 2, 4, 8.
+// p and ls are computed as RFC 8554 appendix B does.
+fn lmots_params(u32 t) : Option<LmotsParams>
+{
+    if (t < 1 || t > 16)
+    {
+        return None;
+    }
+    u32 family = (t - 1) / 4;
+    u32 w = 1: u32 << ((t - 1) % 4);
+    usize n = 32;
+    if (family == 1 || family == 3)
+    {
+        n = 24;
+    }
+    // u digits hold the hash, v digits the checksum, whose greatest value is (2^w - 1) u.
+    u32 u = 8 * narrow<u32>(n) / w;
+    u32 max_sum = ((1: u32 << w) - 1) * u;
+    u32 sum_bits = 32 - leading_zeros(max_sum);
+    u32 v = (sum_bits + w - 1) / w;
+    Some(LmotsParams { .shake = family >= 2, .n = n, .w = w, .p = narrow<usize>(u + v), .ls = 16 - v * w })
+}
+
+// The parameters of an LMS type (RFC 8554 table 2, SP 800-208 §4): the
+// hash, the bytes m of its output that are used, and the tree's height.
+struct LmsParams
+{
+    bool shake;
+    usize m;
+    u32 h;
+}
+
+// The parameters of LMS type code `t`, or `None` for a code that is not
+// one of the twenty: 5 to 9 SHA-256 (m = 32), 10 to 14 SHA-256/192 (m = 24),
+// 15 to 19 SHAKE256/256, 20 to 24 SHAKE256/192, each with h = 5, 10, 15,
+// 20, 25.
+fn lms_params(u32 t) : Option<LmsParams>
+{
+    if (t < 5 || t > 24)
+    {
+        return None;
+    }
+    u32 family = (t - 5) / 5;
+    usize m = 32;
+    if (family == 1 || family == 3)
+    {
+        m = 24;
+    }
+    Some(LmsParams { .shake = family >= 2, .m = m, .h = 5 + 5 * ((t - 5) % 5) })
+}
+
+/// The computed chain counts and shifts are the published tables'.
+unittest "lms: the parameter tables"
+{
+    // p and ls of w = 1, 2, 4, 8 for n = 32 (RFC 8554 table 1) and n = 24 (SP 800-208 table 2).
+    array<usize, 8> p = [265, 133, 67, 34, 200, 101, 51, 26];
+    array<u32, 8> ls = [7, 6, 4, 0, 8, 6, 4, 0];
+    for (u32 t = 1; t <= 16; t += 1)
+    {
+        LmotsParams q = Option::unwrap(lmots_params(t));
+        usize row = narrow<usize>((t - 1) % 8);
+        assert(q.p == p[row] && q.ls == ls[row]);
+        assert(q.shake == (t > 8));
+        assert(q.n == (if (row < 4) { 32 } else { 24 }));
+    }
+    assert(Option::is_none(&lmots_params(0)) && Option::is_none(&lmots_params(17)));
+    LmsParams a = Option::unwrap(lms_params(0x0E));
+    assert(!a.shake && a.m == 24 && a.h == 25);
+    LmsParams b = Option::unwrap(lms_params(0x0F));
+    assert(b.shake && b.m == 32 && b.h == 5);
+    LmsParams c = Option::unwrap(lms_params(0x18));
+    assert(c.shake && c.m == 24 && c.h == 25);
+    assert(Option::is_none(&lms_params(4)) && Option::is_none(&lms_params(0x19)));
+}
+
+// A hash of either family in progress.
+struct LmsHasher
+{
+    bool shake;
+    Sha256 sha;
+    Shake xof;
+}
+
+fn lms_hasher(bool shake) : LmsHasher
+{
+    LmsHasher { .shake = shake, .sha = Sha256::new(), .xof = Shake::new256() }
+}
+
+fn LmsHasher::update(ref<LmsHasher, exclusive> h, slice<u8, shared> data)
+{
+    if (h.shake)
+    {
+        Shake::absorb(&mut h.xof, data);
+    }
+    else
+    {
+        Sha256::update(&mut h.sha, data);
+    }
+}
+
+// The first `n` bytes (24 or 32) of the digest, the rest of the array zero:
+// SHA-256 cut to n bytes (SHA-256/192 is SHA-256's first 24 bytes, SP
+// 800-208 §2.3), or n bytes of SHAKE256.
+fn LmsHasher::finish(LmsHasher h, usize n) : array<u8, 32>
+{
+    array<u8, 32> out = [0; 32];
+    if (h.shake)
+    {
+        Shake x = h.xof;
+        Shake::squeeze_into(&mut x, &mut out[0..n]);
+    }
+    else
+    {
+        array<u8, 32> d = Sha256::finish(h.sha);
+        for (usize i = 0; i < n; i += 1)
+        {
+            out[i] = d[i];
+        }
+    }
+    out
+}
+
+// The big-endian u32 at `at`; the caller has checked that it is there.
+fn be32(slice<u8, shared> b, usize at) : u32
+{
+    (widen<u32>(b[at]) << 24) | (widen<u32>(b[at + 1]) << 16) | (widen<u32>(b[at + 2]) << 8) | widen<u32>(b[at + 3])
+}
+
+fn be32_bytes(u32 v) : array<u8, 4>
+{
+    [narrow_wrapping<u8>(v >> 24), narrow_wrapping<u8>(v >> 16), narrow_wrapping<u8>(v >> 8), narrow_wrapping<u8>(v)]
+}
+
+// coef(S, i, w) of RFC 8554 §3.1.3: the i-th w-bit digit of `s`, the first
+// digit being the high bits of the first byte.
+fn lms_coef(ref<array<u8, 34>, shared> s, usize i, u32 w) : u32
+{
+    usize per_byte = narrow<usize>(8 / w);
+    u32 shift = 8 - (w * narrow<u32>(i % per_byte) + w);
+    (widen<u32>(s[i / per_byte]) >> shift) & ((1: u32 << w) - 1)
+}
+
+// The LM-OTS public key candidate Kc of a signature (RFC 8554 algorithm
+// 4b): `sig` is the LM-OTS signature, exactly 4 + n (p + 1) bytes whose type
+// code the caller has checked, `id` the 16-byte identifier I of the tree and
+// `q` the leaf's number.
+fn lmots_candidate(LmotsParams t, slice<u8, shared> id, u32 q, slice<u8, shared> sig, slice<u8, shared> message) : array<u8, 32>
+{
+    usize n = t.n;
+    array<u8, 4> qb = be32_bytes(q);
+    // Q = H(I ‖ u32str(q) ‖ u16str(D_MESG) ‖ C ‖ message)
+    LmsHasher hq = lms_hasher(t.shake);
+    LmsHasher::update(&mut hq, id);
+    LmsHasher::update(&mut hq, &qb);
+    array<u8, 2> d_mesg = [0x81, 0x81];
+    LmsHasher::update(&mut hq, &d_mesg);
+    LmsHasher::update(&mut hq, &sig[4..4 + n]);
+    LmsHasher::update(&mut hq, message);
+    array<u8, 32> big_q = LmsHasher::finish(hq, n);
+    // Q ‖ Cksm(Q) (algorithm 2), the checksum as two bytes after the n of Q.
+    array<u8, 34> qc = [0; 34];
+    for (usize i = 0; i < n; i += 1)
+    {
+        qc[i] = big_q[i];
+    }
+    u32 digit_max = (1: u32 << t.w) - 1;
+    u32 sum = 0;
+    for (usize i = 0; i < 8 * n / narrow<usize>(t.w); i += 1)
+    {
+        sum += digit_max - lms_coef(&qc, i, t.w);
+    }
+    u32 cksm = (sum << t.ls) & 0xFFFF;
+    qc[n] = narrow_wrapping<u8>(cksm >> 8);
+    qc[n + 1] = narrow_wrapping<u8>(cksm);
+    // Kc = H(I ‖ u32str(q) ‖ u16str(D_PBLC) ‖ z[0] ‖ … ‖ z[p-1]), each z[i]
+    // the end of chain i, reached from y[i] by the steps the digit leaves.
+    LmsHasher hk = lms_hasher(t.shake);
+    LmsHasher::update(&mut hk, id);
+    LmsHasher::update(&mut hk, &qb);
+    array<u8, 2> d_pblc = [0x80, 0x80];
+    LmsHasher::update(&mut hk, &d_pblc);
+    // I ‖ u32str(q) ‖ u16str(i) ‖ u8str(j) ‖ tmp, the input of one step.
+    array<u8, 55> step = [0; 55];
+    for (usize i = 0; i < 16; i += 1)
+    {
+        step[i] = id[i];
+    }
+    for (usize i = 0; i < 4; i += 1)
+    {
+        step[16 + i] = qb[i];
+    }
+    for (usize i = 0; i < t.p; i += 1)
+    {
+        u32 a = lms_coef(&qc, i, t.w);
+        step[20] = narrow_wrapping<u8>(i >> 8);
+        step[21] = narrow_wrapping<u8>(i);
+        usize y = 4 + n + i * n;
+        for (usize k = 0; k < n; k += 1)
+        {
+            step[23 + k] = sig[y + k];
+        }
+        for (u32 j = a; j < digit_max; j += 1)
+        {
+            step[22] = narrow_wrapping<u8>(j);
+            LmsHasher hs = lms_hasher(t.shake);
+            LmsHasher::update(&mut hs, &step[0..23 + n]);
+            array<u8, 32> tmp = LmsHasher::finish(hs, n);
+            for (usize k = 0; k < n; k += 1)
+            {
+                step[23 + k] = tmp[k];
+            }
+        }
+        LmsHasher::update(&mut hk, &step[23..23 + n]);
+    }
+    LmsHasher::finish(hk, n)
+}
+
+// The length of the LMS public key that starts at `at` of `b`, by its type
+// code: 24 + m. `None` when the code is not there or not a known one.
+fn lms_public_key_len(slice<u8, shared> b, usize at) : Option<usize>
+{
+    if (slice_len(b) < at + 4)
+    {
+        return None;
+    }
+    match (lms_params(be32(b, at)))
+    {
+        Some(t) : Some(24 + t.m),
+        None    : None,
+    }
+}
+
+// The length of the LMS signature that starts at `at` of `b`, by its two
+// type codes: 12 + n (p + 1) + m h. `None` when a code is not there or not
+// a known one.
+fn lms_signature_len(slice<u8, shared> b, usize at) : Option<usize>
+{
+    if (slice_len(b) < at + 8)
+    {
+        return None;
+    }
+    usize ots_len = 0;
+    match (lmots_params(be32(b, at + 4)))
+    {
+        Some(t) : ots_len = 4 + t.n * (t.p + 1),
+        None    : return None,
+    }
+    if (slice_len(b) < at + 4 + ots_len + 4)
+    {
+        return None;
+    }
+    match (lms_params(be32(b, at + 4 + ots_len)))
+    {
+        Some(t) : Some(8 + ots_len + t.m * narrow<usize>(t.h)),
+        None    : None,
+    }
+}
+
+// Whether `sig` is the LMS signature of `message` under the LMS public key
+// `key` (RFC 8554 algorithms 6 and 6a). Both are checked in full: any
+// length or type code that does not fit gives `false`. The LM-OTS and LMS
+// types of a key must be of one hash and one output length (SP 800-208 §4).
+fn lms_verify_one(slice<u8, shared> key, slice<u8, shared> message, slice<u8, shared> sig) : bool
+{
+    if (slice_len(key) < 8)
+    {
+        return false;
+    }
+    u32 lms_type = be32(key, 0);
+    u32 ots_type = be32(key, 4);
+    LmsParams lp = LmsParams { .shake = false, .m = 0, .h = 0 };
+    match (lms_params(lms_type))
+    {
+        Some(t) : lp = t,
+        None    : return false,
+    }
+    LmotsParams op = LmotsParams { .shake = false, .n = 0, .w = 1, .p = 0, .ls = 0 };
+    match (lmots_params(ots_type))
+    {
+        Some(t) : op = t,
+        None    : return false,
+    }
+    if (op.shake != lp.shake || op.n != lp.m || slice_len(key) != 24 + lp.m)
+    {
+        return false;
+    }
+    usize m = lp.m;
+    usize ots_len = 4 + op.n * (op.p + 1);
+    if (slice_len(sig) != 8 + ots_len + m * narrow<usize>(lp.h))
+    {
+        return false;
+    }
+    u32 q = be32(sig, 0);
+    if (be32(sig, 4) != ots_type || be32(sig, 4 + ots_len) != lms_type || q >= (1: u32 << lp.h))
+    {
+        return false;
+    }
+    slice<u8, shared> id = &key[8..24];
+    array<u8, 32> kc = lmots_candidate(op, id, q, &sig[4..4 + ots_len], message);
+    // The leaf: H(I ‖ u32str(node) ‖ u16str(D_LEAF) ‖ Kc); then up the path,
+    // H(I ‖ u32str(node / 2) ‖ u16str(D_INTR) ‖ left ‖ right) at each level.
+    u32 node = (1: u32 << lp.h) + q;
+    LmsHasher hl = lms_hasher(lp.shake);
+    LmsHasher::update(&mut hl, id);
+    LmsHasher::update(&mut hl, &be32_bytes(node));
+    array<u8, 2> d_leaf = [0x82, 0x82];
+    LmsHasher::update(&mut hl, &d_leaf);
+    LmsHasher::update(&mut hl, &kc[0..m]);
+    array<u8, 32> tmp = LmsHasher::finish(hl, m);
+    array<u8, 2> d_intr = [0x83, 0x83];
+    usize path = 8 + ots_len;
+    while (node > 1)
+    {
+        LmsHasher hn = lms_hasher(lp.shake);
+        LmsHasher::update(&mut hn, id);
+        LmsHasher::update(&mut hn, &be32_bytes(node / 2));
+        LmsHasher::update(&mut hn, &d_intr);
+        if ((node & 1) == 1)
+        {
+            LmsHasher::update(&mut hn, &sig[path..path + m]);
+            LmsHasher::update(&mut hn, &tmp[0..m]);
+        }
+        else
+        {
+            LmsHasher::update(&mut hn, &tmp[0..m]);
+            LmsHasher::update(&mut hn, &sig[path..path + m]);
+        }
+        tmp = LmsHasher::finish(hn, m);
+        node = node / 2;
+        path += m;
+    }
+    digest_eq(&tmp[0..m], &key[24..24 + m])
+}
+
+/// Whether `signature` is the HSS signature of `message` under the HSS public key `public_key` (RFC 8554
+/// §6.3, NIST SP 800-208).
+///
+/// Both are in the HSS form of RFC 8554 §6: the public key is the number of levels L as four bytes, then the
+/// top tree's LMS public key (type codes, identifier, root); the signature is L - 1 as four bytes, then for
+/// each level but the last an LMS signature and the next level's public key, then the LMS signature of the
+/// message. A single LMS tree is L = 1. L may be 1 to 8. The parameter sets are those of RFC 8554 and SP
+/// 800-208: SHA-256 with 32-byte or 24-byte (SHA-256/192) values and SHAKE256 with 32-byte or 24-byte
+/// values, tree heights 5, 10, 15, 20 and 25, Winternitz widths 1, 2, 4 and 8. Every level must use the same
+/// hash and length, for its one-time signatures and its tree alike (SP 800-208 §4); heights and widths may
+/// differ between levels.
+///
+/// `false` for anything else: a length that does not fit exactly, an unknown type code, a level count that
+/// does not match, a leaf number beyond the tree, a wrong signature. Never a fault, whatever the bytes. There
+/// is no signing: a hash-based private key must never sign twice with one leaf, and keeping that state is the
+/// signer's device's work. Not constant-time, and need not be: everything here is public.
+export fn lms_verify(slice<u8, shared> public_key, slice<u8, shared> message, slice<u8, shared> signature) : bool
+{
+    if (slice_len(public_key) < 4 || slice_len(signature) < 4)
+    {
+        return false;
+    }
+    u32 levels = be32(public_key, 0);
+    if (levels < 1 || levels > 8 || be32(signature, 0) != levels - 1)
+    {
+        return false;
+    }
+    // The top key's hash family (its type codes in fives: SHA-256,
+    // SHA-256/192, SHAKE256/256, SHAKE256/192), which every level must share.
+    u32 family = 0;
+    match (lms_public_key_len(public_key, 4))
+    {
+        Some(n) :
+        {
+            if (slice_len(public_key) != 4 + n)
+            {
+                return false;
+            }
+            family = (be32(public_key, 4) - 5) / 5;
+        },
+        None    : return false,
+    }
+    // First the layout, so that nothing is hashed for a signature of the
+    // wrong shape: where each level's LMS signature is, and where the key of
+    // the next level is that it signs. Level 0's key is the public key's.
+    array<usize, 8> sig_at = [0; 8];
+    array<usize, 8> sig_len = [0; 8];
+    array<usize, 8> key_at = [0; 8];
+    array<usize, 8> key_len = [0; 8];
+    usize last = narrow<usize>(levels) - 1;
+    usize at = 4;
+    for (usize i = 0; i <= last; i += 1)
+    {
+        sig_at[i] = at;
+        match (lms_signature_len(signature, at))
+        {
+            Some(n) : sig_len[i] = n,
+            None    : return false,
+        }
+        at += sig_len[i];
+        if (i == last)
+        {
+            break;
+        }
+        key_at[i + 1] = at;
+        match (lms_public_key_len(signature, at))
+        {
+            Some(n) : key_len[i + 1] = n,
+            None    : return false,
+        }
+        if ((be32(signature, at) - 5) / 5 != family)
+        {
+            return false;
+        }
+        at += key_len[i + 1];
+    }
+    if (at != slice_len(signature))
+    {
+        return false;
+    }
+    // Then the chain: each level's key signs the next level's key, and the
+    // last level's key signs the message.
+    for (usize i = 0; i <= last; i += 1)
+    {
+        slice<u8, shared> sig = &signature[sig_at[i]..sig_at[i] + sig_len[i]];
+        bool good = false;
+        if (i == 0 && last == 0)
+        {
+            good = lms_verify_one(&public_key[4..$], message, sig);
+        }
+        else if (i == 0)
+        {
+            good = lms_verify_one(&public_key[4..$], &signature[key_at[1]..key_at[1] + key_len[1]], sig);
+        }
+        else if (i == last)
+        {
+            good = lms_verify_one(&signature[key_at[i]..key_at[i] + key_len[i]], message, sig);
+        }
+        else
+        {
+            good = lms_verify_one(&signature[key_at[i]..key_at[i] + key_len[i]], &signature[key_at[i + 1]..key_at[i + 1] + key_len[i + 1]], sig);
+        }
+        if (!good)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Nothing malformed verifies, and nothing faults.
+unittest "lms: malformed input is false"
+{
+    array<u8, 60> key = [0; 60];
+    key[3] = 1;
+    key[7] = 5;
+    key[11] = 4;
+    array<u8, 16> sig = [0; 16];
+    assert(!lms_verify(&key, b"m", &sig));
+    assert(!lms_verify(&key[0..3], b"m", &sig));
+    assert(!lms_verify(&key, b"m", &sig[0..3]));
+    assert(!lms_verify(&key[0..59], b"m", &sig));
+    key[3] = 9;
+    assert(!lms_verify(&key, b"m", &sig));
+    key[3] = 2;
+    sig[3] = 1;
+    assert(!lms_verify(&key, b"m", &sig));
+}
+
+/// The SHA-256/192 test case of the parameter sets' specification verifies; not with a byte of the message, the
+/// key or the signature changed, nor with the signature cut short. (The other published vectors are run from
+/// their files by the vector harness.)
+unittest "lms: a published SHA-256/192 signature"
+{
+    String key_hex = "000000010000000a00000008202122232425262728292a2b2c2d2e2f2c571450aed99cfb4f4ac285da14882796618314";
+    String::append(&mut key_hex, "508b12d2");
+    String sig_hex = "0000000000000005000000080b5040a18c1b5cabcbc85b047402ec6294a30dd8da8fc3dae13b9f0875f09361dc77fcc4";
+    String::append(&mut sig_hex, "481ea463c073716249719193614b835b4694c059f12d3aedd34f3db93f3580fb88743b8b3d0648c0537b7a50e433d7ea");
+    String::append(&mut sig_hex, "9d6672fffc5f42770feab4f98eb3f3b23fd2061e4d0b38f832860ae76673ad1a1a52a9005dcf1bfb56fe16ff72362761");
+    String::append(&mut sig_hex, "2f9a48f790f3c47a67f870b81e919d99919c8db48168838cece0abfb683da48b9209868be8ec10c63d8bf80d36498dfc");
+    String::append(&mut sig_hex, "205dc45d0dd870572d6d8f1d90177cf5137b8bbf7bcb67a46f86f26cfa5a44cbcaa4e18da099a98b0b3f96d5ac8ac375");
+    String::append(&mut sig_hex, "d8da2a7c248004ba11d7ac775b9218359cddab4cf8ccc6d54cb7e1b35a36ddc9265c087063d2fc6742a7177876476a32");
+    String::append(&mut sig_hex, "4b03295bfed99f2eaf1f38970583c1b2b616aad0f31cd7a4b1bb0a51e477e94a01bbb4d6f8866e2528a159df3d6ce244");
+    String::append(&mut sig_hex, "d2b6518d1f0212285a3c2d4a927054a1e1620b5b02aab0c8c10ed48ae518ea73cba81fcfff88bff461dac51e7ab4ca75");
+    String::append(&mut sig_hex, "f47a6259d24820b9995792d139f61ae2a8186ae4e3c9bfe0af2cc717f424f41aa67f03faedb0665115f2067a46843a4c");
+    String::append(&mut sig_hex, "bbd297d5e83bc1aafc18d1d03b3d894e8595a6526073f02ab0f08b99fd9eb208b59ff6317e5545e6f9ad5f9c183abd04");
+    String::append(&mut sig_hex, "3d5acd6eb2dd4da3f02dbc3167b468720a4b8b92ddfe7960998bb7a0ecf2a26a37598299413f7b2aecd39a30cec527b4");
+    String::append(&mut sig_hex, "d9710c4473639022451f50d01c0457125da0fa4429c07dad859c846cbbd93ab5b91b01bc770b089cfede6f651e86dd7c");
+    String::append(&mut sig_hex, "15989c8b5321dea9ca608c71fd862323072b827cee7a7e28e4e2b999647233c3456944bb7aef9187c96b3f5b79fb98bc");
+    String::append(&mut sig_hex, "76c3574dd06f0e95685e5b3aef3a54c4155fe3ad817749629c30adbe897c4f4454c86c490000000ae9ca10eaa811b22a");
+    String::append(&mut sig_hex, "e07fb195e3590a334ea64209942fbae338d19f152182c807d3c40b189d3fcbea942f44682439b191332d33ae0b761a2a");
+    String::append(&mut sig_hex, "8f984b56b2ac2fd4ab08223a69ed1f7719c7aa7e9eee96504b0e60c6bb5c942d695f0493eb25f80a5871cffd131d0e04");
+    String::append(&mut sig_hex, "ffe5065bc7875e82d34b40b69dd9f3c1");
+    Vec<u8> key = Result::unwrap(from_hex(&key_hex));
+    Vec<u8> sig = Result::unwrap(from_hex(&sig_hex));
+    Vec<u8> msg = Vec::from_slice(b"Test message for SHA256-192\n");
+    assert(lms_verify(&key, &msg, &sig));
+    assert(!lms_verify(&key, b"Test message for SHA256-193\n", &sig));
+    assert(!lms_verify(&key, &msg, &sig[0..Vec::len(&sig) - 1]));
+    sig[100] = sig[100] ^ 1;
+    assert(!lms_verify(&key, &msg, &sig));
+    sig[100] = sig[100] ^ 1;
+    key[51] = key[51] ^ 1;
+    assert(!lms_verify(&key, &msg, &sig));
+}

@@ -1,0 +1,309 @@
+// std::tls as a peer for the interop matrix.
+//
+//   tpeer server KEY CERT COUNT PROFILE [OPTION...]
+//       Listens on a loopback port, prints `port N`, serves COUNT connections: prints
+//       `info ...` (what was negotiated), reads a line, answers `echo <line>`. A handshake
+//       that fails prints `handshake failed: <text>`.
+//   tpeer client PORT CAFILE NAME PROFILE [OPTION...]
+//       Connects, sends an HTTP/1.0 GET, prints `OK <first line> | info ...` or `ERR <text>`.
+//
+// PROFILE: standard, cnsa1, cnsa2, ism. Options: groups=a,b  shares=a,b  suites=a,b
+// (names as printed by `info`), status=0|1 (client asks), require=0|1, client_roots=FILE
+// (a server asks for a client certificate), cert=FILE key=FILE (a client's identity),
+// staple=FILE (an OCSP response a server staples), crls=FILE (PEM CRLs for the verifier).
+import std;
+
+fn group_name(TlsGroup g) : str
+{
+    match (g)
+    {
+        GroupX25519         : "x25519",
+        GroupP256           : "p256",
+        GroupP384           : "p384",
+        GroupX25519MlKem768 : "x25519mlkem768",
+        GroupP256MlKem768   : "secp256r1mlkem768",
+        GroupP384MlKem1024  : "secp384r1mlkem1024",
+        GroupMlKem768       : "mlkem768",
+        GroupMlKem1024      : "mlkem1024",
+    }
+}
+
+fn suite_name(TlsSuite s) : str
+{
+    match (s)
+    {
+        SuiteAes256GcmSha384        : "aes256",
+        SuiteAes128GcmSha256        : "aes128",
+        SuiteChaCha20Poly1305Sha256 : "chacha20",
+    }
+}
+
+fn hash_name(HashKind h) : str
+{
+    match (h)
+    {
+        Sha2_256 : "sha256",
+        Sha2_384 : "sha384",
+        Sha2_512 : "sha512",
+        _        : "?",
+    }
+}
+
+fn print_info(ref<TlsStream, shared> s)
+{
+    TlsInfo i = TlsStream::info(s);
+    printf("info group=%s suite=%s scheme=", group_name(i.group), suite_name(i.suite));
+    match (&i.scheme)
+    {
+        RsaPss(h) : printf("rsa_pss_%s", hash_name(*h)),
+        Ecdsa(h)  : printf("ecdsa_%s", hash_name(*h)),
+        Ed25519   : printf("ed25519"),
+        MlDsa(p) : match (p)
+        {
+            MlDsaParams::MlDsa44 : printf("mldsa44"),
+            MlDsaParams::MlDsa65 : printf("mldsa65"),
+            MlDsaParams::MlDsa87 : printf("mldsa87"),
+        },
+        _         : printf("?"),
+    }
+    printf(" pq=%v status=%v", i.post_quantum, i.status_checked);
+    match (TlsStream::peer_certificate(s))
+    {
+        Some(c) : printf(" peer=%v", &c.common_name),
+        None    : printf(" peer=-"),
+    }
+}
+
+fn groups_of(StringView list) : Vec<TlsGroup>
+{
+    array<TlsGroup, 8> all = [
+        GroupX25519,
+        GroupP256,
+        GroupP384,
+        GroupX25519MlKem768,
+        GroupP256MlKem768,
+        GroupP384MlKem1024,
+        GroupMlKem768,
+        GroupMlKem1024,
+    ];
+    Vec<TlsGroup> out = Vec::new();
+    Vec<StringView> names = StringView::split(list, ",");
+    foreach (name in &names)
+    {
+        foreach (g in &all)
+        {
+            if (*name == group_name(*g))
+            {
+                Vec::push(&mut out, *g);
+            }
+        }
+    }
+    out
+}
+
+fn suites_of(StringView list) : Vec<TlsSuite>
+{
+    array<TlsSuite, 3> all = [SuiteAes256GcmSha384, SuiteAes128GcmSha256, SuiteChaCha20Poly1305Sha256];
+    Vec<TlsSuite> out = Vec::new();
+    Vec<StringView> names = StringView::split(list, ",");
+    foreach (name in &names)
+    {
+        foreach (s in &all)
+        {
+            if (*name == suite_name(*s))
+            {
+                Vec::push(&mut out, *s);
+            }
+        }
+    }
+    out
+}
+
+// The configuration the arguments from `first` on describe.
+fn config_from(usize first) : TlsConfig
+{
+    String profile = Result::unwrap(arg(first));
+    TlsConfig c = if (profile == "cnsa1") { TlsConfig::cnsa1() }
+    else if (profile == "cnsa2") { TlsConfig::cnsa2() }
+    else if (profile == "ism") { TlsConfig::ism() }
+    else { TlsConfig::standard() };
+    String cert_file = String::new();
+    String key_file = String::new();
+    for (usize i = first + 1; i < arg_count(); i += 1)
+    {
+        String a = Result::unwrap(arg(i));
+        if (Some(v) = StringView::strip_prefix(&a, "groups="))
+        {
+            overwrite(&mut c.groups, groups_of(v));
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "shares="))
+        {
+            overwrite(&mut c.key_shares, groups_of(v));
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "suites="))
+        {
+            overwrite(&mut c.suites, suites_of(v));
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "status="))
+        {
+            c.request_status = v == "1";
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "require="))
+        {
+            c.require_client_certificate = v == "1";
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "client_roots="))
+        {
+            overwrite(&mut c.client_roots, Some(Result::unwrap(TrustStore::from_pem_file(v))));
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "crls="))
+        {
+            overwrite(&mut c.crls, Some(CrlStore::from_pem(&Result::unwrap(read_file(v)))));
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "staple="))
+        {
+            overwrite(&mut c.staple, Some(Result::unwrap(read_bytes(v))));
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "cert="))
+        {
+            overwrite(&mut cert_file, String::copy(v));
+        }
+        else if (Some(v) = StringView::strip_prefix(&a, "key="))
+        {
+            overwrite(&mut key_file, String::copy(v));
+        }
+        else
+        {
+            printf("unknown option %v\n", &a);
+            exit(2);
+        }
+    }
+    if (StringView::len(&cert_file) != 0)
+    {
+        PrivateKey key = Result::unwrap(PrivateKey::from_pem(&Result::unwrap(read_file(&key_file))));
+        Vec<Certificate> chain = certificates_from_pem(&Result::unwrap(read_file(&cert_file)));
+        overwrite(&mut c.identity, Some(ClientIdentity { .key = key, .chain = chain }));
+    }
+    c
+}
+
+fn server() : u8
+{
+    String key_pem = Result::unwrap(read_file(&Result::unwrap(arg(1))));
+    String crt_pem = Result::unwrap(read_file(&Result::unwrap(arg(2))));
+    usize count = Result::unwrap(StringView::parse<usize>(&Result::unwrap(arg(3))));
+    TlsConfig config = config_from(4);
+    PrivateKey key = Result::unwrap(PrivateKey::from_pem(&key_pem));
+    Vec<Certificate> chain = certificates_from_pem(&crt_pem);
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    printf("port %v\n", TcpListener::local_addr(&l).port);
+    flush_stdout();
+    for (usize i = 0; i < count; i += 1)
+    {
+        TcpStream tcp = match (TcpListener::accept(&mut l))
+        {
+            Ok(t)  : t,
+            Err(_) : continue,
+        };
+        TcpStream::set_read_timeout_ms(&mut tcp, 10000);
+        TlsStream s = match (TlsStream::server(tcp, &key, &chain, &config))
+        {
+            Ok(s)  : s,
+            Err(e) :
+            {
+                printf("handshake failed: %v\n", TlsError::text(&e));
+                flush_stdout();
+                continue;
+            },
+        };
+        print_info(&s);
+        printf("\n");
+        match (TlsStream::read_line(&mut s))
+        {
+            Ok(Some(line)) :
+            {
+                _ = TlsStream::write_text(&mut s, "echo ");
+                _ = TlsStream::write_text(&mut s, &line);
+                _ = TlsStream::write_text(&mut s, "\n");
+                printf("served %v\n", &line);
+            },
+            Ok(None)       : printf("closed\n"),
+            Err(e)         : printf("read failed: %v\n", TlsError::text(&e)),
+        }
+        flush_stdout();
+        _ = TlsStream::close(&mut s);
+    }
+    0
+}
+
+fn client() : u8
+{
+    u16 port = Result::unwrap(StringView::parse<u16>(&Result::unwrap(arg(1))));
+    String cafile = Result::unwrap(arg(2));
+    String name = Result::unwrap(arg(3));
+    TlsConfig config = config_from(4);
+    TrustStore roots = match (TrustStore::from_pem_file(&cafile))
+    {
+        Ok(t)  : t,
+        Err(_) :
+        {
+            printf("ERR cannot read %v\n", &cafile);
+            return 2;
+        },
+    };
+    TcpStream tcp = match (TcpStream::connect(SocketAddr::new(IpAddr::localhost_v4(), port)))
+    {
+        Ok(t)  : t,
+        Err(_) :
+        {
+            printf("ERR cannot connect\n");
+            return 2;
+        },
+    };
+    TcpStream::set_read_timeout_ms(&mut tcp, 10000);
+    TlsStream s = match (TlsStream::client(tcp, &name, &roots, &config))
+    {
+        Ok(s)  : s,
+        Err(e) :
+        {
+            printf("ERR %v\n", TlsError::text(&e));
+            return 1;
+        },
+    };
+    match (TlsStream::write_text(&mut s, "GET / HTTP/1.0\r\n\r\n"))
+    {
+        Ok(_)  : {},
+        Err(e) :
+        {
+            printf("ERR %v\n", TlsError::text(&e));
+            return 1;
+        },
+    }
+    match (TlsStream::read_line(&mut s))
+    {
+        Ok(Some(line)) :
+        {
+            printf("OK %v | ", StringView::trim(&line));
+            print_info(&s);
+            printf("\n");
+            _ = TlsStream::close(&mut s);
+            0
+        },
+        Ok(None)       :
+        {
+            printf("ERR closed\n");
+            1
+        },
+        Err(e)         :
+        {
+            printf("ERR %v\n", TlsError::text(&e));
+            1
+        },
+    }
+}
+
+fn main() : u8
+{
+    String mode = Result::unwrap(arg(0));
+    if (mode == "server") { server() } else { client() }
+}

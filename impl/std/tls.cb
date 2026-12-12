@@ -1,0 +1,3465 @@
+// `std::tls` (spec/21 §2o, D-0161, D-0186, D-0348): TLS 1.3 (RFC 8446), client and server, over a
+// `TcpStream`. The cipher suites TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256
+// and TLS_CHACHA20_POLY1305_SHA256; the key exchanges X25519, P-256 and
+// P-384, ML-KEM-768 and ML-KEM-1024 (FIPS 203) alone and in the hybrids
+// X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024; the signature
+// schemes ECDSA, RSA-PSS, Ed25519 and ML-DSA (FIPS 204). A `TlsConfig` says
+// which of them an endpoint offers and accepts (the profiles `standard`,
+// `cnsa1`, `cnsa2`, `ism`), under which `CertPolicy` the peer's certificate
+// path is verified with `std::x509`, whether a stapled OCSP response is
+// asked for (`status_request`) or sent, and, for client certificates, a
+// client's identity and a server's roots. Every refusal sends its alert
+// first. No TLS 1.2, no session resumption, no early data. Written in
+// CobaltC over `std::crypto`; secrets are cleared before their memory is
+// released (`SecretBytes`, `zeroize`).
+
+// Why a TLS connection failed.
+/// Why a TLS connection failed.
+///
+/// - `TlsNetFailure(e)`: the socket failed as `e` says; also a line `read_line` read that is not UTF-8
+///   (`NotUtf8`), and a `read_exact` cut short (`Closed`).
+/// - `CertRejected(e)`: the server's certificate chain did not verify, as `e` says.
+/// - `HandshakeFailed`: a negotiation this side cannot complete.
+/// - `ProtocolError`: the peer sent a malformed message.
+/// - `PeerAlert(code)`: the peer sent an alert with this description code (40 handshake_failure, 70
+///   protocol_version, and so on).
+/// - `RecordRejected`: a record did not authenticate.
+export enum TlsError
+{
+    TlsNetFailure(NetError),
+    CertRejected(CertError),
+    HandshakeFailed,
+    ProtocolError,
+    PeerAlert(u8),
+    RecordRejected,
+    PolicyRefused,
+}
+
+/// A one-line description of the error, for messages; the common alert codes are named.
+export fn TlsError::text(ref<TlsError, shared> e) : str
+{
+    match (e)
+    {
+        TlsNetFailure(n) : NetError::text(n),
+        CertRejected(c)  : CertError::text(c),
+        HandshakeFailed  : "TLS handshake failed",
+        ProtocolError    : "TLS protocol violation",
+        PeerAlert(code) : match (*code)
+        {
+            10  : "the peer met a message it did not expect (alert 10)",
+            20  : "the peer could not authenticate a record (alert 20)",
+            22  : "the peer received a record that was too long (alert 22)",
+            40  : "the peer refused the handshake (alert 40): it found no cipher suite, key-exchange group or signature algorithm in common",
+            42  : "the peer refused a certificate (alert 42)",
+            43  : "the peer does not support a certificate's algorithms (alert 43)",
+            45  : "the peer found a certificate expired or not yet valid (alert 45)",
+            46  : "the peer could not accept a certificate (alert 46)",
+            47  : "the peer refused a handshake parameter (alert 47)",
+            48  : "the peer does not trust the certificate's authority (alert 48)",
+            50  : "the peer could not decode a message (alert 50)",
+            51  : "the peer could not verify a signature or a Finished (alert 51)",
+            70  : "the peer does not speak TLS 1.3 (alert 70)",
+            80  : "the peer failed internally (alert 80)",
+            44  : "the peer found a certificate revoked (alert 44)",
+            109 : "the peer requires an extension that was not sent (alert 109)",
+            110 : "the peer received an extension it did not ask for (alert 110)",
+            113 : "the peer could not use the stapled certificate status (alert 113)",
+            112 : "the peer does not know the name asked for (alert 112)",
+            116 : "the peer requires a client certificate (alert 116)",
+            _   : "the peer sent a TLS alert",
+        },
+        RecordRejected   : "a TLS record did not authenticate",
+        PolicyRefused    : "the TLS configuration permits nothing the peer offers",
+    }
+}
+
+/// An alert has its own text, and a network failure gives the `NetError`'s.
+unittest "TlsError::text: alerts and network failures"
+{
+    TlsError e = PeerAlert(70);
+    assert(TlsError::text(&e) == "the peer does not speak TLS 1.3 (alert 70)");
+    TlsError n = TlsNetFailure(Refused);
+    assert(TlsError::text(&n) == "connection refused");
+}
+
+// The hash of a cipher suite's key schedule, and its AEAD key length.
+fn suite_hash(u16 suite) : HashKind
+{
+    if (suite == 0x1302) { Sha2_384 } else { Sha2_256 }
+}
+
+fn suite_key_len(u16 suite) : usize
+{
+    if (suite == 0x1301) { 16 } else { 32 }
+}
+
+// One direction's record protection: the key, the IV and the sequence
+// number (RFC 8446 §5.3), the traffic secret they came from, and the
+// suite (0x1303 ChaCha20-Poly1305, 0x1301 AES-128-GCM, 0x1302
+// AES-256-GCM).
+resource struct RecordKeys
+{
+    Vec<u8> key;
+    Vec<u8> iv;
+    u64 seq;
+    Vec<u8> secret;
+    u16 suite;
+}
+
+fn keys_from(slice<u8, shared> secret, u16 suite) : RecordKeys
+{
+    Vec<u8> none = Vec::new();
+    HashKind kind = suite_hash(suite);
+    RecordKeys {
+        .key = hkdf_expand_label_with(kind, secret, "key", &none, suite_key_len(suite)),
+        .iv = hkdf_expand_label_with(kind, secret, "iv", &none, 12),
+        .seq = 0,
+        .secret = Vec::from_slice(secret),
+        .suite = suite,
+    }
+}
+
+// The keys and the traffic secret they came from are cleared before their
+// memory is released.
+fn RecordKeys::drop(ref<RecordKeys, exclusive> self)
+{
+    zeroize<u8>(&mut self.key[0..$]);
+    zeroize<u8>(&mut self.iv[0..$]);
+    zeroize<u8>(&mut self.secret[0..$]);
+}
+
+// A secret that arrives in a Vec, held from here on in a SecretBytes (which
+// clears itself on every path); the Vec is cleared.
+fn kept(Vec<u8> v) : SecretBytes
+{
+    Vec<u8> own = v;
+    SecretBytes out = SecretBytes::from_slice(&own);
+    zeroize<u8>(&mut own);
+    out
+}
+
+fn record_nonce(ref<RecordKeys, shared> k) : Vec<u8>
+{
+    Vec<u8> n = Vec::clone(&k.iv);
+    for (usize i = 0; i < 8; i += 1)
+    {
+        n[4 + i] = n[4 + i] ^ narrow_wrapping<u8>(k.seq >> narrow<u32>(56 - 8 * i));
+    }
+    n
+}
+
+// ---- signature schemes as TLS code points -----------------------------
+
+fn hash_index(HashKind h) : u16
+{
+    match (h)
+    {
+        Sha2_256 : 4,
+        Sha2_384 : 5,
+        Sha2_512 : 6,
+        _        : 0,
+    }
+}
+
+// The TLS code point of a scheme (RFC 8446 §4.2.3, the ML-DSA draft);
+// 0 for one that has none.
+fn scheme_code(ref<SignatureScheme, shared> s) : u16
+{
+    match (s)
+    {
+        RsaPkcs1(h)          : if (hash_index(*h) == 0) { 0 } else { hash_index(*h) << 8 | 0x01 },
+        Ecdsa(h)             : if (hash_index(*h) == 0) { 0 } else { hash_index(*h) << 8 | 0x03 },
+        RsaPss(h)            : if (hash_index(*h) == 0) { 0 } else { 0x0800 + hash_index(*h) },
+        Ed25519              : 0x0807,
+        MlDsa(p) : match (p)
+        {
+            MlDsaParams::MlDsa44 : 0x0904,
+            MlDsaParams::MlDsa65 : 0x0905,
+            MlDsaParams::MlDsa87 : 0x0906,
+        },
+        UnsupportedSignature : 0,
+    }
+}
+
+fn scheme_from_code(u16 code) : SignatureScheme
+{
+    if (code == 0x0403) { Ecdsa(Sha2_256) }
+    else if (code == 0x0503) { Ecdsa(Sha2_384) }
+    else if (code == 0x0804) { RsaPss(Sha2_256) }
+    else if (code == 0x0805) { RsaPss(Sha2_384) }
+    else if (code == 0x0806) { RsaPss(Sha2_512) }
+    else if (code == 0x0807) { Ed25519 }
+    else if (code == 0x0401) { RsaPkcs1(Sha2_256) }
+    else if (code == 0x0501) { RsaPkcs1(Sha2_384) }
+    else if (code == 0x0601) { RsaPkcs1(Sha2_512) }
+    else if (code == 0x0904) { MlDsa(MlDsaParams::MlDsa44) }
+    else if (code == 0x0905) { MlDsa(MlDsaParams::MlDsa65) }
+    else if (code == 0x0906) { MlDsa(MlDsaParams::MlDsa87) }
+    else { UnsupportedSignature }
+}
+
+fn scheme_codes(ref<Vec<SignatureScheme>, shared> list) : Vec<u16>
+{
+    Vec<u16> out = Vec::new();
+    foreach (s in list)
+    {
+        Vec::push(&mut out, scheme_code(s));
+    }
+    out
+}
+
+fn has_code(ref<Vec<u16>, shared> list, u16 code) : bool
+{
+    foreach (c in list)
+    {
+        if (*c == code)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The classical schemes of the `standard` profile, in its order: the
+// handshake's ECDSA, Ed25519 and RSA-PSS, then RSA PKCS#1 v1.5, which is
+// advertised for the signatures on certificates only.
+fn classical_schemes() : Vec<SignatureScheme>
+{
+    Vec::from_slice(&[
+        Ecdsa(Sha2_384),
+        Ecdsa(Sha2_256),
+        Ed25519,
+        RsaPss(Sha2_384),
+        RsaPss(Sha2_512),
+        RsaPss(Sha2_256),
+        RsaPkcs1(Sha2_256),
+        RsaPkcs1(Sha2_384),
+        RsaPkcs1(Sha2_512),
+    ])
+}
+// ---- end of the code points --------------------------------------------
+
+/// A key-exchange group of TLS 1.3: the classical ones, the hybrids of RFC 10024, and ML-KEM alone.
+export enum TlsGroup
+{
+    GroupX25519,
+    GroupP256,
+    GroupP384,
+    GroupX25519MlKem768,
+    GroupP256MlKem768,
+    GroupP384MlKem1024,
+    GroupMlKem768,
+    GroupMlKem1024,
+}
+
+/// A cipher suite of TLS 1.3.
+export enum TlsSuite
+{
+    SuiteAes256GcmSha384,
+    SuiteAes128GcmSha256,
+    SuiteChaCha20Poly1305Sha256,
+}
+
+/// A client's key and certificate chain (its own certificate first, then its issuers), offered when a
+/// server asks for a client certificate.
+export struct ClientIdentity
+{
+    export PrivateKey key;
+    export Vec<Certificate> chain;
+}
+
+/// What a TLS endpoint offers and accepts. The lists are in order of preference.
+///
+/// `groups` are the key-exchange groups; `key_shares` (a client's) the ones a key share is sent for in
+/// the first ClientHello, each of which must be in `groups`; `suites` the cipher suites; `schemes` the
+/// signature schemes for the handshake signature (an RSA PKCS#1 v1.5 entry is advertised for
+/// certificates only: TLS 1.3 never signs a handshake with it). `certificates` is what the peer's
+/// certificate path may use; when its schemes differ from `schemes` they are sent as
+/// `signature_algorithms_cert`. A server chooses the first of its own suites and schemes that the client
+/// offers, and the first of its own groups the client supports, spending a HelloRetryRequest only to
+/// connect at all or to move from a classical group to a post-quantum one.
+///
+/// `request_status` makes a client ask for a stapled OCSP response; `staple` is the response a server
+/// staples. `identity` is what a client answers a certificate request with. `client_roots` makes a
+/// server ask for a client certificate and verify it against them; `require_client_certificate` makes
+/// the server refuse a client that sends none, and makes a client refuse (`PolicyRefused`) to answer a
+/// certificate request with no certificate.
+export struct TlsConfig
+{
+    export Vec<TlsGroup> groups;
+    export Vec<TlsGroup> key_shares;
+    export Vec<TlsSuite> suites;
+    export Vec<SignatureScheme> schemes;
+    export CertPolicy certificates;
+    export Option<CrlStore> crls;
+    export bool request_status;
+    export Option<Vec<u8>> staple;
+    export Option<ClientIdentity> identity;
+    export Option<TrustStore> client_roots;
+    export bool require_client_certificate;
+}
+
+/// What a handshake negotiated: the group, the suite, the scheme of the server's handshake signature,
+/// whether the key exchange is post-quantum (the group contains ML-KEM), and whether the status of every
+/// certificate of the server's path was established.
+export struct TlsInfo
+{
+    export TlsGroup group;
+    export TlsSuite suite;
+    export SignatureScheme scheme;
+    export bool post_quantum;
+    export bool status_checked;
+}
+
+fn group_code(TlsGroup g) : u16
+{
+    match (g)
+    {
+        GroupX25519         : 0x001d,
+        GroupP256           : 0x0017,
+        GroupP384           : 0x0018,
+        GroupX25519MlKem768 : 0x11ec,
+        GroupP256MlKem768   : 0x11eb,
+        GroupP384MlKem1024  : 0x11ed,
+        GroupMlKem768       : 0x0201,
+        GroupMlKem1024      : 0x0202,
+    }
+}
+
+fn group_from_code(u16 code) : TlsGroup
+{
+    if (code == 0x0017) { GroupP256 }
+    else if (code == 0x0018) { GroupP384 }
+    else if (code == 0x11ec) { GroupX25519MlKem768 }
+    else if (code == 0x11eb) { GroupP256MlKem768 }
+    else if (code == 0x11ed) { GroupP384MlKem1024 }
+    else if (code == 0x0201) { GroupMlKem768 }
+    else if (code == 0x0202) { GroupMlKem1024 }
+    else { GroupX25519 }
+}
+
+// Whether the group contains ML-KEM.
+fn group_is_pq(u16 code) : bool
+{
+    code == 0x11ec || code == 0x11eb || code == 0x11ed || code == 0x0201 || code == 0x0202
+}
+
+fn suite_code(TlsSuite s) : u16
+{
+    match (s)
+    {
+        SuiteAes256GcmSha384        : 0x1302,
+        SuiteAes128GcmSha256        : 0x1301,
+        SuiteChaCha20Poly1305Sha256 : 0x1303,
+    }
+}
+
+fn suite_from_code(u16 code) : TlsSuite
+{
+    if (code == 0x1302) { SuiteAes256GcmSha384 }
+    else if (code == 0x1301) { SuiteAes128GcmSha256 }
+    else { SuiteChaCha20Poly1305Sha256 }
+}
+
+fn group_codes(ref<Vec<TlsGroup>, shared> list) : Vec<u16>
+{
+    Vec<u16> out = Vec::new();
+    foreach (g in list)
+    {
+        Vec::push(&mut out, group_code(*g));
+    }
+    out
+}
+
+fn suite_codes(ref<Vec<TlsSuite>, shared> list) : Vec<u16>
+{
+    Vec<u16> out = Vec::new();
+    foreach (s in list)
+    {
+        Vec::push(&mut out, suite_code(*s));
+    }
+    out
+}
+
+fn has_duplicate(ref<Vec<u16>, shared> list) : bool
+{
+    for (usize i = 0; i < Vec::len(list); i += 1)
+    {
+        for (usize j = 0; j < i; j += 1)
+        {
+            if (list[i] == list[j])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a handshake can be attempted under `c` at all: no empty list, no
+// entry twice, every key share of a client for a listed group (a server
+// does not use `key_shares`), every scheme one TLS 1.3 has a code point for.
+fn TlsConfig::usable(ref<TlsConfig, shared> c, bool client) : bool
+{
+    Vec<u16> groups = group_codes(&c.groups);
+    Vec<u16> shares = group_codes(&c.key_shares);
+    Vec<u16> suites = suite_codes(&c.suites);
+    Vec<u16> schemes = scheme_codes(&c.schemes);
+    Vec<u16> certs = scheme_codes(&c.certificates.schemes);
+    if (Vec::len(&groups) == 0 || Vec::len(&suites) == 0 || Vec::len(&schemes) == 0 || Vec::len(&certs) == 0)
+    {
+        return false;
+    }
+    if (client && Vec::len(&shares) == 0)
+    {
+        return false;
+    }
+    if (has_duplicate(&groups) || has_duplicate(&shares) || has_duplicate(&suites) || has_duplicate(&schemes) || has_duplicate(&certs))
+    {
+        return false;
+    }
+    if (has_code(&schemes, 0) || has_code(&certs, 0))
+    {
+        return false;
+    }
+    if (client)
+    {
+        foreach (g in &shares)
+        {
+            if (!has_code(&groups, *g))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn config_with(
+    Vec<TlsGroup> groups,
+    Vec<TlsGroup> key_shares,
+    Vec<TlsSuite> suites,
+    Vec<SignatureScheme> schemes,
+    CertPolicy certificates,
+) : TlsConfig
+{
+    TlsConfig {
+        .groups = groups,
+        .key_shares = key_shares,
+        .suites = suites,
+        .schemes = schemes,
+        .certificates = certificates,
+        .crls = None,
+        .request_status = true,
+        .staple = None,
+        .identity = None,
+        .client_roots = None,
+        .require_client_certificate = false,
+    }
+}
+
+/// The configuration for general use: post-quantum key exchange first (X25519MLKEM768, then the other
+/// hybrids and ML-KEM alone), the classical groups after it; AES-256-GCM first; ML-DSA, ECDSA, Ed25519
+/// and RSA-PSS signatures; certificates under `CertPolicy::standard()`. Not a compliance profile.
+///
+/// Its `schemes` end with RSA PKCS#1 v1.5 (SHA-256, SHA-384, SHA-512). Those three are advertised only,
+/// for the signatures on certificates: TLS 1.3 never signs a handshake with them, and a handshake
+/// signature that names one is refused. Listing them there keeps them in `signature_algorithms`, where
+/// peers and middleboxes expect them, and no `signature_algorithms_cert` extension is sent.
+export fn TlsConfig::standard() : TlsConfig
+{
+    Vec<SignatureScheme> schemes = Vec::from_slice(&[MlDsa(MlDsaParams::MlDsa87), MlDsa(MlDsaParams::MlDsa65), MlDsa(MlDsaParams::MlDsa44)]);
+    Vec::extend_from(&mut schemes, &classical_schemes());
+    config_with(
+        Vec::from_slice(&[
+            GroupX25519MlKem768,
+            GroupP384MlKem1024,
+            GroupMlKem1024,
+            GroupP256MlKem768,
+            GroupMlKem768,
+            GroupX25519,
+            GroupP384,
+            GroupP256,
+        ]),
+        Vec::from_slice(&[GroupX25519MlKem768, GroupX25519]),
+        Vec::from_slice(&[SuiteAes256GcmSha384, SuiteChaCha20Poly1305Sha256, SuiteAes128GcmSha256]),
+        schemes,
+        CertPolicy::standard(),
+    )
+}
+
+/// CNSA 1.0: P-384, AES-256-GCM with SHA-384, ECDSA on P-384 or RSA-PSS with SHA-384 (RSA of at least
+/// 3072 bits), and nothing else.
+export fn TlsConfig::cnsa1() : TlsConfig
+{
+    config_with(
+        Vec::from_slice(&[GroupP384]),
+        Vec::from_slice(&[GroupP384]),
+        Vec::from_slice(&[SuiteAes256GcmSha384]),
+        Vec::from_slice(&[Ecdsa(Sha2_384), RsaPss(Sha2_384)]),
+        CertPolicy::cnsa1(),
+    )
+}
+
+/// CNSA 2.0 (draft-becker-cnsa2-tls-profile): ML-KEM-1024, AES-256-GCM with SHA-384, ML-DSA-87, the
+/// status of every certificate required, and a certificate request always answered with a certificate.
+export fn TlsConfig::cnsa2() : TlsConfig
+{
+    TlsConfig c = config_with(
+        Vec::from_slice(&[GroupMlKem1024]),
+        Vec::from_slice(&[GroupMlKem1024]),
+        Vec::from_slice(&[SuiteAes256GcmSha384]),
+        Vec::from_slice(&[MlDsa(MlDsaParams::MlDsa87)]),
+        CertPolicy::cnsa2(),
+    );
+    c.require_client_certificate = true;
+    c
+}
+
+/// The Australian ISM's choices: ML-KEM-1024 first, then the hybrids and the NIST curves; AES-GCM;
+/// ML-DSA-87 or ML-DSA-65, ECDSA, RSA-PSS. A first key share for ML-KEM-1024 costs a retry against a
+/// server that has only hybrids.
+export fn TlsConfig::ism() : TlsConfig
+{
+    config_with(
+        Vec::from_slice(&[
+            GroupMlKem1024,
+            GroupP384MlKem1024,
+            GroupMlKem768,
+            GroupP256MlKem768,
+            GroupX25519MlKem768,
+            GroupP384,
+            GroupP256,
+        ]),
+        Vec::from_slice(&[GroupMlKem1024, GroupP384]),
+        Vec::from_slice(&[SuiteAes256GcmSha384, SuiteAes128GcmSha256]),
+        Vec::from_slice(&[
+            MlDsa(MlDsaParams::MlDsa87),
+            MlDsa(MlDsaParams::MlDsa65),
+            Ecdsa(Sha2_384),
+            Ecdsa(Sha2_256),
+            RsaPss(Sha2_384),
+            RsaPss(Sha2_512),
+            RsaPss(Sha2_256),
+        ]),
+        CertPolicy::ism(),
+    )
+}
+
+fn same_codes(ref<Vec<u16>, shared> a, ref<Vec<u16>, shared> b) : bool
+{
+    if (Vec::len(a) != Vec::len(b))
+    {
+        return false;
+    }
+    for (usize i = 0; i < Vec::len(a); i += 1)
+    {
+        if (a[i] != b[i])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// ---- key exchange ----------------------------------------------------
+// The classical groups, ML-KEM alone (draft-ietf-tls-mlkem) and the three
+// hybrids of RFC 10024. A hybrid's share is the two parts side by side,
+// and its secret the two secrets in the same order: ML-KEM first in
+// X25519MLKEM768, the curve first in SecP256r1MLKEM768 and
+// SecP384r1MLKEM1024.
+
+fn group_implemented(u16 g) : bool
+{
+    g == 0x001d || g == 0x0017 || g == 0x0018 || g == 0x11ec || g == 0x11eb || g == 0x11ed || g == 0x0201 || g == 0x0202
+}
+
+// The groups of `list` this build can do, in the list's order.
+fn implemented_groups(ref<Vec<TlsGroup>, shared> list) : Vec<u16>
+{
+    Vec<u16> out = Vec::new();
+    foreach (g in list)
+    {
+        if (group_implemented(group_code(*g)))
+        {
+            Vec::push(&mut out, group_code(*g));
+        }
+    }
+    out
+}
+
+// The classical part of a group: X25519, P-256 or P-384, or 0 for none.
+fn group_classical(u16 g) : u16
+{
+    if (g == 0x11ec) { 0x001d }
+    else if (g == 0x11eb) { 0x0017 }
+    else if (g == 0x11ed) { 0x0018 }
+    else if (g == 0x0201 || g == 0x0202) { 0 }
+    else { g }
+}
+
+// The ML-KEM part of a group: 768, 1024, or 0 for none.
+fn group_kem(u16 g) : usize
+{
+    if (g == 0x11ec || g == 0x11eb || g == 0x0201) { 768 }
+    else if (g == 0x11ed || g == 0x0202) { 1024 }
+    else { 0 }
+}
+
+fn kem_params(usize k) : MlKemParams
+{
+    if (k == 768) { MlKem768 } else { MlKem1024 }
+}
+
+// The length of a classical share: an X25519 public key, or an
+// uncompressed point.
+fn classical_len(u16 c) : usize
+{
+    if (c == 0x001d) { 32 } else if (c == 0x0017) { 65 } else if (c == 0x0018) { 97 } else { 0 }
+}
+
+struct ClassicalKey
+{
+    SecretBytes secret;
+    Vec<u8> public;
+}
+
+fn classical_key(u16 c) : ClassicalKey
+{
+    if (c == 0x001d)
+    {
+        SecretBytes k = x25519_private_key();
+        Vec<u8> public = Vec::from_slice(&x25519_public_key(SecretBytes::as_slice(&k)));
+        ClassicalKey { .secret = k, .public = public }
+    }
+    else if (c == 0)
+    {
+        Vec<u8> none = Vec::new();
+        ClassicalKey { .secret = SecretBytes::from_slice(&none), .public = Vec::new() }
+    }
+    else
+    {
+        EcCurve curve = if (c == 0x0017) { P256 } else { P384 };
+        SecretBytes k = ec_private_key(curve);
+        Vec<u8> public = Option::unwrap(ec_public_key(curve, SecretBytes::as_slice(&k)));
+        ClassicalKey { .secret = k, .public = public }
+    }
+}
+
+// The classical secret from the peer's share (of the right length): None
+// for a point off the curve or an all-zero X25519 result.
+fn classical_secret(u16 c, slice<u8, shared> secret, slice<u8, shared> share) : Option<SecretBytes>
+{
+    if (c == 0x001d)
+    {
+        array<u8, 32> z = x25519(secret, share)?;
+        SecretBytes out = SecretBytes::from_slice(&z);
+        zeroize<u8>(&mut z);
+        Some(out)
+    }
+    else
+    {
+        EcCurve curve = if (c == 0x0017) { P256 } else { P384 };
+        Vec<u8> z = ecdh(curve, secret, share)?;
+        Some(kept(z))
+    }
+}
+
+// The two parts of a hybrid, in the group's order, as one secret.
+fn joined(u16 g, slice<u8, shared> classical, slice<u8, shared> kem_part) : SecretBytes
+{
+    Vec<u8> both = Vec::new();
+    if (g == 0x11ec)
+    {
+        Vec::extend_from(&mut both, kem_part);
+        Vec::extend_from(&mut both, classical);
+    }
+    else
+    {
+        Vec::extend_from(&mut both, classical);
+        Vec::extend_from(&mut both, kem_part);
+    }
+    SecretBytes out = SecretBytes::from_slice(&both);
+    zeroize<u8>(&mut both);
+    out
+}
+
+// One ephemeral key of a client for one group: the private parts, and the
+// key_exchange bytes that go into the ClientHello.
+struct KeyShare
+{
+    u16 group;
+    SecretBytes secret;             // the X25519 or EC private key; empty for ML-KEM alone
+    Option<MlKemKey> kem;           // the ML-KEM decapsulation key; None for a classical group
+    Vec<u8> public;
+}
+
+fn KeyShare::generate(u16 g) : KeyShare
+{
+    ClassicalKey { secret, public: classical_public } = classical_key(group_classical(g));
+    Option<MlKemKey> key = None;
+    Vec<u8> ek = Vec::new();
+    if (group_kem(g) != 0)
+    {
+        MlKemKey k = MlKemKey::generate(kem_params(group_kem(g)));
+        overwrite(&mut ek, MlKemKey::encapsulation_key(&k));
+        overwrite(&mut key, Some(k));
+    }
+    Vec<u8> public = Vec::new();
+    if (g == 0x11ec)
+    {
+        Vec::extend_from(&mut public, &ek);
+        Vec::extend_from(&mut public, &classical_public);
+    }
+    else
+    {
+        Vec::extend_from(&mut public, &classical_public);
+        Vec::extend_from(&mut public, &ek);
+    }
+    KeyShare { .group = g, .secret = secret, .kem = key, .public = public }
+}
+
+// The shared secret from the server's share. A share of the wrong length,
+// a point off the curve or an all-zero X25519 result is illegal_parameter.
+// A ciphertext of the right length always decapsulates (to the implicit
+// rejection secret when it is not valid, and the Finished then fails).
+fn KeyShare::finish(ref<KeyShare, shared> k, slice<u8, shared> share) : Result<SecretBytes, Abort>
+{
+    u16 c = group_classical(k.group);
+    usize cl = classical_len(c);
+    usize ctl = if (group_kem(k.group) == 0) { 0 } else { ml_kem_ciphertext_len(kem_params(group_kem(k.group))) };
+    if (slice_len(share) != cl + ctl)
+    {
+        return Err(stop(47, HandshakeFailed));
+    }
+    usize c_at = if (k.group == 0x11ec) { ctl } else { 0 };
+    usize k_at = if (k.group == 0x11ec) { 0 } else { cl };
+    Vec<u8> none = Vec::new();
+    SecretBytes z = SecretBytes::from_slice(&none);
+    if (cl != 0)
+    {
+        match (classical_secret(c, SecretBytes::as_slice(&k.secret), &share[c_at..c_at + cl]))
+        {
+            Some(s) : overwrite(&mut z, s),
+            None    : return Err(stop(47, HandshakeFailed)),
+        }
+    }
+    SecretBytes m = SecretBytes::from_slice(&none);
+    if (Some(key) = &k.kem)
+    {
+        match (MlKemKey::decapsulate(key, &share[k_at..k_at + ctl]))
+        {
+            Some(s) : overwrite(&mut m, s),
+            None    : return Err(stop(80, HandshakeFailed)),
+        }
+    }
+    Ok(joined(k.group, SecretBytes::as_slice(&z), SecretBytes::as_slice(&m)))
+}
+
+// A server's answer to a client's share: its own share and the secret.
+struct Exchange
+{
+    Vec<u8> share;
+    SecretBytes secret;
+}
+
+// The server's side: its own classical key and an encapsulation to the
+// client's ML-KEM key, each with fresh randomness. The client's share must
+// have the group's exact length, its point must be on the curve, and its
+// ML-KEM key must pass the modulus check of FIPS 203 §7.2: else
+// illegal_parameter.
+fn server_exchange(u16 g, slice<u8, shared> share) : Result<Exchange, Abort>
+{
+    u16 c = group_classical(g);
+    usize cl = classical_len(c);
+    usize ekl = if (group_kem(g) == 0) { 0 } else { ml_kem_encapsulation_key_len(kem_params(group_kem(g))) };
+    if (slice_len(share) != cl + ekl)
+    {
+        return Err(stop(47, HandshakeFailed));
+    }
+    usize c_at = if (g == 0x11ec) { ekl } else { 0 };
+    usize k_at = if (g == 0x11ec) { 0 } else { cl };
+    Vec<u8> none = Vec::new();
+    SecretBytes z = SecretBytes::from_slice(&none);
+    Vec<u8> classical_public = Vec::new();
+    if (cl != 0)
+    {
+        ClassicalKey mine = classical_key(c);
+        match (classical_secret(c, SecretBytes::as_slice(&mine.secret), &share[c_at..c_at + cl]))
+        {
+            Some(s) : overwrite(&mut z, s),
+            None    : return Err(stop(47, HandshakeFailed)),
+        }
+        overwrite(&mut classical_public, Vec::clone(&mine.public));
+    }
+    SecretBytes m = SecretBytes::from_slice(&none);
+    Vec<u8> ciphertext = Vec::new();
+    if (ekl != 0)
+    {
+        match (ml_kem_encapsulate(kem_params(group_kem(g)), &share[k_at..k_at + ekl]))
+        {
+            Some(e) :
+            {
+                overwrite(&mut ciphertext, Vec::clone(&e.ciphertext));
+                overwrite(&mut m, SecretBytes::clone(&e.shared_secret));
+            },
+            None    : return Err(stop(47, HandshakeFailed)),
+        }
+    }
+    Vec<u8> out = Vec::new();
+    if (g == 0x11ec)
+    {
+        Vec::extend_from(&mut out, &ciphertext);
+        Vec::extend_from(&mut out, &classical_public);
+    }
+    else
+    {
+        Vec::extend_from(&mut out, &classical_public);
+        Vec::extend_from(&mut out, &ciphertext);
+    }
+    Ok(Exchange { .share = out, .secret = joined(g, SecretBytes::as_slice(&z), SecretBytes::as_slice(&m)) })
+}
+
+unittest "key exchange: every group agrees, with the lengths of its definition"
+{
+    array<u16, 8> groups = [0x001d, 0x0017, 0x0018, 0x11ec, 0x11eb, 0x11ed, 0x0201, 0x0202];
+    array<usize, 8> client_len = [32, 65, 97, 1216, 1249, 1665, 1184, 1568];
+    array<usize, 8> server_len = [32, 65, 97, 1120, 1153, 1665, 1088, 1568];
+    array<usize, 8> secret_len = [32, 32, 48, 64, 64, 80, 32, 32];
+    for (usize i = 0; i < 8; i += 1)
+    {
+        KeyShare k = KeyShare::generate(groups[i]);
+        assert(Vec::len(&k.public) == client_len[i]);
+        Exchange e = match (server_exchange(groups[i], &k.public))
+        {
+            Ok(e)  : e,
+            Err(_) : fault(assert_failed),
+        };
+        assert(Vec::len(&e.share) == server_len[i]);
+        SecretBytes mine = match (KeyShare::finish(&k, &e.share))
+        {
+            Ok(s)  : s,
+            Err(_) : fault(assert_failed),
+        };
+        assert(SecretBytes::len(&mine) == secret_len[i]);
+        assert(SecretBytes::eq(&mine, &e.secret));
+        // A share one byte short or long is refused with illegal_parameter.
+        Vec<u8> long = Vec::clone(&k.public);
+        Vec::push(&mut long, 0);
+        match (server_exchange(groups[i], &long))
+        {
+            Ok(_)  : fault(assert_failed),
+            Err(a) : assert(a.alert == 47),
+        }
+        match (KeyShare::finish(&k, &e.share[1..$]))
+        {
+            Ok(_)  : fault(assert_failed),
+            Err(a) : assert(a.alert == 47),
+        }
+    }
+}
+
+unittest "key exchange: X25519MLKEM768 puts ML-KEM first, the NIST hybrids the curve"
+{
+    // The X25519 part of an X25519MLKEM768 share is its last 32 bytes: an
+    // all-zero one (a point of small order) is refused there and nowhere else.
+    KeyShare a = KeyShare::generate(0x11ec);
+    Vec<u8> zeroed = Vec::clone(&a.public);
+    for (usize i = 1184; i < 1216; i += 1)
+    {
+        zeroed[i] = 0;
+    }
+    match (server_exchange(0x11ec, &zeroed))
+    {
+        Ok(_)  : fault(assert_failed),
+        Err(x) : assert(x.alert == 47),
+    }
+    // The point of a SecP256r1MLKEM768 share is its first 65 bytes.
+    KeyShare b = KeyShare::generate(0x11eb);
+    assert(b.public[0] == 4);
+    Vec<u8> off = Vec::clone(&b.public);
+    off[64] = off[64] ^ 1;
+    match (server_exchange(0x11eb, &off))
+    {
+        Ok(_)  : fault(assert_failed),
+        Err(x) : assert(x.alert == 47),
+    }
+    // An ML-KEM key with a coefficient that is not reduced (the first 12
+    // bits set to 0xfff) is refused.
+    KeyShare c = KeyShare::generate(0x0202);
+    Vec<u8> unreduced = Vec::clone(&c.public);
+    unreduced[0] = 0xff;
+    unreduced[1] = unreduced[1] | 0x0f;
+    match (server_exchange(0x0202, &unreduced))
+    {
+        Ok(_)  : fault(assert_failed),
+        Err(x) : assert(x.alert == 47),
+    }
+}
+// ---- end of key exchange ---------------------------------------------
+
+// ---- handshake signatures --------------------------------------------
+// ECDSA, RSA-PSS, Ed25519 and ML-DSA (draft-ietf-tls-mldsa: the pure
+// signature with an empty context over the usual CertificateVerify
+// content; hedged), all through x509's `sign` and `verify_signature`.
+
+// Whether `key` can sign under the TLS 1.3 scheme `code`: an RSA key under
+// each RSA-PSS hash, an EC key under its own curve's scheme only, an
+// ML-DSA key under its own parameter set's.
+fn key_signs(ref<PrivateKey, shared> key, u16 code) : bool
+{
+    match (key)
+    {
+        RsaPrivate(_)     : code == 0x0804 || code == 0x0805 || code == 0x0806,
+        EcPrivate(e)      : if (e.curve == P256) { code == 0x0403 } else { code == 0x0503 },
+        Ed25519Private(_) : code == 0x0807,
+        MlDsaPrivate(k)   : code == scheme_code(&MlDsa(MlDsaKey::params(k))),
+    }
+}
+
+fn sign_with(ref<PrivateKey, shared> key, u16 code, slice<u8, shared> content) : Option<Vec<u8>>
+{
+    SignatureScheme scheme = scheme_from_code(code);
+    sign(key, &scheme, content)
+}
+
+// Whether the scheme `code` fits the certificate's key: the curve of an EC
+// key, the parameter set of an ML-DSA key.
+fn key_fits(ref<Certificate, shared> leaf, u16 code) : bool
+{
+    match (&leaf.key)
+    {
+        EcKey(k)       : (code == 0x0403 && k.curve == P256) || (code == 0x0503 && k.curve == P384),
+        RsaKey(_)      : code == 0x0804 || code == 0x0805 || code == 0x0806,
+        Ed25519Key(_)  : code == 0x0807,
+        MlDsaPublic(k) : code == scheme_code(&MlDsa(k.params)),
+        _              : false,
+    }
+}
+
+fn leaf_verifies(ref<Certificate, shared> leaf, u16 code, slice<u8, shared> content, slice<u8, shared> signature) : bool
+{
+    SignatureScheme scheme = scheme_from_code(code);
+    verify_signature(&leaf.key, &scheme, content, signature)
+}
+// ---- end of handshake signatures -------------------------------------
+
+// The signature scheme for the handshake: the first of `ours` (this side's
+// order of preference) that the key can sign with and the peer accepts.
+fn pick_scheme(ref<PrivateKey, shared> key, ref<Vec<u16>, shared> ours, ref<Vec<u16>, shared> offered) : Option<u16>
+{
+    foreach (c in ours)
+    {
+        if (key_signs(key, *c) && has_code(offered, *c))
+        {
+            return Some(*c);
+        }
+    }
+    None
+}
+
+// The content a CertificateVerify signs (RFC 8446 §4.4.3).
+fn verify_content(slice<u8, shared> context, slice<u8, shared> transcript) : Vec<u8>
+{
+    Vec<u8> content = Vec::filled(64, 0x20: u8);
+    Vec::extend_from(&mut content, context);
+    Vec::push(&mut content, 0);
+    Vec::extend_from(&mut content, transcript);
+    content
+}
+
+// A CertificateVerify message signed by `key` under `code`.
+fn certificate_verify_message(
+    ref<PrivateKey, shared> key,
+    u16 code,
+    slice<u8, shared> context,
+    slice<u8, shared> transcript,
+) : Result<Vec<u8>, Abort>
+{
+    Vec<u8> content = verify_content(context, transcript);
+    Vec<u8> signature = match (sign_with(key, code, &content))
+    {
+        Some(s) : s,
+        None    : return Err(stop(80, HandshakeFailed)),
+    };
+    Vec<u8> cv = Vec::new();
+    Vec::push(&mut cv, 15);
+    push_u24(&mut cv, 4 + Vec::len(&signature));
+    Vec::push_be(&mut cv, code);
+    Vec::push_be(&mut cv, narrow<u16>(Vec::len(&signature)));
+    Vec::extend_from(&mut cv, &signature);
+    Ok(cv)
+}
+
+// Checks a CertificateVerify for the leaf's key over the transcript hash
+// so far, under the context string of the signer's role: the scheme must
+// be one of `allowed` (this side's handshake schemes) and fit the key
+// (illegal_parameter), and the signature must verify (decrypt_error).
+fn certificate_verify_check(
+    slice<u8, shared> m,
+    ref<Certificate, shared> leaf,
+    slice<u8, shared> transcript,
+    slice<u8, shared> context,
+    ref<Vec<u16>, shared> allowed,
+) : Result<u16, Abort>
+{
+    if (m[0] != 15)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    if (slice_len(m) < 8 || 8 + widen<usize>(read_be<u16>(m, 6)) != slice_len(m))
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    u16 code = read_be<u16>(m, 4);
+    if (!has_code(allowed, code) || !key_fits(leaf, code))
+    {
+        return Err(stop(47, HandshakeFailed));
+    }
+    Vec<u8> content = verify_content(context, transcript);
+    if (!leaf_verifies(leaf, code, &content, &m[8..$]))
+    {
+        return Err(stop(51, HandshakeFailed));
+    }
+    Ok(code)
+}
+
+// A Certificate message (RFC 8446 §4.4.2) with `context` and the chain;
+// `staple` (an OCSP response, empty for none) goes on the first entry as
+// its status_request extension: status_type ocsp, then the response with
+// a 24-bit length (RFC 8446 §4.4.2.1).
+fn certificate_message(slice<u8, shared> context, slice<Certificate, shared> chain, slice<u8, shared> staple) : Vec<u8>
+{
+    Vec<u8> list = Vec::new();
+    bool first = true;
+    foreach (c in chain)
+    {
+        push_u24(&mut list, Vec::len(&c.der));
+        Vec::extend_from(&mut list, &c.der);
+        if (first && slice_len(staple) != 0)
+        {
+            Vec::push_be(&mut list, narrow<u16>(8 + slice_len(staple)));
+            Vec::push_be(&mut list, 0x0005: u16);
+            Vec::push_be(&mut list, narrow<u16>(4 + slice_len(staple)));
+            Vec::push(&mut list, 1);
+            push_u24(&mut list, slice_len(staple));
+            Vec::extend_from(&mut list, staple);
+        }
+        else
+        {
+            Vec::push_be(&mut list, 0: u16);
+        }
+        first = false;
+    }
+    Vec<u8> cert = Vec::new();
+    Vec::push(&mut cert, 11);
+    push_u24(&mut cert, 1 + slice_len(context) + 3 + Vec::len(&list));
+    Vec::push(&mut cert, narrow<u8>(slice_len(context)));
+    Vec::extend_from(&mut cert, context);
+    push_u24(&mut cert, Vec::len(&list));
+    Vec::extend_from(&mut cert, &list);
+    cert
+}
+
+// The most an OCSP response may measure to fit a certificate entry's
+// 16-bit extension block with its framing.
+const usize MAX_STAPLE = 65535 - 8;
+
+// The size of the Certificate message `chain` (and `staple`) would make.
+fn certificate_message_size(slice<Certificate, shared> chain, slice<u8, shared> staple) : usize
+{
+    usize n = 8 + slice_len(staple) + 8;
+    foreach (c in chain)
+    {
+        n += 5 + Vec::len(&c.der);
+    }
+    n
+}
+
+// A peer's Certificate message taken apart.
+struct PeerChain
+{
+    Vec<u8> context;
+    Vec<Certificate> certs;         // empty when the peer sent none
+    Vec<u8> staple;                 // the leaf's stapled OCSP response; empty for none
+}
+
+// The socket and the record protection of a handshake in progress. `send`
+// and `recv` are `None` while records travel in plaintext. `useless` counts
+// the consecutive records that delivered nothing (at most 16), and
+// `hello_seen` says whether the first hello has passed: only then is a
+// ChangeCipherSpec legal (RFC 8446 §5).
+struct Wire
+{
+    TcpStream tcp;
+    Option<RecordKeys> send;
+    Option<RecordKeys> recv;
+    usize useless;
+    bool hello_seen;
+    u64 deadline_ns;                    // when the handshake must be done (`monotonic_ns`), or 0
+}
+
+// Before a write of a handshake with a deadline: past it, the handshake
+// has timed out; else the write may wait for what is left. (The reads
+// are bounded in `read_bounded`.)
+fn wire_arm(ref<Wire, exclusive> w) : Result<void, Abort>
+{
+    if (w.deadline_ns == 0)
+    {
+        return Ok(());
+    }
+    u64 now = monotonic_ns();
+    if (now >= w.deadline_ns)
+    {
+        return Err(stop(0, TlsNetFailure(TimedOut)));
+    }
+    u64 left_ms = (w.deadline_ns - now) / 1_000_000 + 1;
+    TcpStream::set_read_timeout_ms(&mut w.tcp, left_ms);
+    TcpStream::set_write_timeout_ms(&mut w.tcp, left_ms);
+    Ok(())
+}
+
+// Why a handshake step stopped: the alert to send first (0 for none: the
+// peer is gone, or sent an alert itself), and the error the caller gets.
+struct Abort
+{
+    u8 alert;
+    TlsError error;
+}
+
+fn stop(u8 alert, TlsError error) : Abort
+{
+    Abort { .alert = alert, .error = error }
+}
+
+// The limits of the handshake reader (Go's crypto/tls uses the same): a
+// plaintext record, a protected record, a handshake message, a Certificate
+// message, and the consecutive records that may deliver nothing.
+const usize MAX_PLAINTEXT = 16384;
+const usize MAX_PROTECTED = 16384 + 256;
+const usize TLS_MAX_MESSAGE = 65536;
+const usize MAX_CERTIFICATE_MESSAGE = 262144;
+const usize MAX_USELESS = 16;
+
+// A TLS 1.3 connection: as a client, to a server whose certificate has
+// been verified (kept in `peer`); as a server (D-0186), to a client.
+/// A TLS 1.3 connection over a `TcpStream`, as a client (`client`, `connect`) or as a server (`server`).
+///
+/// It speaks the cipher suites TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and
+/// TLS_AES_256_GCM_SHA384, the key exchanges X25519, P-256 and P-384, ML-KEM-768 and ML-KEM-1024 alone
+/// and in the hybrids X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024, and ECDSA, RSA-PSS, Ed25519
+/// and ML-DSA signatures; a `TlsConfig` says which of them an endpoint offers and accepts, and `TlsStream::info`
+/// what a handshake chose. No TLS 1.2, no session resumption, no early data. Dropping the stream closes the connection without close_notify; `close` sends it first.
+///
+/// Implemented to RFC 8446, tested against its vectors and against OpenSSL on loopback, and fuzzed
+/// continuously; not independently audited.
+export resource struct TlsStream
+{
+    TcpStream tcp;
+    RecordKeys send;
+    RecordKeys recv;
+    Vec<u8> pending;
+    usize pending_at;
+    bool closed;
+    Vec<Certificate> peer;              // as the peer sent them, its own first; empty for none
+    usize useless;
+    u16 group;
+    u16 suite;
+    u16 scheme;
+    bool status_checked;
+}
+
+// D-0181: the peer's certificate, the leaf the handshake verified: for a
+// client, the server's; for a server, the client's when it asked for one
+// and the client sent it.
+// A program that pins a key or a certificate compares it here.
+/// The peer's certificate that the handshake verified: on a client's stream, the server's leaf; on a
+/// server's stream, the client's, when the configuration asked for one (`client_roots`) and the client
+/// sent it, else `None`. A program that pins a key or a certificate
+/// compares it here.
+export fn TlsStream::peer_certificate(ref<TlsStream, shared> s) : Option<ref<Certificate, shared>>
+{
+    if (Vec::len(&s.peer) == 0)
+    {
+        return None;
+    }
+    Some(&s.peer[0])
+}
+
+/// The certificates the peer sent in the handshake, its own first, then the issuers it added, in its
+/// order; empty when it sent none (a server's stream whose client was not asked, or sent no certificate).
+///
+/// The first is the one `peer_certificate` gives, and the path from it to a trusted root was verified
+/// with the others as candidates: one of the others may be unused by that path, and none of them is
+/// trusted for being here. A server that decides by the issuing authority, not only by the leaf, reads
+/// them here.
+export fn TlsStream::peer_chain(ref<TlsStream, shared> s) : slice<Certificate, shared> from s
+{
+    &s.peer[0..$]
+}
+
+/// The address of the other end of the connection.
+export fn TlsStream::peer_addr(ref<TlsStream, shared> s) : SocketAddr
+{
+    TcpStream::peer_addr(&s.tcp)
+}
+
+/// The local address of the connection.
+export fn TlsStream::local_addr(ref<TlsStream, shared> s) : SocketAddr
+{
+    TcpStream::local_addr(&s.tcp)
+}
+
+/// Sets how long a read waits for data, in milliseconds, as `TcpStream::set_read_timeout_ms` does on the
+/// stream's socket; 0 waits for ever.
+///
+/// A read that times out between records leaves the stream usable; one that times out inside a record
+/// leaves it unusable (the next record does not authenticate, `Err(RecordRejected)`).
+export fn TlsStream::set_read_timeout_ms(ref<TlsStream, exclusive> s, u64 ms)
+{
+    TcpStream::set_read_timeout_ms(&mut s.tcp, ms);
+}
+
+/// Sets how long a write waits, in milliseconds, as `TcpStream::set_write_timeout_ms` does on the stream's
+/// socket; 0 waits for ever.
+export fn TlsStream::set_write_timeout_ms(ref<TlsStream, exclusive> s, u64 ms)
+{
+    TcpStream::set_write_timeout_ms(&mut s.tcp, ms);
+}
+
+// The record header and body: one record from the network.
+struct Record
+{
+    u8 kind;
+    Vec<u8> header;
+    Vec<u8> body;
+}
+
+// One record. Its body is bounded before it is read: 16,384 bytes, and 256
+// more for a protected record (type 23); a longer one is record_overflow.
+// `n` bytes onto `out`. With a deadline (`monotonic_ns`; 0 for none) every
+// wait is for what is left of the time only, so a peer that sends a byte at
+// a time holds the read no longer than one that sends nothing.
+fn read_bounded(ref<TcpStream, exclusive> tcp, ref<Vec<u8>, exclusive> out, usize n, u64 deadline_ns) : Result<void, NetError>
+{
+    if (deadline_ns == 0)
+    {
+        return TcpStream::read_exact(tcp, out, n);
+    }
+    usize left = n;
+    while (left > 0)
+    {
+        u64 now = monotonic_ns();
+        if (now >= deadline_ns)
+        {
+            return Err(TimedOut);
+        }
+        TcpStream::set_read_timeout_ms(tcp, (deadline_ns - now) / 1_000_000 + 1);
+        usize got = TcpStream::read(tcp, out, left)?;
+        if (got == 0)
+        {
+            return Err(Closed);
+        }
+        left -= got;
+    }
+    Ok(())
+}
+
+fn read_record(ref<TcpStream, exclusive> tcp, u64 deadline_ns) : Result<Record, Abort>
+{
+    Vec<u8> header = Vec::new();
+    match (read_bounded(tcp, &mut header, 5, deadline_ns))
+    {
+        Ok(_)  : {},
+        Err(e) : return Err(stop(0, TlsNetFailure(e))),
+    }
+    usize len = widen<usize>(read_be<u16>(&header, 3));
+    usize limit = if (header[0] == 23) { MAX_PROTECTED } else { MAX_PLAINTEXT };
+    if (len > limit)
+    {
+        return Err(stop(22, ProtocolError));
+    }
+    Vec<u8> body = Vec::new();
+    match (read_bounded(tcp, &mut body, len, deadline_ns))
+    {
+        Ok(_)  : {},
+        Err(e) : return Err(stop(0, TlsNetFailure(e))),
+    }
+    Ok(Record { .kind = header[0], .header = header, .body = body })
+}
+
+fn write_all(ref<TcpStream, exclusive> tcp, slice<u8, shared> data) : Result<void, TlsError>
+{
+    match (TcpStream::write(tcp, data))
+    {
+        Ok(_)  : Ok(()),
+        Err(e) : Err(TlsNetFailure(e)),
+    }
+}
+
+// An encrypted record (application_data on the wire) of `content` with
+// inner type `kind`.
+fn seal_record(ref<RecordKeys, exclusive> k, u8 kind, slice<u8, shared> content) : Vec<u8>
+{
+    Vec<u8> inner = Vec::from_slice(content);
+    Vec::push(&mut inner, kind);
+    Vec<u8> header = Vec::new();
+    Vec::push(&mut header, 23);
+    Vec::push_be(&mut header, 0x0303: u16);
+    Vec::push_be(&mut header, narrow<u16>(Vec::len(&inner) + 16));
+    Vec<u8> nonce = record_nonce(k);
+    Vec<u8> sealed = if (k.suite != 0x1303)
+    {
+        aes_gcm_seal(&k.key, &nonce, &header, &inner)
+    }
+    else
+    {
+        chacha20_poly1305_seal(&k.key, &nonce, &header, &inner)
+    };
+    zeroize<u8>(&mut nonce);
+    zeroize<u8>(&mut inner);
+    k.seq += 1;
+    Vec::extend_from(&mut header, &sealed);
+    header
+}
+
+// The content and inner type of an encrypted record.
+struct Inner
+{
+    u8 kind;
+    Vec<u8> content;
+}
+
+fn open_record(ref<RecordKeys, exclusive> k, ref<Record, shared> r) : Result<Inner, Abort>
+{
+    if (r.kind != 23)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    Vec<u8> nonce = record_nonce(k);
+    Option<Vec<u8>> opened = if (k.suite != 0x1303)
+    {
+        aes_gcm_open(&k.key, &nonce, &r.header, &r.body)
+    }
+    else
+    {
+        chacha20_poly1305_open(&k.key, &nonce, &r.header, &r.body)
+    };
+    zeroize<u8>(&mut nonce);
+    Vec<u8> plain = match (opened)
+    {
+        Some(p) : p,
+        None    : return Err(stop(20, RecordRejected)),
+    };
+    k.seq += 1;
+    usize n = Vec::len(&plain);
+    while (n > 0 && plain[n - 1] == 0)
+    {
+        n -= 1;
+    }
+    if (n == 0)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    if (n - 1 > MAX_PLAINTEXT)
+    {
+        return Err(stop(22, ProtocolError));
+    }
+    u8 kind = plain[n - 1];
+    Vec::truncate(&mut plain, n - 1);
+    Ok(Inner { .kind = kind, .content = plain })
+}
+
+// The handshake messages arriving in records, and the transcript of every
+// message so far: kept under both hashes until the ServerHello names the
+// suite, then read from the suite's.
+struct Handshake
+{
+    Vec<u8> buffer;
+    Hasher t256;
+    Hasher t384;
+    HashKind kind;
+}
+
+fn transcript_add(ref<Handshake, exclusive> hs, slice<u8, shared> msg)
+{
+    Hasher::update(&mut hs.t256, msg);
+    Hasher::update(&mut hs.t384, msg);
+}
+
+fn message_len(ref<Vec<u8>, shared> b) : usize
+{
+    widen<usize>(b[1]) << 16 | widen<usize>(b[2]) << 8 | widen<usize>(b[3])
+}
+
+fn fresh_transcript(HashKind kind) : Handshake
+{
+    Handshake { .buffer = Vec::new(), .t256 = Hasher::new(Sha2_256), .t384 = Hasher::new(Sha2_384), .kind = kind }
+}
+
+// The next whole handshake message (type, 3-byte length, body), read from
+// `buffer` or, when it holds less, from more records; the message joins
+// the transcript. Bounded: the declared length is checked as soon as the
+// 4-byte header is there (65,536 bytes, 262,144 for a Certificate), so the
+// buffer never holds more than one message and one record; a record that
+// carries no handshake bytes is refused; a ChangeCipherSpec is dropped,
+// but only after the first hello, only as the single byte 1, and at most
+// 16 in a row.
+fn next_message(ref<Handshake, exclusive> hs, ref<Wire, exclusive> w) : Result<Vec<u8>, Abort>
+{
+    while (true)
+    {
+        if (Vec::len(&hs.buffer) >= 4)
+        {
+            usize want = message_len(&hs.buffer);
+            usize limit = if (hs.buffer[0] == 11) { MAX_CERTIFICATE_MESSAGE } else { TLS_MAX_MESSAGE };
+            if (want > limit)
+            {
+                return Err(stop(50, ProtocolError));
+            }
+            if (Vec::len(&hs.buffer) >= 4 + want)
+            {
+                break;
+            }
+        }
+        Record r = read_record(&mut w.tcp, w.deadline_ns)?;
+        if (r.kind == 20)
+        {
+            w.useless += 1;
+            if (!w.hello_seen || Vec::len(&r.body) != 1 || r.body[0] != 1 || w.useless > MAX_USELESS)
+            {
+                return Err(stop(10, ProtocolError));
+            }
+            continue;
+        }
+        if (r.kind == 21)
+        {
+            if (Vec::len(&r.body) == 2)
+            {
+                return Err(stop(0, PeerAlert(r.body[1])));
+            }
+            return Err(stop(50, ProtocolError));
+        }
+        Vec<u8> fragment = Vec::new();
+        match (&mut w.recv)
+        {
+            Some(k) :
+            {
+                Inner i = open_record(k, &r)?;
+                if (i.kind == 21)
+                {
+                    return Err(stop(0, PeerAlert(if (Vec::len(&i.content) == 2) { i.content[1] } else { 0 })));
+                }
+                if (i.kind != 22)
+                {
+                    return Err(stop(10, ProtocolError));
+                }
+                Vec::extend_from(&mut fragment, &i.content);
+            },
+            None    :
+            {
+                if (r.kind != 22)
+                {
+                    return Err(stop(10, ProtocolError));
+                }
+                Vec::extend_from(&mut fragment, &r.body);
+            },
+        }
+        if (Vec::len(&fragment) == 0)
+        {
+            return Err(stop(10, ProtocolError));
+        }
+        w.useless = 0;
+        Vec::extend_from(&mut hs.buffer, &fragment);
+    }
+    usize len = 4 + message_len(&hs.buffer);
+    Vec<u8> msg = Vec::from_slice(&hs.buffer[0..len]);
+    Vec<u8> rest = Vec::from_slice(&hs.buffer[len..$]);
+    overwrite(&mut hs.buffer, rest);
+    transcript_add(hs, &msg);
+    Ok(msg)
+}
+
+fn push_u24(ref<Vec<u8>, exclusive> v, usize n)
+{
+    Vec::push(v, narrow<u8>(n >> 16));
+    Vec::push(v, narrow_wrapping<u8>(n >> 8));
+    Vec::push(v, narrow_wrapping<u8>(n));
+}
+
+// One extension: its type and its data with a 2-byte length.
+fn push_extension(ref<Vec<u8>, exclusive> out, u16 kind, slice<u8, shared> data)
+{
+    Vec::push_be(out, kind);
+    Vec::push_be(out, narrow<u16>(slice_len(data)));
+    Vec::extend_from(out, data);
+}
+
+// The ClientHello from the configuration's code points: the suites, the
+// groups, the handshake schemes, the certificate schemes when they differ
+// (signature_algorithms_cert), a status request when asked, one key share
+// per element of `shares`, and the HelloRetryRequest's cookie when it gave
+// one.
+fn client_hello(
+    StringView server_name,
+    slice<u8, shared> random,
+    slice<u8, shared> session,
+    ref<Vec<u16>, shared> suites,
+    ref<Vec<u16>, shared> groups,
+    ref<Vec<u16>, shared> schemes,
+    ref<Vec<u16>, shared> cert_schemes,
+    bool request_status,
+    ref<Vec<KeyShare>, shared> shares,
+    slice<u8, shared> cookie,
+) : Vec<u8>
+{
+    Vec<u8> ext = Vec::new();
+    if (Result::is_err(&IpAddr::parse(server_name)))
+    {
+        Vec<u8> sni = Vec::new();
+        Vec::push_be(&mut sni, narrow<u16>(StringView::len(server_name) + 3));
+        Vec::push(&mut sni, 0);
+        Vec::push_be(&mut sni, narrow<u16>(StringView::len(server_name)));
+        Vec::extend_from(&mut sni, StringView::as_bytes(server_name));
+        push_extension(&mut ext, 0x0000, &sni);
+    }
+    push_extension(&mut ext, 0x000a, &code_list(groups));
+    push_extension(&mut ext, 0x000d, &code_list(schemes));
+    if (!same_codes(schemes, cert_schemes))
+    {
+        push_extension(&mut ext, 0x0032, &code_list(cert_schemes));
+    }
+    if (request_status)
+    {
+        // status_request (RFC 6066 §8): OCSP, no responder ids, no extensions.
+        array<u8, 5> status = [1, 0, 0, 0, 0];
+        push_extension(&mut ext, 0x0005, &status);
+    }
+    array<u8, 3> versions = [0x02, 0x03, 0x04];
+    push_extension(&mut ext, 0x002b, &versions);
+    Vec<u8> list = Vec::new();
+    foreach (k in shares)
+    {
+        Vec::push_be(&mut list, k.group);
+        Vec::push_be(&mut list, narrow<u16>(Vec::len(&k.public)));
+        Vec::extend_from(&mut list, &k.public);
+    }
+    Vec<u8> share = Vec::new();
+    Vec::push_be(&mut share, narrow<u16>(Vec::len(&list)));
+    Vec::extend_from(&mut share, &list);
+    push_extension(&mut ext, 0x0033, &share);
+    if (slice_len(cookie) > 0)
+    {
+        push_extension(&mut ext, 0x002c, cookie);
+    }
+    Vec<u8> body = Vec::new();
+    Vec::push_be(&mut body, 0x0303: u16);
+    Vec::extend_from(&mut body, random);
+    Vec::push(&mut body, 32);
+    Vec::extend_from(&mut body, session);
+    Vec::extend_from(&mut body, &code_list(suites));
+    Vec::push(&mut body, 1);
+    Vec::push(&mut body, 0);
+    Vec::push_be(&mut body, narrow<u16>(Vec::len(&ext)));
+    Vec::extend_from(&mut body, &ext);
+    Vec<u8> msg = Vec::new();
+    Vec::push(&mut msg, 1);
+    push_u24(&mut msg, Vec::len(&body));
+    Vec::extend_from(&mut msg, &body);
+    msg
+}
+
+// A list of code points with its 16-bit length in front.
+fn code_list(ref<Vec<u16>, shared> codes) : Vec<u8>
+{
+    Vec<u8> out = Vec::new();
+    Vec::push_be(&mut out, narrow<u16>(2 * Vec::len(codes)));
+    foreach (c in codes)
+    {
+        Vec::push_be(&mut out, *c);
+    }
+    out
+}
+
+// What a ServerHello or HelloRetryRequest chose.
+struct ServerHello
+{
+    bool retry;
+    u16 suite;
+    u16 group;
+    Vec<u8> share;
+    Vec<u8> cookie;
+}
+
+// The suite, the group and the key share of a ServerHello, or the suite,
+// the group asked for and the cookie of a HelloRetryRequest (RFC 8446
+// §4.1.3, §4.1.4), after checking the version, the session id echo and
+// that the suite is one offered.
+fn server_hello(slice<u8, shared> sh, slice<u8, shared> session) : Result<ServerHello, Abort>
+{
+    usize n = slice_len(sh);
+    if (sh[0] != 2)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    if (n < 4 + 2 + 32 + 1)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    // HelloRetryRequest's fixed random.
+    Vec<u8> hrr = Result::unwrap_or(
+        from_hex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"),
+        Vec::new(),
+    );
+    bool retry = digest_eq(&sh[6..38], &hrr);
+    usize at = 38;
+    usize sid_len = widen<usize>(sh[at]);
+    if (at + 1 + sid_len + 3 + 2 > n)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    if (sid_len != slice_len(session) || !digest_eq(&sh[at + 1..at + 1 + sid_len], session))
+    {
+        return Err(stop(47, ProtocolError));
+    }
+    at = at + 1 + sid_len;
+    u16 suite = read_be<u16>(sh, at);
+    if (sh[at + 2] != 0)
+    {
+        return Err(stop(47, HandshakeFailed));
+    }
+    at += 3;
+    usize ext_end = at + 2 + widen<usize>(read_be<u16>(sh, at));
+    if (ext_end != n)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    at += 2;
+    bool tls13 = false;
+    Option<u16> group = None;
+    Vec<u8> share = Vec::new();
+    Vec<u8> cookie = Vec::new();
+    while (at + 4 <= ext_end)
+    {
+        u16 kind = read_be<u16>(sh, at);
+        usize len = widen<usize>(read_be<u16>(sh, at + 2));
+        usize start = at + 4;
+        if (start + len > ext_end)
+        {
+            return Err(stop(50, ProtocolError));
+        }
+        if (kind == 0x002b)
+        {
+            tls13 = len == 2 && sh[start] == 0x03 && sh[start + 1] == 0x04;
+        }
+        else if (kind == 0x0033)
+        {
+            if (len < 2)
+            {
+                return Err(stop(50, ProtocolError));
+            }
+            u16 g = read_be<u16>(sh, start);
+            group = Some(g);
+            if (!retry)
+            {
+                if (len < 4 || widen<usize>(read_be<u16>(sh, start + 2)) != len - 4)
+                {
+                    return Err(stop(50, ProtocolError));
+                }
+                overwrite(&mut share, Vec::from_slice(&sh[start + 4..start + len]));
+            }
+            else if (len != 2)
+            {
+                return Err(stop(50, ProtocolError));
+            }
+        }
+        else if (kind == 0x002c && retry)
+        {
+            overwrite(&mut cookie, Vec::from_slice(&sh[start..start + len]));
+        }
+        at = start + len;
+    }
+    if (at != ext_end)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    if (!tls13)
+    {
+        return Err(stop(70, HandshakeFailed));
+    }
+    match (group)
+    {
+        Some(g) : Ok(ServerHello { .retry = retry, .suite = suite, .group = g, .share = share, .cookie = cookie }),
+        None    : Err(stop(109, HandshakeFailed)),
+    }
+}
+
+// A handshake record carrying `msg`.
+fn handshake_record(slice<u8, shared> msg, u16 version) : Vec<u8>
+{
+    Vec<u8> rec = Vec::new();
+    Vec::push(&mut rec, 22);
+    Vec::push_be(&mut rec, version);
+    Vec::push_be(&mut rec, narrow<u16>(slice_len(msg)));
+    Vec::extend_from(&mut rec, msg);
+    rec
+}
+
+fn transcript_hash(ref<Handshake, shared> hs) : Vec<u8>
+{
+    match (hs.kind)
+    {
+        Sha2_384 : Hasher::finish(hs.t384),
+        _        : Hasher::finish(hs.t256),
+    }
+}
+
+fn derive_secret(HashKind kind, slice<u8, shared> secret, StringView label, slice<u8, shared> transcript) : Vec<u8>
+{
+    hkdf_expand_label_with(kind, secret, label, transcript, slice_len(secret))
+}
+
+// The certificates of a Certificate message (RFC 8446 §4.4.2), leaf first.
+// A Certificate message (RFC 8446 §4.4.2) taken apart: the context, the
+// certificates in order, and the OCSP response stapled to the first one
+// (its status_request extension, RFC 8446 §4.4.2.1), bounded at every
+// step. `status_asked` says whether this side asked for a stapled status:
+// one that was not asked for is unsupported_extension. Other extensions,
+// and any on later certificates, are passed over.
+fn certificate_list(slice<u8, shared> m, bool status_asked) : Result<PeerChain, Abort>
+{
+    usize n = slice_len(m);
+    if (m[0] != 11)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    if (n < 8 || 5 + widen<usize>(m[4]) + 3 > n)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    usize at = 5 + widen<usize>(m[4]);
+    Vec<u8> context = Vec::from_slice(&m[5..at]);
+    usize list_end = at + 3 + (widen<usize>(m[at]) << 16 | widen<usize>(m[at + 1]) << 8 | widen<usize>(m[at + 2]));
+    if (list_end != n)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    at += 3;
+    Vec<Certificate> out = Vec::new();
+    Vec<u8> staple = Vec::new();
+    while (at < list_end)
+    {
+        if (at + 3 > list_end)
+        {
+            return Err(stop(50, ProtocolError));
+        }
+        usize len = widen<usize>(m[at]) << 16 | widen<usize>(m[at + 1]) << 8 | widen<usize>(m[at + 2]);
+        usize start = at + 3;
+        if (start + len + 2 > list_end)
+        {
+            return Err(stop(50, ProtocolError));
+        }
+        match (Certificate::parse(&m[start..start + len]))
+        {
+            Ok(c)  : Vec::push(&mut out, c),
+            Err(e) : return Err(stop(42, CertRejected(e))),
+        }
+        usize ext_end = start + len + 2 + widen<usize>(read_be<u16>(m, start + len));
+        if (ext_end > list_end)
+        {
+            return Err(stop(50, ProtocolError));
+        }
+        usize e = start + len + 2;
+        while (e < ext_end)
+        {
+            if (e + 4 > ext_end)
+            {
+                return Err(stop(50, ProtocolError));
+            }
+            u16 kind = read_be<u16>(m, e);
+            usize elen = widen<usize>(read_be<u16>(m, e + 2));
+            usize body = e + 4;
+            if (body + elen > ext_end)
+            {
+                return Err(stop(50, ProtocolError));
+            }
+            if (kind == 0x0005 && Vec::len(&out) == 1)
+            {
+                if (!status_asked)
+                {
+                    return Err(stop(110, ProtocolError));
+                }
+                // CertificateStatus: status_type ocsp (1), then the response
+                // with a 24-bit length; it fills the extension and is not empty.
+                if (elen < 5 || m[body] != 1)
+                {
+                    return Err(stop(50, ProtocolError));
+                }
+                usize rlen = widen<usize>(m[body + 1]) << 16 | widen<usize>(m[body + 2]) << 8 | widen<usize>(m[body + 3]);
+                if (rlen == 0 || rlen + 4 != elen)
+                {
+                    return Err(stop(50, ProtocolError));
+                }
+                overwrite(&mut staple, Vec::from_slice(&m[body + 4..body + elen]));
+            }
+            e = body + elen;
+        }
+        at = ext_end;
+    }
+    Ok(PeerChain { .context = context, .certs = out, .staple = staple })
+}
+
+// The alert that tells the peer why its certificate chain was refused
+// (RFC 8446 §6.2).
+fn cert_alert(ref<CertError, shared> e) : u8
+{
+    match (e)
+    {
+        Expired              : 45,
+        NotYetValid          : 45,
+        UnknownAuthority     : 48,
+        UnsupportedAlgorithm : 43,
+        WeakKey              : 43,
+        WrongUsage           : 43,
+        HostMismatch         : 46,
+        Revoked              : 44,
+        StatusUnknown        : 46,
+        _                    : 42,
+    }
+}
+
+fn finished_data(HashKind kind, slice<u8, shared> secret, slice<u8, shared> transcript) : Vec<u8>
+{
+    Vec<u8> none = Vec::new();
+    Vec<u8> key = hkdf_expand_label_with(kind, secret, "finished", &none, slice_len(secret));
+    Vec<u8> mac = hmac(kind, &key, transcript);
+    zeroize<u8>(&mut key);
+    mac
+}
+
+// What a finished handshake hands to the stream.
+struct Established
+{
+    RecordKeys send;
+    RecordKeys recv;
+    Vec<Certificate> peer;
+    u16 group;
+    u16 suite;
+    u16 scheme;
+    bool status_checked;
+}
+
+// Bytes onto the wire as they are. When the write fails, the peer may have
+// refused the handshake and closed while this side was still sending: its
+// alert, if one is waiting to be read, is the better report.
+fn send_plain(ref<Wire, exclusive> w, slice<u8, shared> data) : Result<void, Abort>
+{
+    wire_arm(w)?;
+    match (TcpStream::write(&mut w.tcp, data))
+    {
+        Ok(_) : Ok(()),
+        Err(e) : match (pending_alert(w))
+        {
+            Some(code) : Err(stop(0, PeerAlert(code))),
+            None       : Err(stop(0, TlsNetFailure(e))),
+        },
+    }
+}
+
+// After a failed write: the alert the peer sent before it closed, if the
+// records still to be read (a few at most) hold one. Best effort; nothing
+// is sent.
+fn pending_alert(ref<Wire, exclusive> w) : Option<u8>
+{
+    foreach (i in 0..8)
+    {
+        Record r = match (read_record(&mut w.tcp, 0))
+        {
+            Ok(r)  : r,
+            Err(_) : return None,
+        };
+        if (r.kind == 21)
+        {
+            return if (Vec::len(&r.body) == 2) { Some(r.body[1]) } else { None };
+        }
+        if (r.kind == 23)
+        {
+            match (&mut w.recv)
+            {
+                Some(k) : match (open_record(k, &r))
+                {
+                    Ok(inner) :
+                    {
+                        if (inner.kind == 21)
+                        {
+                            return if (Vec::len(&inner.content) == 2) { Some(inner.content[1]) } else { None };
+                        }
+                    },
+                    Err(_)    : return None,
+                },
+                None : return None,
+            }
+        }
+    }
+    None
+}
+
+// A fatal alert, best effort: sealed once this side has keys, in plaintext
+// before. 0 sends nothing.
+fn send_alert(ref<Wire, exclusive> w, u8 code)
+{
+    if (code == 0)
+    {
+        return;
+    }
+    array<u8, 2> alert = [2, code];
+    Vec<u8> rec = match (&mut w.send)
+    {
+        Some(k) : seal_record(k, 21, &alert),
+        None    :
+        {
+            array<u8, 7> plain = [21, 0x03, 0x03, 0, 2, 2, code];
+            Vec::from_slice(&plain)
+        },
+    };
+    _ = TcpStream::write(&mut w.tcp, &rec);
+}
+
+// A handshake message that goes out as it is, in plaintext records of at
+// most 16 KiB (a hello; the caller keeps the transcript).
+fn send_hello(ref<Wire, exclusive> w, slice<u8, shared> msg, u16 version) : Result<void, Abort>
+{
+    usize at = 0;
+    while (at < slice_len(msg))
+    {
+        usize take = min(slice_len(msg) - at, MAX_PLAINTEXT);
+        send_plain(w, &handshake_record(&msg[at..at + take], version))?;
+        at += take;
+    }
+    Ok(())
+}
+
+// A handshake message, sent under this side's keys (in plaintext while it
+// has none) in records of at most 16 KiB, and added to the transcript.
+fn send_handshake(ref<Wire, exclusive> w, ref<Handshake, exclusive> hs, slice<u8, shared> msg) : Result<void, Abort>
+{
+    transcript_add(hs, msg);
+    usize at = 0;
+    while (at < slice_len(msg))
+    {
+        usize take = min(slice_len(msg) - at, MAX_PLAINTEXT);
+        Vec<u8> rec = match (&mut w.send)
+        {
+            Some(k) : seal_record(k, 22, &msg[at..at + take]),
+            None    : handshake_record(&msg[at..at + take], 0x0303),
+        };
+        send_plain(w, &rec)?;
+        at += take;
+    }
+    Ok(())
+}
+
+// A Finished message over the transcript so far, under `secret`.
+fn send_finished(ref<Wire, exclusive> w, ref<Handshake, exclusive> hs, HashKind kind, slice<u8, shared> secret) : Result<void, Abort>
+{
+    Vec<u8> th = transcript_hash(hs);
+    Vec<u8> data = finished_data(kind, secret, &th);
+    Vec<u8> fin = Vec::new();
+    Vec::push(&mut fin, 20);
+    push_u24(&mut fin, Vec::len(&data));
+    Vec::extend_from(&mut fin, &data);
+    send_handshake(w, hs, &fin)
+}
+
+// Reads the peer's Finished and checks it against the transcript before it.
+fn read_finished(ref<Wire, exclusive> w, ref<Handshake, exclusive> hs, HashKind kind, slice<u8, shared> secret) : Result<void, Abort>
+{
+    Vec<u8> th = transcript_hash(hs);
+    Vec<u8> fin = next_message(hs, w)?;
+    Vec<u8> want = finished_data(kind, secret, &th);
+    if (fin[0] != 20)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    if (Vec::len(&fin) != 4 + Vec::len(&want))
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    if (!digest_eq(&fin[4..$], &want))
+    {
+        return Err(stop(51, HandshakeFailed));
+    }
+    if (Vec::len(&hs.buffer) != 0)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    Ok(())
+}
+
+// ---- client authentication, the client's side -------------------------
+
+// What a CertificateRequest asks (RFC 8446 §4.3.2): its context, to be
+// echoed, and the signature schemes the server accepts.
+struct CertRequest
+{
+    Vec<u8> context;
+    Vec<u16> schemes;
+}
+
+// The CertificateRequest `request` (the whole message), read to its last
+// byte: a length that does not fit is decode_error, a request without
+// signature_algorithms missing_extension.
+fn certificate_request_parse(slice<u8, shared> request) : Result<CertRequest, Abort>
+{
+    usize n = slice_len(request);
+    if (n < 5 || 5 + widen<usize>(request[4]) + 2 > n)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    usize at = 5 + widen<usize>(request[4]);
+    Vec<u8> context = Vec::from_slice(&request[5..at]);
+    if (at + 2 + widen<usize>(read_be<u16>(request, at)) != n)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    at += 2;
+    Vec<u16> offered = Vec::new();
+    bool found = false;
+    while (at + 4 <= n)
+    {
+        u16 kind = read_be<u16>(request, at);
+        usize len = widen<usize>(read_be<u16>(request, at + 2));
+        usize start = at + 4;
+        if (start + len > n)
+        {
+            return Err(stop(50, ProtocolError));
+        }
+        if (kind == 0x000d)
+        {
+            if (len < 2 || widen<usize>(read_be<u16>(request, start)) + 2 != len || !u16_list(request, start + 2, start + len, &mut offered))
+            {
+                return Err(stop(50, ProtocolError));
+            }
+            found = true;
+        }
+        at = start + len;
+    }
+    if (at != n)
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    if (!found)
+    {
+        return Err(stop(109, ProtocolError));
+    }
+    Ok(CertRequest { .context = context, .schemes = offered })
+}
+
+// The client's answer to a CertificateRequest (`request`, the whole
+// message; RFC 8446 §4.3.2, §4.4.2): the identity's chain and a
+// CertificateVerify under the first of this client's schemes that its key
+// can make and the server accepts; with no identity, or none the server
+// accepts, an empty Certificate, unless the configuration forbids
+// answering without one (then handshake_failure and PolicyRefused).
+fn client_auth_flight(
+    ref<Wire, exclusive> w,
+    ref<Handshake, exclusive> hs,
+    ref<TlsConfig, shared> config,
+    ref<Vec<u8>, shared> request,
+) : Result<void, Abort>
+{
+    CertRequest { context, schemes: offered } = certificate_request_parse(request)?;
+    Vec<u8> no_staple = Vec::new();
+    if (Some(id) = &config.identity)
+    {
+        Vec<u16> schemes = scheme_codes(&config.schemes);
+        if (Vec::len(&id.chain) != 0)
+        {
+            if (Some(code) = pick_scheme(&id.key, &schemes, &offered))
+            {
+                send_handshake(w, hs, &certificate_message(&context, &id.chain, &no_staple))?;
+                Vec<u8> th = transcript_hash(hs);
+                Vec<u8> cv = certificate_verify_message(&id.key, code, b"TLS 1.3, client CertificateVerify", &th)?;
+                return send_handshake(w, hs, &cv);
+            }
+        }
+    }
+    if (config.require_client_certificate)
+    {
+        return Err(stop(40, PolicyRefused));
+    }
+    Vec<Certificate> none = Vec::new();
+    send_handshake(w, hs, &certificate_message(&context, &none, &no_staple))
+}
+// ---- end of the client's side ------------------------------------------
+
+// The client's handshake over `w`. Every refusal names the alert the
+// server is sent first (RFC 8446 §6.2).
+fn client_handshake(
+    ref<Wire, exclusive> w,
+    StringView server_name,
+    ref<TrustStore, shared> roots,
+    ref<TlsConfig, shared> config,
+) : Result<Established, Abort>
+{
+    if (Some(id) = &config.identity)
+    {
+        Vec<u8> no_staple = Vec::new();
+        if (certificate_message_size(&id.chain, &no_staple) > MAX_CERTIFICATE_MESSAGE)
+        {
+            return Err(stop(0, HandshakeFailed));
+        }
+    }
+    Vec<u16> groups = implemented_groups(&config.groups);
+    Vec<u16> first = implemented_groups(&config.key_shares);
+    Vec<u16> suites = suite_codes(&config.suites);
+    Vec<u16> schemes = scheme_codes(&config.schemes);
+    Vec<u16> cert_schemes = scheme_codes(&config.certificates.schemes);
+    if (Vec::len(&groups) == 0)
+    {
+        return Err(stop(0, PolicyRefused));
+    }
+    if (Vec::len(&first) == 0)
+    {
+        Vec::push(&mut first, groups[0]);
+    }
+    Vec<KeyShare> shares = Vec::new();
+    foreach (g in &first)
+    {
+        Vec::push(&mut shares, KeyShare::generate(*g));
+    }
+    array<u8, 32> random = [0; 32];
+    os_random_bytes(&mut random);
+    array<u8, 32> session = [0; 32];
+    os_random_bytes(&mut session);
+    Handshake hs = fresh_transcript(Sha2_256);
+    Vec<u8> none = Vec::new();
+    Vec<u8> ch = client_hello(
+        server_name,
+        &random,
+        &session,
+        &suites,
+        &groups,
+        &schemes,
+        &cert_schemes,
+        config.request_status,
+        &shares,
+        &none,
+    );
+    transcript_add(&mut hs, &ch);
+    send_hello(w, &ch, 0x0301)?;
+    w.hello_seen = true;
+    Vec<u8> sh = next_message(&mut hs, w)?;
+    ServerHello hello = server_hello(&sh, &session)?;
+    // The server may only choose what this client offered.
+    if (!has_code(&suites, hello.suite) || !has_code(&groups, hello.group))
+    {
+        return Err(stop(47, HandshakeFailed));
+    }
+    hs.kind = suite_hash(hello.suite);
+    HashKind kind = hs.kind;
+    if (hello.retry)
+    {
+        // A HelloRetryRequest (RFC 8446 §4.1.4): it may only ask for a
+        // group this client offered and sent no share for. The transcript
+        // restarts from message_hash(ClientHello1) ‖ HelloRetryRequest,
+        // under the suite's hash. The first shares are dropped: a share is
+        // never used across a retry.
+        if (has_code(&first, hello.group))
+        {
+            return Err(stop(47, HandshakeFailed));
+        }
+        if (Vec::len(&hs.buffer) != 0)
+        {
+            return Err(stop(10, ProtocolError));
+        }
+        Vec<u8> ch_hash = hash(kind, &ch);
+        array<u8, 4> head = [254, 0, 0, narrow<u8>(Vec::len(&ch_hash))];
+        Handshake restarted = fresh_transcript(kind);
+        transcript_add(&mut restarted, &head);
+        transcript_add(&mut restarted, &ch_hash);
+        transcript_add(&mut restarted, &sh);
+        Vec<KeyShare> again = Vec::new();
+        Vec::push(&mut again, KeyShare::generate(hello.group));
+        overwrite(&mut shares, again);
+        Vec<u8> ch2 = client_hello(
+            server_name,
+            &random,
+            &session,
+            &suites,
+            &groups,
+            &schemes,
+            &cert_schemes,
+            config.request_status,
+            &shares,
+            &hello.cookie,
+        );
+        transcript_add(&mut restarted, &ch2);
+        overwrite(&mut hs, restarted);
+        send_hello(w, &ch2, 0x0303)?;
+        Vec<u8> sh2 = next_message(&mut hs, w)?;
+        ServerHello second = server_hello(&sh2, &session)?;
+        if (second.retry || second.group != hello.group || second.suite != hello.suite)
+        {
+            return Err(stop(47, HandshakeFailed));
+        }
+        overwrite(&mut hello, second);
+    }
+    // Nothing may follow the ServerHello in the clear.
+    if (Vec::len(&hs.buffer) != 0)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    u16 suite = hello.suite;
+    // The share the server answered: one this client sent.
+    Option<SecretBytes> agreed = None;
+    foreach (k in &shares)
+    {
+        if (k.group == hello.group)
+        {
+            overwrite(&mut agreed, Some(KeyShare::finish(k, &hello.share)?));
+        }
+    }
+    SecretBytes shared = match (agreed)
+    {
+        Some(s) : s,
+        None    : return Err(stop(47, HandshakeFailed)),
+    };
+    // The key schedule (RFC 8446 §7.1), under the suite's hash. The shared
+    // secret of a hybrid group is the concatenation its definition gives.
+    Vec<u8> empty_hash = hash(kind, &none);
+    Vec<u8> zeros = Vec::filled(Vec::len(&empty_hash), 0: u8);
+    Vec<u8> early = hkdf_extract_with(kind, &none, &zeros);
+    Vec<u8> derived = derive_secret(kind, &early, "derived", &empty_hash);
+    SecretBytes handshake_secret = kept(hkdf_extract_with(kind, &derived, SecretBytes::as_slice(&shared)));
+    Vec<u8> th = transcript_hash(&hs);
+    SecretBytes c_hs = kept(derive_secret(kind, SecretBytes::as_slice(&handshake_secret), "c hs traffic", &th));
+    SecretBytes s_hs = kept(derive_secret(kind, SecretBytes::as_slice(&handshake_secret), "s hs traffic", &th));
+    // From here both directions are protected, alerts included.
+    overwrite(&mut w.recv, Some(keys_from(SecretBytes::as_slice(&s_hs), suite)));
+    overwrite(&mut w.send, Some(keys_from(SecretBytes::as_slice(&c_hs), suite)));
+    Vec<u8> ee = next_message(&mut hs, w)?;
+    if (ee[0] != 8)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    if (Vec::len(&ee) < 6 || 6 + widen<usize>(read_be<u16>(&ee, 4)) != Vec::len(&ee))
+    {
+        return Err(stop(50, ProtocolError));
+    }
+    Vec<u8> cm = next_message(&mut hs, w)?;
+    // RFC 8446 §4.3.2: a server may ask for a client certificate; the
+    // answer goes out with the client's flight.
+    Option<Vec<u8>> cert_request = None;
+    if (cm[0] == 13)
+    {
+        Vec<u8> next = next_message(&mut hs, w)?;
+        cert_request = Some(cm);
+        cm = next;
+    }
+    PeerChain theirs = certificate_list(&cm, config.request_status)?;
+    if (Vec::len(&theirs.context) != 0)
+    {
+        return Err(stop(47, ProtocolError));
+    }
+    if (Vec::len(&theirs.certs) == 0)
+    {
+        return Err(stop(50, HandshakeFailed));
+    }
+    PeerChain { context: _, certs: chain, staple } = theirs;
+    Vec<Certificate> sent = Vec::clone(&chain);
+    Certificate leaf = Vec::remove(&mut chain, 0);
+    DateTime now = DateTime::now();
+    bool status_checked = match (verify_chain_with(
+        &leaf,
+        &chain,
+        roots,
+        server_name,
+        &now,
+        &config.certificates,
+        ServerAuth,
+        &config.crls,
+        &staple,
+    ))
+    {
+        Ok(r)  : r.status_checked,
+        Err(e) :
+        {
+            u8 alert = match (&e)
+            {
+                StatusUnknown : if (Vec::len(&staple) != 0) { 113 } else { 46 },
+                _             : cert_alert(&e),
+            };
+            return Err(stop(alert, CertRejected(e)));
+        },
+    };
+    Vec<u8> th_cert = transcript_hash(&hs);
+    Vec<u8> cv = next_message(&mut hs, w)?;
+    u16 scheme = certificate_verify_check(&cv, &leaf, &th_cert, b"TLS 1.3, server CertificateVerify", &schemes)?;
+    read_finished(w, &mut hs, kind, SecretBytes::as_slice(&s_hs))?;
+    Vec<u8> th_fin = transcript_hash(&hs);
+    SecretBytes derived2 = kept(derive_secret(kind, SecretBytes::as_slice(&handshake_secret), "derived", &empty_hash));
+    SecretBytes master = kept(hkdf_extract_with(kind, SecretBytes::as_slice(&derived2), &zeros));
+    SecretBytes c_ap = kept(derive_secret(kind, SecretBytes::as_slice(&master), "c ap traffic", &th_fin));
+    SecretBytes s_ap = kept(derive_secret(kind, SecretBytes::as_slice(&master), "s ap traffic", &th_fin));
+    // The client's flight: a compatibility ChangeCipherSpec, the answer to
+    // a certificate request, then Finished, under the client handshake keys.
+    array<u8, 6> ccs = [20, 0x03, 0x03, 0x00, 0x01, 0x01];
+    send_plain(w, &ccs)?;
+    if (Some(request) = cert_request)
+    {
+        client_auth_flight(w, &mut hs, config, &request)?;
+    }
+    send_finished(w, &mut hs, kind, SecretBytes::as_slice(&c_hs))?;
+    Ok(Established {
+        .send = keys_from(SecretBytes::as_slice(&c_ap), suite),
+        .recv = keys_from(SecretBytes::as_slice(&s_ap), suite),
+        .peer = sent,
+        .group = hello.group,
+        .suite = suite,
+        .scheme = scheme,
+        .status_checked = status_checked,
+    })
+}
+
+fn stream_of(Wire w, Established done) : TlsStream
+{
+    Wire { tcp, send, recv, useless, hello_seen, deadline_ns } = w;
+    Established { send: keys_out, recv: keys_in, peer, group, suite, scheme, status_checked } = done;
+    TlsStream {
+        .tcp = tcp,
+        .send = keys_out,
+        .recv = keys_in,
+        .pending = Vec::new(),
+        .pending_at = 0,
+        .closed = false,
+        .peer = peer,
+        .useless = 0,
+        .group = group,
+        .suite = suite,
+        .scheme = scheme,
+        .status_checked = status_checked,
+    }
+}
+
+/// What the handshake of `s` negotiated.
+export fn TlsStream::info(ref<TlsStream, shared> s) : TlsInfo
+{
+    TlsInfo {
+        .group = group_from_code(s.group),
+        .suite = suite_from_code(s.suite),
+        .scheme = scheme_from_code(s.scheme),
+        .post_quantum = group_is_pq(s.group),
+        .status_checked = s.status_checked,
+    }
+}
+
+// Performs the TLS 1.3 handshake over a connected `tcp` as a client of
+// `server_name` (a DNS name, sent as SNI and checked against the
+// certificate, or an IP address literal, checked against its IP
+// addresses), verifying the server's chain against `roots` at the current
+// time under `config`. The stream's own timeouts apply to every read and
+// write.
+/// Performs the TLS 1.3 handshake as a client over the connected `tcp`, and gives the stream.
+///
+/// `server_name` is a DNS name, sent as SNI and checked against the certificate, or an IP address
+/// literal, checked against its IP addresses. `config` says what is offered and accepted
+/// (`TlsConfig::standard()` for general use). The server's chain is verified against `roots` at the
+/// current time under `config.certificates`. The timeouts set on `tcp` apply to every read and write.
+/// `Err(PolicyRefused)` for a configuration that permits nothing (before anything is sent) or that
+/// forbids what the server asks; `Err(CertRejected(e))` for a chain that does not verify;
+/// `Err(HandshakeFailed)` for a negotiation that cannot complete or a server that chooses what was not
+/// offered; `Err(ProtocolError)` for a malformed or oversized message; `Err(PeerAlert(code))` when the
+/// server refuses. Before any of these but the last the server is sent the matching fatal alert
+/// (RFC 8446 §6.2).
+///
+/// The handshake is bounded: a handshake message of more than 65,536 bytes (262,144 for the Certificate
+/// message), a record of more than 16,384 bytes (16,640 protected), a record that carries nothing, and
+/// more than 16 ChangeCipherSpec records in a row are refused as soon as they are seen.
+export fn TlsStream::client(
+    TcpStream tcp,
+    StringView server_name,
+    ref<TrustStore, shared> roots,
+    ref<TlsConfig, shared> config,
+) : Result<TlsStream, TlsError>
+{
+    client_over(tcp, server_name, roots, config, 0, 0)
+}
+
+/// As `TlsStream::client`, with the whole handshake bounded: it is done by `deadline_ns`, a time of the
+/// `monotonic_ns` clock, or it fails with `Err(TlsNetFailure(TimedOut))`.
+///
+/// `client` bounds each read and write by the stream's own timeouts, so a server that keeps sending a
+/// little can hold a handshake for as long as it likes; here each read and write waits only for what is
+/// left of the time. The stream's read and write timeouts are changed for that; when the handshake is
+/// over they are set to `timeout_ms` (0 waits for ever), the timeout the caller wants from then on.
+export fn TlsStream::client_until(
+    TcpStream tcp,
+    StringView server_name,
+    ref<TrustStore, shared> roots,
+    ref<TlsConfig, shared> config,
+    u64 deadline_ns,
+    u64 timeout_ms,
+) : Result<TlsStream, TlsError>
+{
+    if (deadline_ns == 0)
+    {
+        // 0 means "no deadline" inside; a caller that passes it means "already over".
+        return Err(TlsNetFailure(TimedOut));
+    }
+    client_over(tcp, server_name, roots, config, deadline_ns, timeout_ms)
+}
+
+fn client_over(
+    TcpStream tcp,
+    StringView server_name,
+    ref<TrustStore, shared> roots,
+    ref<TlsConfig, shared> config,
+    u64 deadline_ns,
+    u64 timeout_ms,
+) : Result<TlsStream, TlsError>
+{
+    if (!TlsConfig::usable(config, true))
+    {
+        return Err(PolicyRefused);
+    }
+    Wire w = Wire { .tcp = tcp, .send = None, .recv = None, .useless = 0, .hello_seen = false, .deadline_ns = deadline_ns };
+    match (client_handshake(&mut w, server_name, roots, config))
+    {
+        Ok(done) :
+        {
+            TlsStream s = stream_of(w, done);
+            if (deadline_ns != 0)
+            {
+                TcpStream::set_read_timeout_ms(&mut s.tcp, timeout_ms);
+                TcpStream::set_write_timeout_ms(&mut s.tcp, timeout_ms);
+            }
+            Ok(s)
+        },
+        Err(a)   :
+        {
+            send_alert(&mut w, a.alert);
+            Err(a.error)
+        },
+    }
+}
+
+// Connects to `addr` and performs the handshake as `client` does.
+/// Connects to `addr` and performs the handshake as `TlsStream::client` does.
+export fn TlsStream::connect(
+    SocketAddr addr,
+    StringView server_name,
+    ref<TrustStore, shared> roots,
+    ref<TlsConfig, shared> config,
+) : Result<TlsStream, TlsError>
+{
+    if (!TlsConfig::usable(config, true))
+    {
+        return Err(PolicyRefused);
+    }
+    TcpStream tcp = match (TcpStream::connect(addr))
+    {
+        Ok(t)  : t,
+        Err(e) : return Err(TlsNetFailure(e)),
+    };
+    TlsStream::client(tcp, server_name, roots, config)
+}
+
+// Sends all of `data`, in records of at most 16 KiB.
+/// Sends all of `data`, encrypted, in records of at most 16 KiB.
+export fn TlsStream::write(ref<TlsStream, exclusive> s, slice<u8, shared> data) : Result<void, TlsError>
+{
+    usize at = 0;
+    usize n = slice_len(data);
+    while (at < n)
+    {
+        usize take = min(n - at, 16384);
+        Vec<u8> rec = seal_record(&mut s.send, 23, &data[at..at + take]);
+        match (TcpStream::write(&mut s.tcp, &rec))
+        {
+            Ok(_)  : {},
+            Err(e) : return Err(TlsStream::write_failed(s, e)),
+        }
+        at += take;
+    }
+    Ok(())
+}
+
+// A write that failed because the peer has gone. The peer may have refused
+// something and said so before it closed: a TLS 1.3 server judges a
+// client's certificate after the client's handshake is over, so its
+// certificate_required or bad_certificate meets the client's first
+// request. The alert, if it is the next thing to read, is the better
+// report; data that arrived before it stays to be read.
+fn TlsStream::write_failed(ref<TlsStream, exclusive> s, NetError e) : TlsError
+{
+    bool gone = match (&e)
+    {
+        Closed : true,
+        Reset  : true,
+        _      : false,
+    };
+    if (gone && s.pending_at >= Vec::len(&s.pending) && !s.closed)
+    {
+        if (Err(PeerAlert(code)) = TlsStream::fill(s))
+        {
+            return PeerAlert(code);
+        }
+    }
+    TlsNetFailure(e)
+}
+
+/// Sends the bytes of `text`, as `write` does.
+export fn TlsStream::write_text(ref<TlsStream, exclusive> s, StringView text) : Result<void, TlsError>
+{
+    TlsStream::write(s, StringView::as_bytes(text))
+}
+
+// Ends a stream's read with `a`: the alert goes out first, sealed, best
+// effort; the error is the caller's result.
+fn TlsStream::fail(ref<TlsStream, exclusive> s, Abort a) : TlsError
+{
+    if (a.alert != 0)
+    {
+        array<u8, 2> alert = [2, a.alert];
+        Vec<u8> rec = seal_record(&mut s.send, 21, &alert);
+        _ = TcpStream::write(&mut s.tcp, &rec);
+    }
+    a.error
+}
+
+// Reads records until application data arrives, handling what TLS 1.3
+// sends after the handshake: a NewSessionTicket is ignored, a KeyUpdate
+// changes the keys (and is answered when asked), close_notify ends the
+// stream. A record that delivers no data (an empty one, a ticket, a key
+// update) is tolerated 16 times in a row; a ChangeCipherSpec is no longer
+// legal here (RFC 8446 §5). A violation is answered with its alert.
+fn TlsStream::fill(ref<TlsStream, exclusive> s) : Result<void, TlsError>
+{
+    while (s.pending_at >= Vec::len(&s.pending) && !s.closed)
+    {
+        Record r = match (read_record(&mut s.tcp, 0))
+        {
+            Ok(r)  : r,
+            Err(a) : return Err(TlsStream::fail(s, a)),
+        };
+        Inner { kind, content } = match (open_record(&mut s.recv, &r))
+        {
+            Ok(i)  : i,
+            Err(a) : return Err(TlsStream::fail(s, a)),
+        };
+        if (kind == 23)
+        {
+            if (Vec::len(&content) == 0)
+            {
+                s.useless += 1;
+                if (s.useless > MAX_USELESS)
+                {
+                    return Err(TlsStream::fail(s, stop(10, ProtocolError)));
+                }
+                continue;
+            }
+            s.useless = 0;
+            overwrite(&mut s.pending, content);
+            s.pending_at = 0;
+        }
+        else if (kind == 21)
+        {
+            if (Vec::len(&content) == 2 && content[1] == 0)
+            {
+                s.closed = true;
+            }
+            else
+            {
+                return Err(PeerAlert(if (Vec::len(&content) == 2) { content[1] } else { 0 }));
+            }
+        }
+        else if (kind == 22)
+        {
+            s.useless += 1;
+            if (Vec::len(&content) == 0 || s.useless > MAX_USELESS)
+            {
+                return Err(TlsStream::fail(s, stop(10, ProtocolError)));
+            }
+            usize at = 0;
+            while (at + 4 <= Vec::len(&content))
+            {
+                u8 t = content[at];
+                usize len = widen<usize>(content[at + 1]) << 16 | widen<usize>(content[at + 2]) << 8 | widen<usize>(content[at + 3]);
+                if (at + 4 + len > Vec::len(&content))
+                {
+                    return Err(TlsStream::fail(s, stop(50, ProtocolError)));
+                }
+                if (t == 24)
+                {
+                    if (len != 1)
+                    {
+                        return Err(TlsStream::fail(s, stop(50, ProtocolError)));
+                    }
+                    Vec<u8> none = Vec::new();
+                    HashKind kind = suite_hash(s.recv.suite);
+                    Vec<u8> next = hkdf_expand_label_with(
+                        kind,
+                        &s.recv.secret,
+                        "traffic upd",
+                        &none,
+                        Vec::len(&s.recv.secret),
+                    );
+                    overwrite(&mut s.recv, keys_from(&next, s.recv.suite));
+                    zeroize<u8>(&mut next);
+                    if (content[at + 4] == 1)
+                    {
+                        array<u8, 5> reply = [24, 0, 0, 1, 0];
+                        Vec<u8> rec = seal_record(&mut s.send, 22, &reply);
+                        write_all(&mut s.tcp, &rec)?;
+                        Vec<u8> mine = hkdf_expand_label_with(
+                            kind,
+                            &s.send.secret,
+                            "traffic upd",
+                            &none,
+                            Vec::len(&s.send.secret),
+                        );
+                        overwrite(&mut s.send, keys_from(&mine, s.send.suite));
+                        zeroize<u8>(&mut mine);
+                    }
+                    else if (content[at + 4] != 0)
+                    {
+                        return Err(TlsStream::fail(s, stop(47, ProtocolError)));
+                    }
+                }
+                else if (t != 4)
+                {
+                    return Err(TlsStream::fail(s, stop(10, ProtocolError)));
+                }
+                at = at + 4 + len;
+            }
+            if (at != Vec::len(&content))
+            {
+                return Err(TlsStream::fail(s, stop(50, ProtocolError)));
+            }
+        }
+        else
+        {
+            return Err(TlsStream::fail(s, stop(10, ProtocolError)));
+        }
+    }
+    Ok(())
+}
+
+// Appends up to `max` bytes the server sent to `buf`, waiting for some;
+// 0 when the server has closed the connection (close_notify).
+/// Appends up to `max` bytes of the peer's data to `buf`, waiting for some, and gives how many.
+///
+/// 0 when the peer has closed the connection with close_notify (or when `max` is 0). Key updates and
+/// session tickets the peer sends are handled on the way. `Err(RecordRejected)` for a record that does not
+/// authenticate, `Err(PeerAlert(code))` for an alert.
+export fn TlsStream::read(ref<TlsStream, exclusive> s, ref<Vec<u8>, exclusive> buf, usize max) : Result<usize, TlsError>
+{
+    if (max == 0)
+    {
+        return Ok(0);
+    }
+    TlsStream::fill(s)?;
+    usize have = Vec::len(&s.pending) - s.pending_at;
+    usize take = min(have, max);
+    Vec::extend_from(buf, &s.pending[s.pending_at..s.pending_at + take]);
+    s.pending_at += take;
+    Ok(take)
+}
+
+// Appends exactly `n` bytes to `buf`; `Err(TlsNetFailure(Closed))` when the
+// server closes first.
+/// Appends exactly `n` bytes of the peer's data to `buf`, reading until they have all arrived.
+///
+/// `Err(TlsNetFailure(Closed))` when the peer closes first; what arrived before that stays in `buf`.
+export fn TlsStream::read_exact(
+    ref<TlsStream, exclusive> s,
+    ref<Vec<u8>, exclusive> buf,
+    usize n,
+) : Result<void, TlsError>
+{
+    usize got = 0;
+    while (got < n)
+    {
+        usize k = TlsStream::read(s, buf, n - got)?;
+        if (k == 0)
+        {
+            return Err(TlsNetFailure(Closed));
+        }
+        got += k;
+    }
+    Ok(())
+}
+
+// D-0181: the next line the peer sent, without its `\n` (nor a `\r`
+// before it), as `TcpStream::read_line` reads one; `None` when the peer
+// has closed (close_notify) before any byte.
+/// The next line the peer sent, without its `\n` (nor a `\r` before it).
+///
+/// `Ok(None)` when the peer has closed (close_notify) before any byte; a last line without `\n` is given
+/// as it is. `Err(TlsNetFailure(NotUtf8(e)))` for a line that is not UTF-8.
+export fn TlsStream::read_line(ref<TlsStream, exclusive> s) : Result<Option<String>, TlsError>
+{
+    Vec<u8> line = Vec::new();
+    while (true)
+    {
+        TlsStream::fill(s)?;
+        usize n = Vec::len(&s.pending);
+        if (s.pending_at >= n)
+        {
+            if (Vec::len(&line) == 0)
+            {
+                return Ok(None);
+            }
+            break;
+        }
+        usize i = s.pending_at;
+        while (i < n && s.pending[i] != 10)
+        {
+            i += 1;
+        }
+        if (i < n)
+        {
+            Vec::extend_from(&mut line, &s.pending[s.pending_at..i]);
+            s.pending_at = i + 1;
+            break;
+        }
+        Vec::extend_from(&mut line, &s.pending[s.pending_at..n]);
+        s.pending_at = n;
+    }
+    usize k = Vec::len(&line);
+    if (k > 0 && line[k - 1] == 13)
+    {
+        Vec::pop(&mut line);
+    }
+    match (String::from_utf8(line))
+    {
+        Ok(t)  : Ok(Some(t)),
+        Err(e) : Err(TlsNetFailure(NotUtf8(e))),
+    }
+}
+
+// Sends close_notify (RFC 8446 §6.1); the server may still send what it
+// had in flight. Dropping a `TlsStream` without `close` just closes the
+// connection.
+/// Sends close_notify, telling the peer that no more data follows.
+///
+/// The peer may still send what it had in flight, and `read` still reads it. Dropping a `TlsStream`
+/// without `close` just closes the connection.
+export fn TlsStream::close(ref<TlsStream, exclusive> s) : Result<void, TlsError>
+{
+    array<u8, 2> alert = [1, 0];
+    Vec<u8> rec = seal_record(&mut s.send, 21, &alert);
+    write_all(&mut s.tcp, &rec)
+}
+
+// ---- the server side (D-0186) ----
+//
+// `TlsStream::server` answers a client's handshake with the server's own
+// certificate chain and private key: the same suites, groups and
+// signature schemes the client side speaks, chosen in the client's order
+// of preference; a HelloRetryRequest when the client sent a key share
+// for none of the server's groups; no client certificates, no
+// resumption, no early data.
+
+// What a ClientHello offers.
+struct ClientHello
+{
+    Vec<u8> session;
+    Vec<u16> suites;
+    Vec<u16> groups;                    // supported_groups
+    Vec<u16> schemes;                   // signature_algorithms
+    Vec<u16> share_groups;              // key_share, in order
+    Vec<Vec<u8>> shares;
+    bool tls13;
+    bool has_cookie;
+    Vec<u16> schemes_cert;              // signature_algorithms_cert (advice only)
+    bool status_request;                // a stapled OCSP response is wanted
+    Vec<u8> raw;                        // the message itself
+}
+
+fn u16_list(slice<u8, shared> b, usize start, usize end, ref<Vec<u16>, exclusive> out) : bool
+{
+    if ((end - start) % 2 != 0)
+    {
+        return false;
+    }
+    usize at = start;
+    while (at < end)
+    {
+        Vec::push(out, read_be<u16>(b, at));
+        at += 2;
+    }
+    true
+}
+
+// A ClientHello (RFC 8446 §4.1.2) taken apart; ProtocolError when
+// malformed.
+fn client_hello_parse(slice<u8, shared> m) : Result<ClientHello, TlsError>
+{
+    usize n = slice_len(m);
+    if (n < 4 + 2 + 32 + 1 || m[0] != 1)
+    {
+        return Err(ProtocolError);
+    }
+    usize at = 38;
+    usize sid_len = widen<usize>(m[at]);
+    if (sid_len > 32 || at + 1 + sid_len + 2 > n)
+    {
+        return Err(ProtocolError);
+    }
+    Vec<u8> session = Vec::from_slice(&m[at + 1..at + 1 + sid_len]);
+    at = at + 1 + sid_len;
+    usize suites_len = widen<usize>(read_be<u16>(m, at));
+    at += 2;
+    if (at + suites_len + 1 > n)
+    {
+        return Err(ProtocolError);
+    }
+    Vec<u16> suites = Vec::new();
+    if (!u16_list(m, at, at + suites_len, &mut suites))
+    {
+        return Err(ProtocolError);
+    }
+    at += suites_len;
+    usize comp_len = widen<usize>(m[at]);
+    at += 1 + comp_len;
+    ClientHello ch = ClientHello {
+        .session = session,
+        .suites = suites,
+        .groups = Vec::new(),
+        .schemes = Vec::new(),
+        .share_groups = Vec::new(),
+        .shares = Vec::new(),
+        .tls13 = false,
+        .has_cookie = false,
+        .schemes_cert = Vec::new(),
+        .status_request = false,
+        .raw = Vec::new(),
+    };
+    if (at == n)
+    {
+        return Ok(ch);
+    }
+    if (at + 2 > n)
+    {
+        return Err(ProtocolError);
+    }
+    usize ext_end = at + 2 + widen<usize>(read_be<u16>(m, at));
+    if (ext_end != n)
+    {
+        return Err(ProtocolError);
+    }
+    at += 2;
+    while (at + 4 <= ext_end)
+    {
+        u16 kind = read_be<u16>(m, at);
+        usize len = widen<usize>(read_be<u16>(m, at + 2));
+        usize start = at + 4;
+        if (start + len > ext_end)
+        {
+            return Err(ProtocolError);
+        }
+        if (kind == 0x002b)
+        {
+            // supported_versions: a 1-byte length and the versions.
+            if (len < 1 || widen<usize>(m[start]) + 1 != len)
+            {
+                return Err(ProtocolError);
+            }
+            Vec<u16> versions = Vec::new();
+            if (!u16_list(m, start + 1, start + len, &mut versions))
+            {
+                return Err(ProtocolError);
+            }
+            foreach (v in &versions)
+            {
+                if (*v == 0x0304)
+                {
+                    ch.tls13 = true;
+                }
+            }
+        }
+        else if (kind == 0x0005)
+        {
+            // status_request (RFC 6066 §8): only OCSP is known.
+            if (len < 5)
+            {
+                return Err(ProtocolError);
+            }
+            ch.status_request = m[start] == 1;
+        }
+        else if (kind == 0x000a || kind == 0x000d || kind == 0x0032)
+        {
+            if (len < 2 || widen<usize>(read_be<u16>(m, start)) + 2 != len)
+            {
+                return Err(ProtocolError);
+            }
+            Vec<u16> list = Vec::new();
+            if (!u16_list(m, start + 2, start + len, &mut list))
+            {
+                return Err(ProtocolError);
+            }
+            if (kind == 0x000a)
+            {
+                overwrite(&mut ch.groups, list);
+            }
+            else if (kind == 0x0032)
+            {
+                overwrite(&mut ch.schemes_cert, list);
+            }
+            else
+            {
+                overwrite(&mut ch.schemes, list);
+            }
+        }
+        else if (kind == 0x0033)
+        {
+            if (len < 2 || widen<usize>(read_be<u16>(m, start)) + 2 != len)
+            {
+                return Err(ProtocolError);
+            }
+            usize p = start + 2;
+            while (p + 4 <= start + len)
+            {
+                u16 g = read_be<u16>(m, p);
+                usize klen = widen<usize>(read_be<u16>(m, p + 2));
+                if (p + 4 + klen > start + len)
+                {
+                    return Err(ProtocolError);
+                }
+                Vec::push(&mut ch.share_groups, g);
+                Vec::push(&mut ch.shares, Vec::from_slice(&m[p + 4..p + 4 + klen]));
+                p += 4 + klen;
+            }
+            if (p != start + len)
+            {
+                return Err(ProtocolError);
+            }
+        }
+        else if (kind == 0x002c)
+        {
+            ch.has_cookie = true;
+        }
+        at = start + len;
+    }
+    if (at != ext_end)
+    {
+        return Err(ProtocolError);
+    }
+    Ok(ch)
+}
+
+// The ServerHello, or the HelloRetryRequest when `retry` (then `share`
+// is empty and the key_share names the group alone).
+fn server_hello_bytes(
+    slice<u8, shared> random,
+    slice<u8, shared> session,
+    u16 suite,
+    u16 group,
+    slice<u8, shared> share,
+    bool retry,
+) : Vec<u8>
+{
+    Vec<u8> ext = Vec::new();
+    array<u8, 2> v13 = [0x03, 0x04];
+    push_extension(&mut ext, 0x002b, &v13);
+    Vec<u8> ks = Vec::new();
+    Vec::push_be(&mut ks, group);
+    if (!retry)
+    {
+        Vec::push_be(&mut ks, narrow<u16>(slice_len(share)));
+        Vec::extend_from(&mut ks, share);
+    }
+    push_extension(&mut ext, 0x0033, &ks);
+    Vec<u8> body = Vec::new();
+    Vec::push_be(&mut body, 0x0303: u16);
+    Vec::extend_from(&mut body, random);
+    Vec::push(&mut body, narrow<u8>(slice_len(session)));
+    Vec::extend_from(&mut body, session);
+    Vec::push_be(&mut body, suite);
+    Vec::push(&mut body, 0);
+    Vec::push_be(&mut body, narrow<u16>(Vec::len(&ext)));
+    Vec::extend_from(&mut body, &ext);
+    Vec<u8> msg = Vec::new();
+    Vec::push(&mut msg, 2);
+    push_u24(&mut msg, Vec::len(&body));
+    Vec::extend_from(&mut msg, &body);
+    msg
+}
+
+// RFC 8446 §4.2.8: one share at most for a group, and only for groups the
+// ClientHello lists as supported.
+fn shares_consistent(ref<ClientHello, shared> ch) : bool
+{
+    foreach (g in &ch.share_groups)
+    {
+        if (!has_code(&ch.groups, *g))
+        {
+            return false;
+        }
+    }
+    !has_duplicate(&ch.share_groups)
+}
+
+fn read_client_hello(ref<Handshake, exclusive> hs, ref<Wire, exclusive> w) : Result<ClientHello, Abort>
+{
+    Vec<u8> m = next_message(hs, w)?;
+    if (m[0] != 1)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    ClientHello ch = match (client_hello_parse(&m))
+    {
+        Ok(c)  : c,
+        Err(e) : return Err(stop(50, e)),
+    };
+    if (!ch.tls13)
+    {
+        return Err(stop(70, HandshakeFailed));
+    }
+    if (!shares_consistent(&ch))
+    {
+        return Err(stop(47, HandshakeFailed));
+    }
+    overwrite(&mut ch.raw, m);
+    Ok(ch)
+}
+
+// The server's choice of group: 0 for none in common; `retry` when the
+// client has to be asked for a share.
+struct GroupChoice
+{
+    u16 group;
+    bool retry;
+}
+
+// The first of this server's groups for which the client sent a share is
+// taken, unless it is classical and an earlier one, which the client
+// supports but sent no share for, is post-quantum: then that one is asked
+// for. With no usable share the first group in common is asked for. A
+// retry is spent only to connect at all or to gain post-quantum key
+// exchange.
+fn select_group(ref<Vec<u16>, shared> ours, ref<ClientHello, shared> ch) : GroupChoice
+{
+    u16 with_share = 0;
+    u16 first_mutual = 0;
+    u16 earlier_pq = 0;
+    foreach (g in ours)
+    {
+        if (has_code(&ch.groups, *g))
+        {
+            if (first_mutual == 0)
+            {
+                first_mutual = *g;
+            }
+            if (with_share == 0 && has_code(&ch.share_groups, *g))
+            {
+                with_share = *g;
+            }
+            if (with_share == 0 && earlier_pq == 0 && group_is_pq(*g))
+            {
+                earlier_pq = *g;
+            }
+        }
+    }
+    if (with_share != 0)
+    {
+        if (!group_is_pq(with_share) && earlier_pq != 0)
+        {
+            return GroupChoice { .group = earlier_pq, .retry = true };
+        }
+        return GroupChoice { .group = with_share, .retry = false };
+    }
+    GroupChoice { .group = first_mutual, .retry = first_mutual != 0 }
+}
+
+unittest "select_group: the server's order, a retry only for post-quantum or to connect"
+{
+    Vec<u16> ours = Vec::from_slice(&[0x11ec: u16, 0x0202, 0x001d, 0x0018]);
+    ClientHello ch = ClientHello {
+        .session = Vec::new(),
+        .suites = Vec::new(),
+        .groups = Vec::from_slice(&[0x001d: u16, 0x11ec]),
+        .schemes = Vec::new(),
+        .schemes_cert = Vec::new(),
+        .share_groups = Vec::from_slice(&[0x001d: u16]),
+        .shares = Vec::new(),
+        .tls13 = true,
+        .has_cookie = false,
+        .status_request = false,
+        .raw = Vec::new(),
+    };
+    // A classical share while a post-quantum group is common: a retry.
+    GroupChoice a = select_group(&ours, &ch);
+    assert(a.group == 0x11ec && a.retry);
+    // Both shares: the post-quantum one, no retry.
+    overwrite(&mut ch.share_groups, Vec::from_slice(&[0x001d: u16, 0x11ec]));
+    GroupChoice b = select_group(&ours, &ch);
+    assert(b.group == 0x11ec && !b.retry);
+    // Nothing post-quantum in common: the classical share, no retry.
+    overwrite(&mut ch.groups, Vec::from_slice(&[0x001d: u16, 0x0018]));
+    overwrite(&mut ch.share_groups, Vec::from_slice(&[0x0018: u16]));
+    GroupChoice c = select_group(&ours, &ch);
+    assert(c.group == 0x0018 && !c.retry);
+    // No share for a common group: a retry for the server's first.
+    overwrite(&mut ch.groups, Vec::from_slice(&[0x0017: u16, 0x0018, 0x001d]));
+    overwrite(&mut ch.share_groups, Vec::from_slice(&[0x0017: u16]));
+    GroupChoice d = select_group(&ours, &ch);
+    assert(d.group == 0x001d && d.retry);
+    // A post-quantum share later in the server's order than a classical one
+    // with a share: the server's order decides.
+    Vec<u16> classical_first = Vec::from_slice(&[0x001d: u16, 0x11ec]);
+    overwrite(&mut ch.groups, Vec::from_slice(&[0x11ec: u16, 0x001d]));
+    overwrite(&mut ch.share_groups, Vec::from_slice(&[0x11ec: u16, 0x001d]));
+    GroupChoice e = select_group(&classical_first, &ch);
+    assert(e.group == 0x001d && !e.retry);
+    // Nothing in common.
+    overwrite(&mut ch.groups, Vec::from_slice(&[0x001e: u16]));
+    overwrite(&mut ch.share_groups, Vec::from_slice(&[0x001e: u16]));
+    GroupChoice f = select_group(&ours, &ch);
+    assert(f.group == 0);
+}
+
+// ---- client authentication, the server's side -------------------------
+
+// Sends a CertificateRequest (RFC 8446 §4.3.2) when the configuration has
+// roots for client certificates: an empty context, this server's handshake
+// schemes, and the certificate schemes when they differ. Whether it did.
+fn server_request(
+    ref<Wire, exclusive> w,
+    ref<Handshake, exclusive> hs,
+    ref<TlsConfig, shared> config,
+) : Result<bool, Abort>
+{
+    if (Option::is_none(&config.client_roots))
+    {
+        return Ok(false);
+    }
+    Vec<u16> schemes = scheme_codes(&config.schemes);
+    Vec<u16> cert_schemes = scheme_codes(&config.certificates.schemes);
+    Vec<u8> ext = Vec::new();
+    push_extension(&mut ext, 0x000d, &code_list(&schemes));
+    if (!same_codes(&schemes, &cert_schemes))
+    {
+        push_extension(&mut ext, 0x0032, &code_list(&cert_schemes));
+    }
+    Vec<u8> msg = Vec::new();
+    Vec::push(&mut msg, 13);
+    push_u24(&mut msg, 3 + Vec::len(&ext));
+    Vec::push(&mut msg, 0);
+    Vec::push_be(&mut msg, narrow<u16>(Vec::len(&ext)));
+    Vec::extend_from(&mut msg, &ext);
+    send_handshake(w, hs, &msg)?;
+    Ok(true)
+}
+
+// Reads the client's Certificate and, when it holds one, its
+// CertificateVerify (RFC 8446 §4.4.2, §4.4.3). The chain is verified
+// against the configuration's client roots under its certificate policy,
+// for client authentication (no name is checked). A client that sends
+// none is refused with certificate_required when one is required.
+fn server_client_auth(
+    ref<Wire, exclusive> w,
+    ref<Handshake, exclusive> hs,
+    ref<TlsConfig, shared> config,
+) : Result<Vec<Certificate>, Abort>
+{
+    Vec<u8> cm = next_message(hs, w)?;
+    PeerChain theirs = certificate_list(&cm, false)?;
+    if (Vec::len(&theirs.context) != 0)
+    {
+        return Err(stop(47, ProtocolError));
+    }
+    if (Vec::len(&theirs.certs) == 0)
+    {
+        if (config.require_client_certificate)
+        {
+            return Err(stop(116, HandshakeFailed));
+        }
+        return Ok(Vec::new());
+    }
+    PeerChain { context: _, certs: chain, staple: unused } = theirs;
+    Vec<Certificate> sent = Vec::clone(&chain);
+    Certificate leaf = Vec::remove(&mut chain, 0);
+    DateTime now = DateTime::now();
+    Vec<u8> no_staple = Vec::new();
+    if (Some(roots) = &config.client_roots)
+    {
+        match (verify_chain_with(&leaf, &chain, roots, "", &now, &config.certificates, ClientAuth, &config.crls, &no_staple))
+        {
+            Ok(_)  : {},
+            Err(e) :
+            {
+                u8 alert = cert_alert(&e);
+                return Err(stop(alert, CertRejected(e)));
+            },
+        }
+    }
+    Vec<u16> schemes = scheme_codes(&config.schemes);
+    Vec<u8> th = transcript_hash(hs);
+    Vec<u8> cv = next_message(hs, w)?;
+    _ = certificate_verify_check(&cv, &leaf, &th, b"TLS 1.3, client CertificateVerify", &schemes)?;
+    Ok(sent)
+}
+// ---- end of the server's side ------------------------------------------
+
+// The server's handshake over `w`. Every refusal names the alert the
+// client is sent first (RFC 8446 §6.2).
+fn server_handshake(
+    ref<Wire, exclusive> w,
+    ref<PrivateKey, shared> key,
+    slice<Certificate, shared> chain,
+    ref<TlsConfig, shared> config,
+) : Result<Established, Abort>
+{
+    Vec<u16> groups = implemented_groups(&config.groups);
+    Vec<u16> suites = suite_codes(&config.suites);
+    Vec<u16> schemes = scheme_codes(&config.schemes);
+    Handshake hs = fresh_transcript(Sha2_256);
+    ClientHello ch = read_client_hello(&mut hs, w)?;
+    w.hello_seen = true;
+    // The suite and the signature scheme: this server's first that the
+    // client offers.
+    u16 suite = 0;
+    foreach (s in &suites)
+    {
+        if (suite == 0 && has_code(&ch.suites, *s))
+        {
+            suite = *s;
+        }
+    }
+    u16 scheme = match (pick_scheme(key, &schemes, &ch.schemes))
+    {
+        Some(c) : c,
+        None    : 0,
+    };
+    GroupChoice choice = select_group(&groups, &ch);
+    if (suite == 0 || scheme == 0 || choice.group == 0)
+    {
+        return Err(stop(40, HandshakeFailed));
+    }
+    hs.kind = suite_hash(suite);
+    HashKind kind = hs.kind;
+    u16 group = choice.group;
+    Vec<u8> session = Vec::clone(&ch.session);
+    if (choice.retry)
+    {
+        // A client that already answered a retry gets no second one.
+        if (ch.has_cookie)
+        {
+            return Err(stop(47, HandshakeFailed));
+        }
+        if (Vec::len(&hs.buffer) != 0)
+        {
+            return Err(stop(10, ProtocolError));
+        }
+        // RFC 8446 §4.1.4: the transcript restarts from
+        // message_hash(ClientHello1) ‖ HelloRetryRequest.
+        Vec<u8> ch_hash = hash(kind, &ch.raw);
+        array<u8, 4> head = [254, 0, 0, narrow<u8>(Vec::len(&ch_hash))];
+        Handshake restarted = fresh_transcript(kind);
+        transcript_add(&mut restarted, &head);
+        transcript_add(&mut restarted, &ch_hash);
+        Vec<u8> hrr_random = Result::unwrap_or(
+            from_hex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"),
+            Vec::new(),
+        );
+        Vec<u8> none = Vec::new();
+        Vec<u8> hrr = server_hello_bytes(&hrr_random, &session, suite, group, &none, true);
+        transcript_add(&mut restarted, &hrr);
+        overwrite(&mut hs, restarted);
+        send_hello(w, &hrr, 0x0303)?;
+        ClientHello second = read_client_hello(&mut hs, w)?;
+        // The second ClientHello: exactly the share asked for, the suite
+        // still offered, the same session.
+        if (Vec::len(&second.share_groups) != 1 || second.share_groups[0] != group || !has_code(&second.suites, suite) || !same_session(&second.session, &session))
+        {
+            return Err(stop(47, HandshakeFailed));
+        }
+        overwrite(&mut ch, second);
+    }
+    // Nothing may follow the ClientHello in the clear.
+    if (Vec::len(&hs.buffer) != 0)
+    {
+        return Err(stop(10, ProtocolError));
+    }
+    // This server's share and the shared secret; the client's share is
+    // checked there (its exact length, its point, its key).
+    Vec<u8> client_share = Vec::new();
+    for (usize i = 0; i < Vec::len(&ch.share_groups); i += 1)
+    {
+        if (ch.share_groups[i] == group)
+        {
+            overwrite(&mut client_share, Vec::clone(&ch.shares[i]));
+        }
+    }
+    Exchange exchange = server_exchange(group, &client_share)?;
+    array<u8, 32> random = [0; 32];
+    os_random_bytes(&mut random);
+    Vec<u8> sh = server_hello_bytes(&random, &session, suite, group, &exchange.share, false);
+    transcript_add(&mut hs, &sh);
+    send_hello(w, &sh, 0x0303)?;
+    array<u8, 6> ccs = [20, 0x03, 0x03, 0x00, 0x01, 0x01];
+    send_plain(w, &ccs)?;
+    // The key schedule (RFC 8446 §7.1).
+    Vec<u8> none = Vec::new();
+    Vec<u8> empty_hash = hash(kind, &none);
+    Vec<u8> zeros = Vec::filled(Vec::len(&empty_hash), 0: u8);
+    Vec<u8> early = hkdf_extract_with(kind, &none, &zeros);
+    Vec<u8> derived = derive_secret(kind, &early, "derived", &empty_hash);
+    SecretBytes handshake_secret = kept(hkdf_extract_with(kind, &derived, SecretBytes::as_slice(&exchange.secret)));
+    Vec<u8> th = transcript_hash(&hs);
+    SecretBytes c_hs = kept(derive_secret(kind, SecretBytes::as_slice(&handshake_secret), "c hs traffic", &th));
+    SecretBytes s_hs = kept(derive_secret(kind, SecretBytes::as_slice(&handshake_secret), "s hs traffic", &th));
+    // From here both directions are protected, alerts included.
+    overwrite(&mut w.send, Some(keys_from(SecretBytes::as_slice(&s_hs), suite)));
+    overwrite(&mut w.recv, Some(keys_from(SecretBytes::as_slice(&c_hs), suite)));
+    // EncryptedExtensions (none), a CertificateRequest when client
+    // certificates are wanted, Certificate, CertificateVerify, Finished.
+    array<u8, 6> ee = [8, 0, 0, 2, 0, 0];
+    send_handshake(w, &mut hs, &ee)?;
+    bool asked = server_request(w, &mut hs, config)?;
+    Vec<u8> staple = Vec::new();
+    if (ch.status_request)
+    {
+        if (Some(response) = &config.staple)
+        {
+            Vec::extend_from(&mut staple, response);
+        }
+    }
+    send_handshake(w, &mut hs, &certificate_message(&none, chain, &staple))?;
+    Vec<u8> th_cert = transcript_hash(&hs);
+    Vec<u8> cv = certificate_verify_message(key, scheme, b"TLS 1.3, server CertificateVerify", &th_cert)?;
+    send_handshake(w, &mut hs, &cv)?;
+    send_finished(w, &mut hs, kind, SecretBytes::as_slice(&s_hs))?;
+    Vec<u8> th_fin = transcript_hash(&hs);
+    SecretBytes derived2 = kept(derive_secret(kind, SecretBytes::as_slice(&handshake_secret), "derived", &empty_hash));
+    SecretBytes master = kept(hkdf_extract_with(kind, SecretBytes::as_slice(&derived2), &zeros));
+    SecretBytes c_ap = kept(derive_secret(kind, SecretBytes::as_slice(&master), "c ap traffic", &th_fin));
+    SecretBytes s_ap = kept(derive_secret(kind, SecretBytes::as_slice(&master), "s ap traffic", &th_fin));
+    // After its Finished a server writes under its application keys, an
+    // alert about the client's flight included (RFC 8446 §7.1; OpenSSL and
+    // Go do the same).
+    overwrite(&mut w.send, Some(keys_from(SecretBytes::as_slice(&s_ap), suite)));
+    // The client's flight, under its handshake keys: its certificate when
+    // one was asked for, then Finished.
+    Vec<Certificate> peer = Vec::new();
+    if (asked)
+    {
+        overwrite(&mut peer, server_client_auth(w, &mut hs, config)?);
+    }
+    read_finished(w, &mut hs, kind, SecretBytes::as_slice(&c_hs))?;
+    Ok(Established {
+        .send = keys_from(SecretBytes::as_slice(&s_ap), suite),
+        .recv = keys_from(SecretBytes::as_slice(&c_ap), suite),
+        .peer = peer,
+        .group = group,
+        .suite = suite,
+        .scheme = scheme,
+        .status_checked = false,
+    })
+}
+
+// Performs the TLS 1.3 handshake over an accepted `tcp` as the server
+// holding `key` and `chain` (the server's certificate first, then its
+// issuers up to, but not including, the root) under `config`. The
+// stream's own timeouts apply to every read and write.
+/// Performs the TLS 1.3 handshake as a server over the accepted `tcp`, and gives the stream.
+///
+/// `key` is the server's private key and `chain` its certificate first, then its issuers up to, but not
+/// including, the root; `config` says what is accepted (`TlsConfig::standard()` for general use). The
+/// suite, the group and the signature scheme are the first of the configuration's that the client
+/// offers; a HelloRetryRequest is sent only when the client's shares allow no connection, or to move
+/// from a classical share to a post-quantum group the client also supports. `Err(PolicyRefused)` for a
+/// configuration that permits nothing, and `Err(HandshakeFailed)` for an empty `chain`, a key none of
+/// the configuration's schemes fits, or a Certificate message that would exceed 262,144 bytes: all
+/// before anything is read. A client that does not speak TLS 1.3, or offers no suite, group or
+/// signature scheme in common, is sent an alert and the result is `Err(HandshakeFailed)`; so is one
+/// whose key share is not valid for its group (`illegal_parameter`). A malformed or oversized message
+/// is `Err(ProtocolError)` after the matching alert; the limits are those of `client`. The timeouts set
+/// on `tcp` apply to every read and write.
+export fn TlsStream::server(
+    TcpStream tcp,
+    ref<PrivateKey, shared> key,
+    slice<Certificate, shared> chain,
+    ref<TlsConfig, shared> config,
+) : Result<TlsStream, TlsError>
+{
+    server_over(tcp, key, chain, config, 0, 0)
+}
+
+/// As `TlsStream::server`, with the whole handshake bounded: it is done by `deadline_ns`, a time of the
+/// `monotonic_ns` clock, or it fails with `Err(TlsNetFailure(TimedOut))`.
+///
+/// `server` bounds each read and write by the stream's own timeouts, so a client that sends its
+/// ClientHello a byte at a time, each just inside the read timeout, can hold a handshake for as long as it
+/// likes; here each read and write waits only for what is left of the time. The stream's read and write
+/// timeouts are changed for that; when the handshake is over they are set to `timeout_ms` (0 waits for
+/// ever), the timeout the caller wants from then on. A deadline of 0 is one that has passed.
+/// `HttpServer` bounds each handshake so (`handshake_timeout_ms`).
+export fn TlsStream::server_until(
+    TcpStream tcp,
+    ref<PrivateKey, shared> key,
+    slice<Certificate, shared> chain,
+    ref<TlsConfig, shared> config,
+    u64 deadline_ns,
+    u64 timeout_ms,
+) : Result<TlsStream, TlsError>
+{
+    if (deadline_ns == 0)
+    {
+        // 0 means "no deadline" inside; a caller that passes it means "already over".
+        return Err(TlsNetFailure(TimedOut));
+    }
+    server_over(tcp, key, chain, config, deadline_ns, timeout_ms)
+}
+
+fn server_over(
+    TcpStream tcp,
+    ref<PrivateKey, shared> key,
+    slice<Certificate, shared> chain,
+    ref<TlsConfig, shared> config,
+    u64 deadline_ns,
+    u64 timeout_ms,
+) : Result<TlsStream, TlsError>
+{
+    if (!TlsConfig::usable(config, false))
+    {
+        return Err(PolicyRefused);
+    }
+    Vec<u16> schemes = scheme_codes(&config.schemes);
+    Vec<u8> staple = Vec::new();
+    if (Some(response) = &config.staple)
+    {
+        Vec::extend_from(&mut staple, response);
+    }
+    if (slice_len(chain) == 0 || Option::is_none(&pick_scheme(key, &schemes, &schemes)) || certificate_message_size(chain, &staple) > MAX_CERTIFICATE_MESSAGE || Vec::len(&staple) > MAX_STAPLE)
+    {
+        return Err(HandshakeFailed);
+    }
+    Wire w = Wire { .tcp = tcp, .send = None, .recv = None, .useless = 0, .hello_seen = false, .deadline_ns = deadline_ns };
+    match (server_handshake(&mut w, key, chain, config))
+    {
+        Ok(done) :
+        {
+            TlsStream s = stream_of(w, done);
+            if (deadline_ns != 0)
+            {
+                TcpStream::set_read_timeout_ms(&mut s.tcp, timeout_ms);
+                TcpStream::set_write_timeout_ms(&mut s.tcp, timeout_ms);
+            }
+            Ok(s)
+        },
+        Err(a)   :
+        {
+            send_alert(&mut w, a.alert);
+            Err(a.error)
+        },
+    }
+}
+
+fn same_session(ref<Vec<u8>, shared> a, ref<Vec<u8>, shared> b) : bool
+{
+    Vec::len(a) == Vec::len(b) && digest_eq(a, b)
+}
