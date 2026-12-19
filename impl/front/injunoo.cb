@@ -1,0 +1,3430 @@
+// Injunoo (stage 1, shadow): the analysis of the Injunoo form. Liveness is
+// a backward dataflow of "may still be used" over each body's points, one
+// bit per slot (decision 5); what each slot holds is a forward dataflow of
+// (slot, loan) pairs, kept only for live slots, with a "may" set (some
+// path) and a "must" set (every path that reaches the point through the
+// loan's borrow); at each access the one rule (decision 6) finds the loans
+// live there that the access conflicts with: certain (the same or nested
+// place, held on every path) refuses, any other leaves the body to the run.
+// What a call keeps is read from one summary per function (decision 8),
+// computed from the bodies to a fixed point. Nothing Injunoo says is acted
+// on: `shadow` writes its verdict beside the checker's, one line per body.
+
+import std;
+import ast;
+import items;
+import injunoo_form;
+
+struct Loan
+{
+    usize place;
+    bool excl;
+    usize point;
+    // An external loan: what parameter `param` holds on entry (`deep`: what
+    // its referent holds).
+    usize param;
+    bool deep;
+}
+
+struct Summary
+{
+    bool widest;
+    Vec<bool> ret_from;
+    // The result holds what parameter j's referent holds, not a loan of it.
+    Vec<bool> ret_thru;
+    Vec<Vec<bool>> store_thru;
+    // `store[i][j]`: what parameter `j` holds may be stored through
+    // parameter `i`.
+    Vec<Vec<bool>> store;
+}
+
+struct An
+{
+    usize np;
+    usize ns;
+    usize w;
+    Vec<Vec<usize>> uses;
+    Vec<Vec<usize>> defs;
+    Vec<u64> live_out;
+    Vec<u64> live_sure;
+    // Decision 67: liveness without the ends of closure holders (empty when
+    // the body has none): what an owner's destruction meets.
+    Vec<u64> live_real;
+    Vec<Vec<usize>> end_uses;
+    bool live_settled;
+    Vec<Loan> loans;
+    Vec<usize> loan_at;
+    Vec<usize> ext_loan;
+    Vec<usize> ext_deep;
+    Vec<usize> deref_slot;
+    // Per temporary made by one borrow: the loan it made, and the external
+    // loan it reborrows (`&mut *p`, p a parameter).
+    Vec<usize> own;
+    Vec<usize> own_ext;
+    // Per local: some point borrows a place rooted at it.
+    Vec<bool> borrowed;
+    // Per local: some loan's place is rooted at it and goes through a `*`
+    // (what an overwrite of the whole local lets go; for cost only).
+    Vec<bool> deref_loaned;
+    // Per point: its transfer may drop a pair (a slot that dies there, or
+    // a pair added to a slot dead after it); else no filter (cost only).
+    Vec<bool> need_filter;
+    // Per borrow point through a `*`: the place before the last `*`.
+    Vec<usize> reb;
+    Vec<Vec<u64>> may;
+    Vec<Vec<u64>> must;
+    Vec<bool> reached;
+    // The flow reached its fixed point (else the body is not decided).
+    bool settled;
+    // Decision 54: per point that reborrows `*p` whole as an argument of a
+    // call whose callee writes only some fields of it, those fields (else
+    // NONE in `argw_ok`).
+    Vec<bool> argw_ok;
+    Vec<Vec<String>> argw;
+    // The fields the callee reads or writes (an exclusive loan of another
+    // field meets it freely).
+    Vec<bool> arga_ok;
+    Vec<Vec<String>> arga;
+    // A `move` capture's copy the closure's body never writes through: a
+    // shared use of what it refers to (decision 61).
+    Vec<bool> ro_copy;
+}
+
+// Decision 54: per parameter, what a body may write of what it refers to:
+// all of it, or only these fields (by name).
+struct PWrites
+{
+    Vec<bool> whole;
+    Vec<Vec<u32>> fields;
+    // What it reads or writes.
+    Vec<bool> rwhole;
+    Vec<Vec<u32>> rfields;
+}
+
+// Decision 54's results for a body, kept until it is prepared.
+struct WOut
+{
+    bool set;
+    Vec<bool> argw_ok;
+    Vec<Vec<String>> argw;
+    Vec<bool> arga_ok;
+    Vec<Vec<String>> arga;
+    Vec<bool> ro_copy;
+}
+
+struct Verdict
+{
+    // 0 decided, 1 left, 2 refused, 3 not modelled, 4 a point check.
+    u32 kind;
+    String why;
+}
+
+// ---- places ----
+
+fn nfields(ref<Place, shared> p) : usize
+{
+    usize k = 0;
+    while (k < Vec::len(&p.proj) && p.proj[k].kind == PJ_FIELD)
+    {
+        k += 1;
+    }
+    k
+}
+
+// 0: unrelated; 1: the slot is within the place's field prefix (covered);
+// 2: the slot covers more than the prefix.
+fn slot_rel(ref<Vec<u64>, shared> path, ref<Place, shared> p, usize nf) : u32
+{
+    usize m = if (Vec::len(path) < nf) { Vec::len(path) } else { nf };
+    for (usize i = 0; i < m; i += 1)
+    {
+        if (path[i] != p.proj[i].a)
+        {
+            return 0;
+        }
+    }
+    if (Vec::len(path) >= nf) { 1 } else { 2 }
+}
+
+// The kind of the first projection after the field prefix (0: none).
+fn rest_kind(ref<Place, shared> p, usize nf) : u32
+{
+    if (nf < Vec::len(&p.proj)) { p.proj[nf].kind } else { 0 }
+}
+
+// The slots of place `pl`'s root that its field prefix reaches (any
+// relation), and the root's `*p` slot when the place goes through `*p`.
+fn place_slots(ref<IBody, shared> b, ref<An, shared> an, usize pl, ref<Vec<usize>, exclusive> out)
+{
+    ref<Place, shared> p = &b.places[pl];
+    ref<Local, shared> l = &b.locals[p.root];
+    usize nf = nfields(p);
+    for (usize s = l.slot0; s < l.slot0 + l.nslots; s += 1)
+    {
+        if (slot_rel(&b.slots[s].path, p, nf) != 0)
+        {
+            Vec::push(out, s);
+        }
+    }
+    if (nf == 0 && rest_kind(p, 0) == PJ_DEREF && an.deref_slot[p.root] != NONE)
+    {
+        Vec::push(out, an.deref_slot[p.root]);
+    }
+}
+
+fn all_slots(ref<IBody, shared> b, usize local, ref<Vec<usize>, exclusive> out)
+{
+    ref<Local, shared> l = &b.locals[local];
+    for (usize s = l.slot0; s < l.slot0 + l.nslots; s += 1)
+    {
+        Vec::push(out, s);
+    }
+}
+
+// The uses and kills of writing place `pl` (not weakly): a whole local or
+// field path kills the slots within it; a write through `*r` uses `r`.
+fn dst_effects(ref<IBody, shared> b, ref<An, shared> an, usize pl, bool weak, ref<Vec<usize>, exclusive> uses, ref<Vec<usize>, exclusive> defs)
+{
+    ref<Place, shared> p = &b.places[pl];
+    ref<Local, shared> l = &b.locals[p.root];
+    usize nf = nfields(p);
+    u32 rk = rest_kind(p, nf);
+    if (rk == 0)
+    {
+        if (!weak)
+        {
+            for (usize s = l.slot0; s < l.slot0 + l.nslots; s += 1)
+            {
+                if (slot_rel(&b.slots[s].path, p, nf) == 1)
+                {
+                    Vec::push(defs, s);
+                }
+            }
+        }
+        return;
+    }
+    // A write through a reference (anywhere after the field prefix, as
+    // `*held[0] = x`) reads the reference.
+    if (deref_beyond(p, nf))
+    {
+        place_slots(b, an, pl, uses);
+    }
+}
+
+// ---- liveness ----
+
+fn bit(ref<Vec<u64>, shared> v, usize base, usize i) : bool
+{
+    ((v[base + i / 64] >> narrow<u32>(i % 64)) & 1) == 1
+}
+
+fn set_bit(ref<Vec<u64>, exclusive> v, usize base, usize i)
+{
+    v[base + i / 64] = v[base + i / 64] | ((1: u64) << narrow<u32>(i % 64));
+}
+
+fn point_effects(ref<IBody, shared> b, ref<An, exclusive> an)
+{
+    for (usize k = 0; k < an.np; k += 1)
+    {
+        Vec<usize> u = Vec::new();
+        Vec<usize> d = Vec::new();
+        ref<Point, shared> p = &b.points[k];
+        u32 kind = p.kind;
+        if (kind == K_BORROW || kind == K_COPY || kind == K_MOVE || kind == K_READ)
+        {
+            if (p.src != NONE)
+            {
+                place_slots(b, &*an, p.src, &mut u);
+            }
+        }
+        if (kind == K_CALL)
+        {
+            for (usize i = 0; i < Vec::len(&p.args); i += 1)
+            {
+                if (p.args[i] != NONE)
+                {
+                    all_slots(b, b.places[p.args[i]].root, &mut u);
+                }
+            }
+        }
+        if (kind == K_BORROW || kind == K_COPY || kind == K_MOVE || kind == K_CALL || kind == K_WRITE)
+        {
+            if (p.dst != NONE)
+            {
+                dst_effects(b, &*an, p.dst, p.weak, &mut u, &mut d);
+            }
+        }
+        if (kind == K_END && p.dst != NONE)
+        {
+            usize r = b.places[p.dst].root;
+            all_slots(b, r, &mut d);
+            if (b.locals[r].drop_uses)
+            {
+                all_slots(b, r, &mut u);
+            }
+            else if (b.locals[r].end_holds)
+            {
+                all_slots(b, r, &mut u);
+                if (Vec::len(&an.end_uses) == 0)
+                {
+                    for (usize j = 0; j < an.np; j += 1)
+                    {
+                        Vec::push(&mut an.end_uses, Vec::new());
+                    }
+                }
+                all_slots(b, r, &mut an.end_uses[k]);
+            }
+        }
+        if (kind == K_EXIT)
+        {
+            if (b.ret != NONE)
+            {
+                all_slots(b, b.ret, &mut u);
+            }
+            for (usize i = 0; i < Vec::len(&b.param_deref); i += 1)
+            {
+                if (b.param_deref[i] != NONE)
+                {
+                    Vec::push(&mut u, b.param_deref[i]);
+                }
+            }
+        }
+        Vec::push(&mut an.uses, u);
+        Vec::push(&mut an.defs, d);
+    }
+}
+
+fn liveness(ref<IBody, shared> b, ref<An, exclusive> an)
+{
+    Vec<Vec<usize>> none = Vec::new();
+    Vec<u64> lo = Vec::new();
+    bool ok1 = live_pass(b, &*an, &an.uses, &none, &mut lo);
+    an.live_out = lo;
+    bool ok3 = true;
+    if (Vec::len(&an.end_uses) > 0)
+    {
+        Vec<Vec<usize>> real = Vec::new();
+        for (usize k = 0; k < an.np; k += 1)
+        {
+            Vec<usize> u = Vec::new();
+            foreach (x in &an.uses[k])
+            {
+                if (!Vec::contains(&an.end_uses[k], *x))
+                {
+                    Vec::push(&mut u, *x);
+                }
+            }
+            Vec::push(&mut real, u);
+        }
+        Vec<u64> lr = Vec::new();
+        ok3 = live_pass(b, &*an, &real, &none, &mut lr);
+        an.live_real = lr;
+    }
+    // Surely live: a use reached with no point on the way that may write
+    // the slot (an exclusive borrow of a place covering it lends it to
+    // whoever may overwrite it, as a callee does with `&mut c`).
+    Vec<Vec<usize>> pdefs = Vec::new();
+    for (usize k = 0; k < an.np; k += 1)
+    {
+        Vec<usize> d = Vec::new();
+        ref<Point, shared> p = &b.points[k];
+        if (p.kind == K_BORROW && p.excl && p.src != NONE)
+        {
+            place_slots(b, &*an, p.src, &mut d);
+        }
+        Vec::push(&mut pdefs, d);
+    }
+    Vec<u64> ls = Vec::new();
+    bool ok2 = live_pass(b, &*an, &an.uses, &pdefs, &mut ls);
+    an.live_sure = ls;
+    an.live_settled = ok1 && ok2 && ok3;
+}
+
+fn live_pass(ref<IBody, shared> b, ref<An, shared> an, ref<Vec<Vec<usize>>, shared> uses, ref<Vec<Vec<usize>>, shared> extra, ref<Vec<u64>, exclusive> out) : bool
+{
+    usize w = an.w;
+    Vec<u64> live_out = Vec::filled(an.np * w, 0);
+    Vec<u64> cur = Vec::filled(w, 0);
+    bool changed = true;
+    usize rounds = 0;
+    while (changed && rounds < 1000)
+    {
+        changed = false;
+        rounds += 1;
+        usize k = an.np;
+        while (k > 0)
+        {
+            k -= 1;
+            // live_out(k) = the union of live_in(succ).
+            for (usize x = 0; x < w; x += 1)
+            {
+                cur[x] = 0;
+            }
+            ref<Vec<usize>, shared> succ = &b.points[k].succ;
+            for (usize j = 0; j < Vec::len(succ); j += 1)
+            {
+                usize s = succ[j];
+                // live_in(s) = uses(s) | (live_out(s) & !defs(s)).
+                Vec<u64> li = Vec::filled(w, 0);
+                for (usize x = 0; x < w; x += 1)
+                {
+                    li[x] = live_out[s * w + x];
+                }
+                for (usize q = 0; q < Vec::len(&an.defs[s]); q += 1)
+                {
+                    usize sl = an.defs[s][q];
+                    li[sl / 64] = li[sl / 64] & ~((1: u64) << narrow<u32>(sl % 64));
+                }
+                if (s < Vec::len(extra))
+                {
+                    for (usize q = 0; q < Vec::len(&extra[s]); q += 1)
+                    {
+                        usize sl = extra[s][q];
+                        li[sl / 64] = li[sl / 64] & ~((1: u64) << narrow<u32>(sl % 64));
+                    }
+                }
+                for (usize q = 0; q < Vec::len(&uses[s]); q += 1)
+                {
+                    usize sl = uses[s][q];
+                    li[sl / 64] = li[sl / 64] | ((1: u64) << narrow<u32>(sl % 64));
+                }
+                for (usize x = 0; x < w; x += 1)
+                {
+                    cur[x] = cur[x] | li[x];
+                }
+            }
+            for (usize x = 0; x < w; x += 1)
+            {
+                if (live_out[k * w + x] != cur[x])
+                {
+                    live_out[k * w + x] = cur[x];
+                    changed = true;
+                }
+            }
+        }
+    }
+    *out = live_out;
+    !changed
+}
+
+fn live_after(ref<An, shared> an, usize k, usize s) : bool
+{
+    bit(&an.live_out, k * an.w, s)
+}
+
+// ---- pairs ----
+
+fn pair(usize s, usize l) : u64
+{
+    (widen<u64>(s) << 32) | widen<u64>(l)
+}
+
+fn pair_slot(u64 p) : usize
+{
+    narrow<usize>(p >> 32)
+}
+
+fn pair_loan(u64 p) : usize
+{
+    narrow<usize>(p & 4294967295)
+}
+
+fn norm(ref<Vec<u64>, exclusive> v)
+{
+    // A state comes out of a transfer as a sorted copy, filtered, with the
+    // new pairs last: only what follows the sorted prefix is sorted, then
+    // merged in.
+    usize n = Vec::len(v);
+    usize p = 1;
+    while (p < n && v[p - 1] <= v[p])
+    {
+        p += 1;
+    }
+    if (p < n)
+    {
+        Vec<u64> tail = Vec::split_off(v, p);
+        Vec::sort(&mut tail);
+        *v = union_sorted(&*v, &tail);
+    }
+    Vec::dedup(v);
+}
+
+// `v` with the pairs added at its end (at most `grown` of them) put in
+// order: what comes before them is sorted with no pair twice (a copy of a
+// normalised state, filtered in place).
+fn norm_added(ref<Vec<u64>, exclusive> v, usize grown)
+{
+    if (grown == 0)
+    {
+        return;
+    }
+    usize n = Vec::len(v);
+    usize p = if (n > grown) { n - grown } else { 0 };
+    if (p == 0)
+    {
+        norm(v);
+        return;
+    }
+    Vec<u64> tail = Vec::split_off(v, p);
+    Vec::sort(&mut tail);
+    Vec::dedup(&mut tail);
+    *v = union_sorted(&*v, &tail);
+}
+
+// The loans `st` has for any of `slots`.
+fn loans_in(ref<Vec<u64>, shared> st, ref<Vec<usize>, shared> slots, ref<Vec<usize>, exclusive> out)
+{
+    for (usize i = 0; i < Vec::len(st); i += 1)
+    {
+        usize s = pair_slot(st[i]);
+        if (Vec::contains(slots, s))
+        {
+            usize l = pair_loan(st[i]);
+            if (!Vec::contains(out, l))
+            {
+                Vec::push(out, l);
+            }
+        }
+    }
+}
+
+fn kill(ref<Vec<u64>, exclusive> st, ref<Vec<usize>, shared> slots)
+{
+    if (Vec::len(slots) == 0)
+    {
+        return;
+    }
+    usize j = 0;
+    for (usize i = 0; i < Vec::len(st); i += 1)
+    {
+        if (!Vec::contains(slots, pair_slot(st[i])))
+        {
+            st[j] = st[i];
+            j += 1;
+        }
+    }
+    Vec::truncate(st, j);
+}
+
+// Adds the pairs at the end of `st`; how many.
+fn add_all(ref<Vec<u64>, exclusive> st, ref<Vec<usize>, shared> slots, ref<Vec<usize>, shared> loans) : usize
+{
+    for (usize i = 0; i < Vec::len(slots); i += 1)
+    {
+        for (usize j = 0; j < Vec::len(loans); j += 1)
+        {
+            Vec::push(st, pair(slots[i], loans[j]));
+        }
+    }
+    Vec::len(slots) * Vec::len(loans)
+}
+
+// ---- the flow ----
+
+// Where storing a value through a holder of `loans` puts it: the slots of
+// what each loan borrowed (a parameter's referent for an external loan).
+fn store_targets(ref<IBody, shared> b, ref<An, shared> an, ref<Vec<u64>, shared> st, ref<Vec<usize>, shared> loans, ref<Vec<usize>, exclusive> out)
+{
+    targets_d(b, an, st, loans, out, 0);
+}
+
+fn targets_d(ref<IBody, shared> b, ref<An, shared> an, ref<Vec<u64>, shared> st, ref<Vec<usize>, shared> loans, ref<Vec<usize>, exclusive> out, usize depth)
+{
+    for (usize i = 0; i < Vec::len(loans); i += 1)
+    {
+        ref<Loan, shared> l = &an.loans[loans[i]];
+        if (l.param != NONE)
+        {
+            usize pl = b.params[l.param];
+            if (an.deref_slot[pl] != NONE && !Vec::contains(out, an.deref_slot[pl]))
+            {
+                Vec::push(out, an.deref_slot[pl]);
+            }
+            continue;
+        }
+        Vec<usize> ts = Vec::new();
+        referent_slots(b, an, st, l.place, &mut ts, depth);
+        for (usize j = 0; j < Vec::len(&ts); j += 1)
+        {
+            if (!Vec::contains(out, ts[j]))
+            {
+                Vec::push(out, ts[j]);
+            }
+        }
+    }
+}
+
+// The slots that hold what is stored in place `pl`: a local's own part,
+// its slots; a place behind a reference, the slots of what the reference
+// refers to (its loans' places, in state `st`), not the reference's own
+// slot (which holds loans of the referent, not its contents).
+fn referent_slots(ref<IBody, shared> b, ref<An, shared> an, ref<Vec<u64>, shared> st, usize pl, ref<Vec<usize>, exclusive> out, usize depth)
+{
+    ref<Place, shared> p = &b.places[pl];
+    usize nf = nfields(p);
+    if (!deref_beyond(p, nf) || depth > 3)
+    {
+        place_slots(b, an, pl, out);
+        return;
+    }
+    if (nf == 0 && rest_kind(p, 0) == PJ_DEREF && an.deref_slot[p.root] != NONE)
+    {
+        Vec::push(out, an.deref_slot[p.root]);
+    }
+    // The reference: the slots the field prefix reaches.
+    Vec<usize> rs = Vec::new();
+    ref<Local, shared> lo = &b.locals[p.root];
+    for (usize s = lo.slot0; s < lo.slot0 + lo.nslots; s += 1)
+    {
+        if (slot_rel(&b.slots[s].path, p, nf) != 0)
+        {
+            Vec::push(&mut rs, s);
+        }
+    }
+    Vec<usize> refl = Vec::new();
+    loans_in(st, &rs, &mut refl);
+    Vec<usize> found = Vec::new();
+    targets_d(b, an, st, &refl, &mut found, depth + 1);
+    if (Vec::len(&found) == 0 && Vec::len(out) == 0)
+    {
+        // Nothing seen behind the reference: as before, its own slots.
+        place_slots(b, an, pl, out);
+        return;
+    }
+    // A second reference behind the first: what it refers to as well.
+    usize nd = 0;
+    for (usize i = nf; i < Vec::len(&p.proj); i += 1)
+    {
+        if (p.proj[i].kind == PJ_DEREF)
+        {
+            nd += 1;
+        }
+    }
+    if (nd > 1)
+    {
+        Vec<usize> l2 = Vec::new();
+        loans_in(st, &found, &mut l2);
+        targets_d(b, an, st, &l2, &mut found, depth + 1);
+    }
+    for (usize j = 0; j < Vec::len(&found); j += 1)
+    {
+        if (!Vec::contains(out, found[j]))
+        {
+            Vec::push(out, found[j]);
+        }
+    }
+}
+
+// What the referents of a reference holding `loans` hold (a parameter's
+// entry contents kept as their loan), added to `out`; false when no
+// referent is seen (the caller keeps the reference's own loans).
+fn thru_loans(ref<IBody, shared> b, ref<An, shared> an, ref<Vec<u64>, shared> st, ref<Vec<usize>, shared> loans, ref<Vec<usize>, exclusive> out) : bool
+{
+    Vec<usize> targets = Vec::new();
+    store_targets(b, an, st, loans, &mut targets);
+    bool any = Vec::len(&targets) > 0;
+    for (usize i = 0; i < Vec::len(loans); i += 1)
+    {
+        ref<Loan, shared> l = &an.loans[loans[i]];
+        if (l.param != NONE && l.deep)
+        {
+            any = true;
+            if (!Vec::contains(out, loans[i]))
+            {
+                Vec::push(out, loans[i]);
+            }
+        }
+    }
+    if (!any)
+    {
+        return false;
+    }
+    loans_in(st, &targets, out);
+    true
+}
+
+// The loans of the value read out of place `pl` in state `st`.
+fn value_loans(ref<IBody, shared> b, ref<An, shared> an, ref<Vec<u64>, shared> st, usize pl, ref<Vec<usize>, exclusive> out)
+{
+    ref<Place, shared> p = &b.places[pl];
+    usize nf = nfields(p);
+    Vec<usize> ss = Vec::new();
+    place_slots(b, an, pl, &mut ss);
+    if (!deref_beyond(p, nf))
+    {
+        loans_in(st, &ss, out);
+        return;
+    }
+    // Read through a reference: what its referents hold.
+    Vec<usize> refl = Vec::new();
+    loans_in(st, &ss, &mut refl);
+    // Decision 57: through several references (`**h2`): the referents of
+    // the referents, one `*` at a time, while the body sees into them.
+    usize nd = 0;
+    for (usize i = nf; i < Vec::len(&p.proj); i += 1)
+    {
+        if (p.proj[i].kind == PJ_DEREF)
+        {
+            nd += 1;
+        }
+    }
+    for (usize level = 1; level < nd && level < 6; level += 1)
+    {
+        bool deep_param = false;
+        for (usize i = 0; i < Vec::len(&refl); i += 1)
+        {
+            if (an.loans[refl[i]].param != NONE)
+            {
+                deep_param = true;
+            }
+        }
+        Vec<usize> t1 = Vec::new();
+        store_targets(b, an, st, &refl, &mut t1);
+        if (deep_param || Vec::len(&t1) == 0)
+        {
+            break;
+        }
+        Vec<usize> next = Vec::new();
+        loans_in(st, &t1, &mut next);
+        if (Vec::len(&next) == 0)
+        {
+            break;
+        }
+        refl = next;
+    }
+    Vec<usize> targets = Vec::new();
+    for (usize i = 0; i < Vec::len(&refl); i += 1)
+    {
+        ref<Loan, shared> l = &an.loans[refl[i]];
+        if (l.param != NONE && l.deep)
+        {
+            // What a parameter's referent held on entry: kept as one loan.
+            if (!Vec::contains(out, refl[i]))
+            {
+                Vec::push(out, refl[i]);
+            }
+        }
+    }
+    store_targets(b, an, st, &refl, &mut targets);
+    loans_in(st, &targets, out);
+    if (Vec::len(&targets) == 0)
+    {
+        // A referent the body cannot see into: the value lives no longer
+        // than the reference's loans.
+        for (usize i = 0; i < Vec::len(&refl); i += 1)
+        {
+            if (!Vec::contains(out, refl[i]))
+            {
+                Vec::push(out, refl[i]);
+            }
+        }
+    }
+}
+
+// The value of `src` given to `dst`: slot by slot where both are a local's
+// field path, else every loan of the value to every slot `dst` reaches.
+fn assign(
+    ref<IBody, shared> b,
+    ref<An, shared> an,
+    ref<Vec<u64>, shared> st_in,
+    ref<Vec<u64>, exclusive> st,
+    bool must,
+    usize dst,
+    ref<Vec<usize>, shared> val,
+    usize src,
+    bool weak,
+) : usize
+{
+    // Returns how many pairs it added at the end of `st`.
+    if (dst == NONE)
+    {
+        return 0;
+    }
+    ref<Place, shared> dp = &b.places[dst];
+    ref<Local, shared> dl = &b.locals[dp.root];
+    usize nf = nfields(dp);
+    u32 rk = rest_kind(dp, nf);
+    if (deref_beyond(dp, nf))
+    {
+        if (must)
+        {
+            return 0;
+        }
+        // A store through a reference: into what it refers to.
+        Vec<usize> ss = Vec::new();
+        place_slots(b, an, dst, &mut ss);
+        Vec<usize> refl = Vec::new();
+        loans_in(st_in, &ss, &mut refl);
+        Vec<usize> targets = Vec::new();
+        store_targets(b, an, st_in, &refl, &mut targets);
+        return add_all(st, &targets, val);
+    }
+    Vec<usize> covered = Vec::new();
+    Vec<usize> wider = Vec::new();
+    for (usize s = dl.slot0; s < dl.slot0 + dl.nslots; s += 1)
+    {
+        u32 r = slot_rel(&b.slots[s].path, dp, nf);
+        if (r == 1 && rk == 0 && !weak)
+        {
+            Vec::push(&mut covered, s);
+        }
+        else if (r != 0)
+        {
+            Vec::push(&mut wider, s);
+        }
+    }
+    kill(st, &covered);
+    usize added = add_all(st, &wider, val);
+    if (Vec::len(&covered) == 0)
+    {
+        return added;
+    }
+    // Slot by slot from a field path of the source.
+    bool by_slot = src != NONE && rest_kind(&b.places[src], nfields(&b.places[src])) == 0;
+    if (!by_slot)
+    {
+        return added + add_all(st, &covered, val);
+    }
+    ref<Place, shared> sp = &b.places[src];
+    ref<Local, shared> sl = &b.locals[sp.root];
+    usize snf = nfields(sp);
+    for (usize i = 0; i < Vec::len(&covered); i += 1)
+    {
+        ref<Vec<u64>, shared> dpath = &b.slots[covered[i]].path;
+        // The source path: the source's fields, then the rest of the slot's.
+        Vec<u64> want = Vec::new();
+        for (usize k = 0; k < snf; k += 1)
+        {
+            Vec::push(&mut want, sp.proj[k].a);
+        }
+        for (usize k = nf; k < Vec::len(dpath); k += 1)
+        {
+            Vec::push(&mut want, dpath[k]);
+        }
+        Vec<usize> from = Vec::new();
+        for (usize s = sl.slot0; s < sl.slot0 + sl.nslots; s += 1)
+        {
+            ref<Vec<u64>, shared> spath = &b.slots[s].path;
+            usize m = if (Vec::len(spath) < Vec::len(&want)) { Vec::len(spath) } else { Vec::len(&want) };
+            bool same = true;
+            for (usize k = 0; k < m; k += 1)
+            {
+                if (spath[k] != want[k])
+                {
+                    same = false;
+                }
+            }
+            if (same)
+            {
+                Vec::push(&mut from, s);
+            }
+        }
+        Vec<usize> ls = Vec::new();
+        loans_in(st_in, &from, &mut ls);
+        Vec<usize> one = Vec::new();
+        Vec::push(&mut one, covered[i]);
+        added += add_all(st, &one, &ls);
+    }
+    added
+}
+
+// What a call keeps (decision 8): the callee's summary, else the widest row
+// its types allow.
+fn summary_for(ref<HashMap<String, Summary>, shared> sums, ref<CallInfo, shared> ci) : Option<ref<Summary, shared>> from sums
+{
+    if (ci.how != CALL_FN)
+    {
+        return None;
+    }
+    match (HashMap::get(sums, &ci.key))
+    {
+        Some(s) : return Some(s),
+        None    : {},
+    }
+    // An instance not checked on its own (inside a generic caller): the
+    // callee's generic body, its type parameters opaque as the caller's are.
+    if (StringView::len(&ci.gkey) > 0 && StringView::contains(&ci.key, "<") && key_targs_opaque(&ci.key))
+    {
+        return HashMap::get(sums, &ci.gkey);
+    }
+    None
+}
+
+// Whether a key's type arguments are all bare names (type parameters of a
+// generic caller: `Vec::push<K>`), not concrete types.
+fn key_targs_opaque(ref<String, shared> key) : bool
+{
+    match (StringView::find(key, "<"))
+    {
+        Some(k) :
+        {
+            StringView rest = &key[k + 1..$];
+            rest = match (StringView::strip_suffix(rest, ">"))
+            {
+                Some(r) : r,
+                None    : rest,
+            };
+            foreach (part in StringView::split(rest, ","))
+            {
+                StringView p = StringView::trim(part);
+                if (StringView::len(p) == 0 || StringView::len(p) > 2)
+                {
+                    return false;
+                }
+                foreach (ch in StringView::as_bytes(p))
+                {
+                    if (!(*ch >= b'A' && *ch <= b'Z') && !(*ch >= b'0' && *ch <= b'9'))
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        },
+        None    : false,
+    }
+}
+
+// What the result keeps of argument j: 0 nothing, 1 what its referent
+// holds (not the argument's own loan), 2 all it holds.
+fn row_ret(ref<CallInfo, shared> ci, Option<ref<Summary, shared>> s, usize j) : u32
+{
+    if (!ci.holds_args[j])
+    {
+        return 0;
+    }
+    u32 r = match (s)
+    {
+        Some(x) : if (x.widest || j >= Vec::len(&x.ret_from)) { 2 } else if (x.ret_from[j]) { 2 } else if (x.ret_thru[j]) { 1 } else { 0 },
+        None    : 2,
+    };
+    if (r == 2 && ci.ret_thru_ok && j < Vec::len(&ci.thru_args) && ci.thru_args[j])
+    {
+        r = 1;
+    }
+    r
+}
+
+// What may be stored through argument i of argument j: 0 nothing, 1 what
+// j refers to holds (not j's own loan), 2 all j holds.
+fn row_store(ref<CallInfo, shared> ci, Option<ref<Summary, shared>> s, usize i, usize j) : u32
+{
+    if (i == j || !ci.excl_args[i] || !ci.deep_args[i] || !ci.holds_args[j])
+    {
+        return 0;
+    }
+    if (i < Vec::len(&ci.opaque_param) && ci.opaque_param[i])
+    {
+        return 0;
+    }
+    u32 r = match (s)
+    {
+        Some(x) : if (x.widest || i >= Vec::len(&x.store) || j >= Vec::len(&x.store[i])) { 2 } else if (x.store[i][j]) { 2 } else if (x.store_thru[i][j]) { 1 } else { 0 },
+        None    : 2,
+    };
+    if (r == 2 && i < Vec::len(&ci.store_thru_ok) && ci.store_thru_ok[i] && j < Vec::len(&ci.thru_args) && ci.thru_args[j])
+    {
+        r = 1;
+    }
+    r
+}
+
+fn transfer(
+    ref<IBody, shared> b,
+    ref<An, shared> an,
+    ref<HashMap<String, Summary>, shared> sums,
+    usize k,
+    ref<Vec<u64>, shared> st_in,
+    bool must,
+) : Vec<u64>
+{
+    Vec<u64> st = clone(st_in);
+    // Pairs added at the end of `st` (what follows them is sorted).
+    usize grown = 0;
+    ref<Point, shared> p = &b.points[k];
+    u32 kind = p.kind;
+    if (kind == K_BORROW)
+    {
+        Vec<usize> val = Vec::new();
+        if (an.loan_at[k] != NONE)
+        {
+            Vec::push(&mut val, an.loan_at[k]);
+        }
+        // A reborrow also holds what the holder of the borrowed place holds;
+        // one through a shared reference, what that reference holds (the
+        // place before its last `*`).
+        usize pre = an.reb[k];
+        if (pre == NONE)
+        {
+            Vec<usize> ss = Vec::new();
+            place_slots(b, an, p.src, &mut ss);
+            loans_in(st_in, &ss, &mut val);
+        }
+        else if (!(must && deref_beyond(&b.places[pre], nfields(&b.places[pre]))))
+        {
+            value_loans(b, an, st_in, pre, &mut val);
+        }
+        grown += assign(b, an, st_in, &mut st, must, p.dst, &val, NONE, p.weak);
+    }
+    else if (kind == K_COPY || kind == K_MOVE)
+    {
+        Vec<usize> val = Vec::new();
+        ref<Place, shared> sp = &b.places[p.src];
+        bool through = deref_beyond(sp, nfields(sp));
+        if (!(must && through))
+        {
+            value_loans(b, an, st_in, p.src, &mut val);
+        }
+        grown += assign(b, an, st_in, &mut st, must, p.dst, &val, p.src, p.weak);
+        // A whole local moved out holds nothing (its end destroys nothing).
+        if (kind == K_MOVE && Vec::len(&sp.proj) == 0 && (p.dst == NONE || sp.root != b.places[p.dst].root))
+        {
+            Vec<usize> gone = Vec::new();
+            all_slots(b, sp.root, &mut gone);
+            kill(&mut st, &gone);
+        }
+    }
+    else if (kind == K_CALL)
+    {
+        ref<CallInfo, shared> ci = &b.calls[p.call];
+        Option<ref<Summary, shared>> s = summary_for(sums, ci);
+        usize n = Vec::len(&p.args);
+        Vec<Vec<usize>> argl = Vec::new();
+        for (usize i = 0; i < n; i += 1)
+        {
+            Vec<usize> l = Vec::new();
+            if (p.args[i] != NONE)
+            {
+                Vec<usize> ss = Vec::new();
+                all_slots(b, b.places[p.args[i]].root, &mut ss);
+                loans_in(st_in, &ss, &mut l);
+            }
+            Vec::push(&mut argl, l);
+        }
+        Vec<usize> val = Vec::new();
+        if (!must && ci.ret_holds)
+        {
+            for (usize j = 0; j < n && j < Vec::len(&ci.holds_args); j += 1)
+            {
+                u32 rr = row_ret(ci, s, j);
+                if (rr > 0)
+                {
+                    // Its own loans: those its borrow made.
+                    usize o1 = NONE;
+                    usize o2 = NONE;
+                    if (rr == 1 && Vec::len(&b.places[p.args[j]].proj) == 0)
+                    {
+                        o1 = an.own[b.places[p.args[j]].root];
+                        o2 = an.own_ext[b.places[p.args[j]].root];
+                    }
+                    if (rr == 1 && thru_loans(b, an, st_in, &argl[j], &mut val))
+                    {
+                        continue;
+                    }
+                    for (usize q = 0; q < Vec::len(&argl[j]); q += 1)
+                    {
+                        usize lq = argl[j][q];
+                        if (lq != o1 && lq != o2 && !Vec::contains(&val, lq))
+                        {
+                            Vec::push(&mut val, lq);
+                        }
+                    }
+                }
+            }
+        }
+        grown += assign(b, an, st_in, &mut st, must, p.dst, &val, NONE, false);
+        if (!must)
+        {
+            for (usize i = 0; i < n && i < Vec::len(&ci.excl_args); i += 1)
+            {
+                if (!ci.excl_args[i] || p.args[i] == NONE)
+                {
+                    continue;
+                }
+                bool direct = i < Vec::len(&ci.direct) && ci.direct[i];
+                Vec<usize> stored = Vec::new();
+                for (usize j = 0; j < n && j < Vec::len(&ci.holds_args); j += 1)
+                {
+                    u32 rs = row_store(ci, s, i, j);
+                    if (rs > 0)
+                    {
+                        usize o1 = NONE;
+                        usize o2 = NONE;
+                        if (rs == 1 && Vec::len(&b.places[p.args[j]].proj) == 0)
+                        {
+                            o1 = an.own[b.places[p.args[j]].root];
+                            o2 = an.own_ext[b.places[p.args[j]].root];
+                        }
+                        if (!(rs == 1 && thru_loans(b, an, st_in, &argl[j], &mut stored)))
+                        {
+                            for (usize q = 0; q < Vec::len(&argl[j]); q += 1)
+                            {
+                                if (argl[j][q] != o1 && argl[j][q] != o2)
+                                {
+                                    Vec::push(&mut stored, argl[j][q]);
+                                }
+                            }
+                        }
+                        // A borrowed capture: the closure may store a
+                        // reference to it too (the closure's own loans).
+                        if (j < Vec::len(&ci.direct) && ci.direct[j])
+                        {
+                            for (usize q = 0; q < Vec::len(&argl[n - 1]); q += 1)
+                            {
+                                Vec::push(&mut stored, argl[n - 1][q]);
+                            }
+                        }
+                    }
+                }
+                if (Vec::len(&stored) > 0)
+                {
+                    Vec<usize> targets = Vec::new();
+                    if (direct)
+                    {
+                        place_slots(b, an, p.args[i], &mut targets);
+                    }
+                    else
+                    {
+                        // A temporary that borrowed a local's own part
+                        // refers to that part alone; what else it holds is
+                        // what the part holds, not where a store goes.
+                        usize o = if (Vec::len(&b.places[p.args[i]].proj) == 0) { an.own[b.places[p.args[i]].root] } else { NONE };
+                        if (o != NONE && !deref_beyond(&b.places[an.loans[o].place], 0))
+                        {
+                            Vec<usize> one = Vec::new();
+                            Vec::push(&mut one, o);
+                            store_targets(b, an, st_in, &one, &mut targets);
+                        }
+                        else
+                        {
+                            store_targets(b, an, st_in, &argl[i], &mut targets);
+                        }
+                    }
+                    grown += add_all(&mut st, &targets, &stored);
+                }
+            }
+        }
+    }
+    else if (kind == K_WRITE)
+    {
+        Vec<usize> none = Vec::new();
+        grown += assign(b, an, st_in, &mut st, must, p.dst, &none, NONE, false);
+    }
+    else if (kind == K_END && p.dst != NONE)
+    {
+        Vec<usize> ss = Vec::new();
+        all_slots(b, b.places[p.dst].root, &mut ss);
+        kill(&mut st, &ss);
+    }
+    // A reference overwritten: loans of places through it are of what it
+    // referred to, no longer reached by its name (NLL's kill); their holders
+    // keep the loans inherited from it.
+    if (p.dst != NONE && !p.weak && kind != K_END && kind != K_READ && kind != K_NOP && kind != K_EXIT)
+    {
+        ref<Place, shared> dp = &b.places[p.dst];
+        // (Only a loan through a `*` rooted at the local can go.)
+        if (Vec::len(&dp.proj) == 0 && an.deref_loaned[dp.root])
+        {
+            usize j = 0;
+            for (usize i = 0; i < Vec::len(&st); i += 1)
+            {
+                ref<Loan, shared> l = &an.loans[pair_loan(st[i])];
+                if (l.place != NONE && b.places[l.place].root == dp.root && deref_beyond(&b.places[l.place], 0) && l.point != k)
+                {
+                    continue;
+                }
+                st[j] = st[i];
+                j += 1;
+            }
+            Vec::truncate(&mut st, j);
+        }
+    }
+    // Only what live slots hold is kept, and what a borrowed local holds
+    // (a live reference to it may still read it).
+    if (an.need_filter[k])
+    {
+        usize j = 0;
+        for (usize i = 0; i < Vec::len(&st); i += 1)
+        {
+            usize sl = pair_slot(st[i]);
+            if (live_after(an, k, sl) || an.borrowed[b.slots[sl].local])
+            {
+                st[j] = st[i];
+                j += 1;
+            }
+        }
+        Vec::truncate(&mut st, j);
+    }
+    norm_added(&mut st, grown);
+    st
+}
+
+fn intersect(ref<Vec<u64>, shared> a, ref<Vec<u64>, shared> b) : Vec<u64>
+{
+    Vec<u64> out = Vec::new();
+    usize i = 0;
+    usize j = 0;
+    while (i < Vec::len(a) && j < Vec::len(b))
+    {
+        if (a[i] == b[j])
+        {
+            Vec::push(&mut out, a[i]);
+            i += 1;
+            j += 1;
+        }
+        else if (a[i] < b[j])
+        {
+            i += 1;
+        }
+        else
+        {
+            j += 1;
+        }
+    }
+    out
+}
+
+fn union_sorted(ref<Vec<u64>, shared> a, ref<Vec<u64>, shared> b) : Vec<u64>
+{
+    Vec<u64> out = Vec::new();
+    usize i = 0;
+    usize j = 0;
+    while (i < Vec::len(a) || j < Vec::len(b))
+    {
+        if (j >= Vec::len(b) || (i < Vec::len(a) && a[i] < b[j]))
+        {
+            Vec::push(&mut out, a[i]);
+            i += 1;
+        }
+        else if (i >= Vec::len(a) || b[j] < a[i])
+        {
+            Vec::push(&mut out, b[j]);
+            j += 1;
+        }
+        else
+        {
+            Vec::push(&mut out, a[i]);
+            i += 1;
+            j += 1;
+        }
+    }
+    out
+}
+
+fn flow(ref<IBody, shared> b, ref<An, exclusive> an, ref<HashMap<String, Summary>, shared> sums)
+{
+    an.may = Vec::new();
+    an.must = Vec::new();
+    an.reached = Vec::filled(an.np, false);
+    for (usize k = 0; k < an.np; k += 1)
+    {
+        Vec::push(&mut an.may, Vec::new());
+        Vec::push(&mut an.must, Vec::new());
+    }
+    if (an.np == 0)
+    {
+        return;
+    }
+    // On entry each parameter holds its external loans.
+    Vec<u64> entry = Vec::new();
+    for (usize i = 0; i < Vec::len(&b.params); i += 1)
+    {
+        usize pl = b.params[i];
+        if (an.ext_loan[i] != NONE)
+        {
+            ref<Local, shared> l = &b.locals[pl];
+            for (usize s = l.slot0; s < l.slot0 + l.nslots; s += 1)
+            {
+                Vec::push(&mut entry, pair(s, an.ext_loan[i]));
+            }
+        }
+        if (an.ext_deep[i] != NONE)
+        {
+            Vec::push(&mut entry, pair(an.deref_slot[pl], an.ext_deep[i]));
+        }
+    }
+    norm(&mut entry);
+    an.may[0] = clone(&entry);
+    an.must[0] = entry;
+    an.reached[0] = true;
+    // A point is taken again only when its state changed since it was last
+    // taken (`dirty`): taken again unchanged, it gives its successors what
+    // it gave them, so the rounds and the fixed point are those of taking
+    // every reached point each round.
+    Vec<bool> dirty = Vec::filled(an.np, false);
+    dirty[0] = true;
+    bool changed = true;
+    usize rounds = 0;
+    while (changed && rounds < 200)
+    {
+        changed = false;
+        rounds += 1;
+        for (usize k = 0; k < an.np; k += 1)
+        {
+            if (!an.reached[k] || !dirty[k])
+            {
+                continue;
+            }
+            dirty[k] = false;
+            Vec<u64> om = transfer(b, &*an, sums, k, &an.may[k], false);
+            Vec<u64> ou = transfer(b, &*an, sums, k, &an.must[k], true);
+            ou = intersect(&ou, &om);
+            usize nsucc = Vec::len(&b.points[k].succ);
+            for (usize j = 0; j < nsucc; j += 1)
+            {
+                usize s = b.points[k].succ[j];
+                if (!an.reached[s])
+                {
+                    an.reached[s] = true;
+                    // (The last successor takes the states themselves.)
+                    if (j + 1 == nsucc)
+                    {
+                        an.may[s] = replace(&mut om, Vec::new());
+                        an.must[s] = replace(&mut ou, Vec::new());
+                    }
+                    else
+                    {
+                        an.may[s] = clone(&om);
+                        an.must[s] = clone(&ou);
+                    }
+                    changed = true;
+                    dirty[s] = true;
+                    continue;
+                }
+                Vec<u64> nm = union_sorted(&an.may[s], &om);
+                if (Vec::len(&nm) != Vec::len(&an.may[s]))
+                {
+                    an.may[s] = nm;
+                    changed = true;
+                    dirty[s] = true;
+                }
+                Vec<u64> nu = intersect(&an.must[s], &ou);
+                if (Vec::len(&nu) != Vec::len(&an.must[s]))
+                {
+                    an.must[s] = nu;
+                    changed = true;
+                    dirty[s] = true;
+                }
+            }
+        }
+    }
+    an.settled = !changed;
+}
+
+// ---- the rule ----
+
+const u32 REL_APART = 0;
+const u32 REL_SAME = 1;
+const u32 REL_PERHAPS = 2;
+
+fn index_rel(ref<IBody, shared> b, u64 x, u64 y, usize facts) : u32
+{
+    u64 kx = bound_kind(x);
+    u64 ky = bound_kind(y);
+    // Two names known different where the access is (both written once).
+    if (kx == BK_NAME && ky == BK_NAME && facts != NONE && bound_val(x) != bound_val(y))
+    {
+        usize a = narrow<usize>(bound_val(x));
+        usize c = narrow<usize>(bound_val(y));
+        if (b.locals[a].stable && b.locals[c].stable && !b.locals[a].looped && !b.locals[c].looped)
+        {
+            u64 lo = if (a < c) { widen<u64>(a) } else { widen<u64>(c) };
+            u64 hi = if (a < c) { widen<u64>(c) } else { widen<u64>(a) };
+            if (Vec::contains(&b.fact_sets[facts], (lo << 32) | hi))
+            {
+                return REL_APART;
+            }
+        }
+    }
+    if (kx == BK_LIT && ky == BK_LIT)
+    {
+        return if (bound_val(x) == bound_val(y)) { REL_SAME } else { REL_APART };
+    }
+    if (kx == BK_NAME && ky == BK_NAME && bound_val(x) == bound_val(y))
+    {
+        usize l = narrow<usize>(bound_val(x));
+        if (b.locals[l].stable && !b.locals[l].looped)
+        {
+            return REL_SAME;
+        }
+    }
+    REL_PERHAPS
+}
+
+fn elem_in_range(u64 k, u64 lo, u64 hi) : u32
+{
+    if (bound_kind(k) != BK_LIT)
+    {
+        return REL_PERHAPS;
+    }
+    u64 v = bound_val(k);
+    if (bound_kind(lo) == BK_LIT && v < bound_val(lo))
+    {
+        return REL_APART;
+    }
+    if (bound_kind(hi) == BK_LIT && v >= bound_val(hi))
+    {
+        return REL_APART;
+    }
+    if (bound_kind(lo) == BK_LIT && bound_kind(hi) == BK_LIT)
+    {
+        return REL_SAME;
+    }
+    REL_PERHAPS
+}
+
+fn ranges_rel(ref<IBody, shared> b, ref<Proj, shared> x, ref<Proj, shared> y) : u32
+{
+    bool lits = bound_kind(x.a) == BK_LIT && bound_kind(y.a) == BK_LIT;
+    if (bound_kind(x.b) == BK_LIT && bound_kind(y.a) == BK_LIT && bound_val(x.b) <= bound_val(y.a))
+    {
+        return REL_APART;
+    }
+    if (bound_kind(y.b) == BK_LIT && bound_kind(x.a) == BK_LIT && bound_val(y.b) <= bound_val(x.a))
+    {
+        return REL_APART;
+    }
+    if (lits && bound_kind(x.b) == BK_LIT && bound_kind(y.b) == BK_LIT)
+    {
+        return REL_SAME;
+    }
+    // Decision 58: one range ends where the other starts, at one stable
+    // name (`&mut s[0 .. mid]`, `&mut s[mid .. n]`).
+    if (bound_kind(x.b) == BK_NAME && x.b == y.a && index_rel(b, x.b, y.a, NONE) == REL_SAME)
+    {
+        return REL_APART;
+    }
+    if (bound_kind(y.b) == BK_NAME && y.b == x.a && index_rel(b, y.b, x.a, NONE) == REL_SAME)
+    {
+        return REL_APART;
+    }
+    if (x.a == y.a && x.b == y.b && index_rel(b, x.a, y.a, NONE) == REL_SAME && index_rel(b, x.b, y.b, NONE) == REL_SAME)
+    {
+        return REL_SAME;
+    }
+    REL_PERHAPS
+}
+
+// Decision 3: apart, the same or nested, or perhaps overlapping.
+fn relation(ref<IBody, shared> b, usize pa, usize pb, usize facts) : u32
+{
+    ref<Place, shared> x = &b.places[pa];
+    ref<Place, shared> y = &b.places[pb];
+    if (x.root != y.root)
+    {
+        return REL_APART;
+    }
+    bool perhaps = false;
+    usize n = if (Vec::len(&x.proj) < Vec::len(&y.proj)) { Vec::len(&x.proj) } else { Vec::len(&y.proj) };
+    for (usize i = 0; i < n; i += 1)
+    {
+        ref<Proj, shared> u = &x.proj[i];
+        ref<Proj, shared> v = &y.proj[i];
+        if (u.kind == PJ_FIELD && v.kind == PJ_FIELD)
+        {
+            if (u.a != v.a)
+            {
+                return REL_APART;
+            }
+            continue;
+        }
+        if (u.kind == PJ_PAYLOAD && v.kind == PJ_PAYLOAD)
+        {
+            if (u.a != v.a)
+            {
+                return REL_APART;
+            }
+            continue;
+        }
+        if (u.kind == PJ_DEREF && v.kind == PJ_DEREF)
+        {
+            continue;
+        }
+        if (u.kind == PJ_ELEM && v.kind == PJ_ELEM)
+        {
+            u32 r = index_rel(b, u.a, v.a, facts);
+            if (r == REL_APART)
+            {
+                return REL_APART;
+            }
+            if (r == REL_PERHAPS)
+            {
+                perhaps = true;
+            }
+            continue;
+        }
+        if (u.kind == PJ_RANGE && v.kind == PJ_RANGE)
+        {
+            u32 r = ranges_rel(b, u, v);
+            if (r == REL_APART)
+            {
+                return REL_APART;
+            }
+            if (r == REL_PERHAPS)
+            {
+                perhaps = true;
+            }
+            continue;
+        }
+        if (u.kind == PJ_ELEM && v.kind == PJ_RANGE)
+        {
+            u32 r = elem_in_range(u.a, v.a, v.b);
+            if (r == REL_APART)
+            {
+                return REL_APART;
+            }
+            return if (perhaps || r == REL_PERHAPS) { REL_PERHAPS } else { REL_SAME };
+        }
+        if (u.kind == PJ_RANGE && v.kind == PJ_ELEM)
+        {
+            u32 r = elem_in_range(v.a, u.a, u.b);
+            if (r == REL_APART)
+            {
+                return REL_APART;
+            }
+            return if (perhaps || r == REL_PERHAPS) { REL_PERHAPS } else { REL_SAME };
+        }
+        return REL_PERHAPS;
+    }
+    if (perhaps) { REL_PERHAPS } else { REL_SAME }
+}
+
+// Access kinds.
+const u32 A_READ = 1;
+const u32 A_WRITE = 2;
+const u32 A_MOVE = 3;
+const u32 A_END = 4;
+// An exclusive borrow: a write of every part, through references too.
+const u32 A_BORROW_X = 5;
+// A read of a value (a copy, not a borrow): as A_READ, but a value that
+// holds no reference gives no path to what is behind a `*` in it.
+const u32 A_VALUE = 6;
+// A shared borrow that only measures (decision 59): what it refers to is
+// not read.
+const u32 A_MEASURE = 7;
+
+// Whether a loan's place goes through a `*` past the first `n` projections:
+// ending, moving or overwriting the first `n` leaves what the reference
+// refers to alone (a shallow access).
+fn deref_beyond(ref<Place, shared> p, usize n) : bool
+{
+    for (usize i = n; i < Vec::len(&p.proj); i += 1)
+    {
+        if (p.proj[i].kind == PJ_DEREF)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn shared_deref_beyond(ref<Place, shared> p, usize n) : bool
+{
+    for (usize i = n; i < Vec::len(&p.proj); i += 1)
+    {
+        if (p.proj[i].kind == PJ_DEREF)
+        {
+            return p.proj[i].a == 1;
+        }
+    }
+    false
+}
+
+fn conflicts(bool excl, u32 a) : bool
+{
+    excl || a != A_READ
+}
+
+struct Found
+{
+    bool certain;
+    usize holder;
+    usize point;
+    usize loan;
+    u32 access;
+    usize place;
+}
+
+fn access_check(
+    ref<IBody, shared> b,
+    ref<An, shared> an,
+    usize k,
+    usize q,
+    u32 a,
+    ref<Vec<Found>, exclusive> out,
+)
+{
+    if (q == NONE)
+    {
+        return;
+    }
+    usize root = b.places[q].root;
+    bool plain_value = (a == A_VALUE && !b.locals[root].holds) || a == A_MEASURE;
+    if (a == A_VALUE || a == A_MEASURE)
+    {
+        a = A_READ;
+    }
+    ref<Vec<u64>, shared> may = &an.may[k];
+    for (usize i = 0; i < Vec::len(may); i += 1)
+    {
+        usize s = pair_slot(may[i]);
+        usize li = pair_loan(may[i]);
+        ref<Loan, shared> l = &an.loans[li];
+        if (l.param != NONE || l.point == k)
+        {
+            continue;
+        }
+        if (b.places[l.place].root != root)
+        {
+            continue;
+        }
+        if (b.slots[s].local == root)
+        {
+            continue;
+        }
+        // The holder is used after this point (what a point reads it reads
+        // before it writes its destination: `v = f(&v)`).
+        // An owner's end meets a closure holder only where the holder is
+        // used again, not at its own end (decision 67).
+        bool live = (if (a == A_END && Vec::len(&an.live_real) > 0) { bit(&an.live_real, k * an.w, s) } else { live_after(an, k, s) }) && !Vec::contains(&an.defs[k], s);
+        if (!live)
+        {
+            continue;
+        }
+        if (!conflicts(l.excl, a))
+        {
+            continue;
+        }
+        // Ending or overwriting a place is shallow; moving it is deep but
+        // for what a shared reference in it refers to.
+        if ((a == A_END || a == A_WRITE) && deref_beyond(&b.places[l.place], Vec::len(&b.places[q].proj)))
+        {
+            continue;
+        }
+        if (a == A_MOVE && shared_deref_beyond(&b.places[l.place], Vec::len(&b.places[q].proj)))
+        {
+            continue;
+        }
+        if (plain_value && deref_beyond(&b.places[l.place], Vec::len(&b.places[q].proj)))
+        {
+            continue;
+        }
+        // `[Swap-Places]`: swap's two borrows meet each other freely.
+        if (l.point != NONE && b.points[k].partner == l.point)
+        {
+            continue;
+        }
+        // Decision 54: `*p` lent whole to a callee that writes only some of
+        // its fields meets a shared loan of another field freely.
+        if (a == A_BORROW_X && !l.excl && an.argw_ok[k] && field_unwritten(b, &b.places[q], &b.places[l.place], &an.argw[k]))
+        {
+            continue;
+        }
+        // An exclusive loan of a field it neither reads nor writes.
+        if (a == A_BORROW_X && l.excl && an.arga_ok[k] && field_unwritten(b, &b.places[q], &b.places[l.place], &an.arga[k]))
+        {
+            continue;
+        }
+        u32 r = relation(b, l.place, q, b.points[k].facts);
+        if (r == REL_APART)
+        {
+            continue;
+        }
+        // Certain: the same place, held on every path, the holder surely
+        // used again, and the loan not behind a `*` past the accessed place
+        // (a deep access may not reach through it).
+        bool certain = r == REL_SAME && sorted_has(&an.must[k], may[i]) && bit(&an.live_sure, k * an.w, s) && !deref_beyond(&b.places[l.place], Vec::len(&b.places[q].proj)) && !(a == A_END && Vec::len(&an.live_real) > 0);
+        // An earlier argument's reference met while a later argument is
+        // evaluated: what it reaches may be moved, the run's (D-0284).
+        if (certain && b.points[k].nested && l.point != NONE && b.points[l.point].argform)
+        {
+            certain = false;
+        }
+        Vec::push(out, Found { .certain = certain, .holder = b.slots[s].local, .point = k, .loan = li, .access = a, .place = q });
+    }
+}
+
+// Whether the loan's place is a field of the reborrowed `*p` (`q`) that is
+// not among `fields`.
+fn field_unwritten(ref<IBody, shared> b, ref<Place, shared> q, ref<Place, shared> lp, ref<Vec<String>, shared> fields) : bool
+{
+    usize n = Vec::len(&q.proj);
+    if (lp.root != q.root || Vec::len(&lp.proj) <= n)
+    {
+        return false;
+    }
+    for (usize i = 0; i < n; i += 1)
+    {
+        if (lp.proj[i].kind != q.proj[i].kind || lp.proj[i].a != q.proj[i].a || lp.proj[i].b != q.proj[i].b)
+        {
+            return false;
+        }
+    }
+    ref<Proj, shared> f = &lp.proj[n];
+    if (f.kind != PJ_FIELD || widen<usize>(f.a) >= Vec::len(&b.syms))
+    {
+        return false;
+    }
+    !Vec::contains(fields, &b.syms[widen<usize>(f.a)])
+}
+
+// ---- decision 54: what bodies write and read through their parameters ----
+
+// Field names as numbers, across bodies.
+struct Names
+{
+    HashMap<String, u32> ids;
+    Vec<String> names;
+}
+
+fn name_id(ref<Names, exclusive> nm, ref<String, shared> s) : u32
+{
+    match (HashMap::get(&nm.ids, s))
+    {
+        Some(x) : return *x,
+        None    : {},
+    }
+    u32 x = narrow<u32>(Vec::len(&nm.names));
+    HashMap::insert(&mut nm.ids, String::clone(s), x);
+    Vec::push(&mut nm.names, String::clone(s));
+    x
+}
+
+fn pwrites_new(usize n, bool whole) : PWrites
+{
+    PWrites w = PWrites { .whole = Vec::filled(n, whole), .fields = Vec::new(), .rwhole = Vec::filled(n, whole), .rfields = Vec::new() };
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut w.fields, Vec::new());
+        Vec::push(&mut w.rfields, Vec::new());
+    }
+    w
+}
+
+// Per local: the call point and argument index it is passed as (NONE).
+fn arg_slots(ref<IBody, shared> b) : Vec<u64>
+{
+    Vec<u64> out = Vec::filled(Vec::len(&b.locals), 0xFFFFFFFFFFFFFFFF);
+    for (usize k = 0; k < Vec::len(&b.points); k += 1)
+    {
+        ref<Point, shared> p = &b.points[k];
+        if (p.kind != K_CALL)
+        {
+            continue;
+        }
+        for (usize a = 0; a < Vec::len(&p.args); a += 1)
+        {
+            if (p.args[a] != NONE && Vec::len(&b.places[p.args[a]].proj) == 0)
+            {
+                usize r = b.places[p.args[a]].root;
+                if (b.locals[r].temp)
+                {
+                    out[r] = (widen<u64>(k) << 16) | widen<u64>(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+// The body a call runs, by index (NONE): its key, or for an instance not
+// checked on its own the generic body (as `summary_for`).
+fn callee_index(ref<HashMap<String, usize>, shared> index, ref<CallInfo, shared> ci) : usize
+{
+    if (ci.how != CALL_FN)
+    {
+        return NONE;
+    }
+    match (HashMap::get(index, &ci.key))
+    {
+        Some(j) : return *j,
+        None    : {},
+    }
+    if (StringView::len(&ci.gkey) > 0 && StringView::contains(&ci.key, "<") && key_targs_opaque(&ci.key))
+    {
+        match (HashMap::get(index, &ci.gkey))
+        {
+            Some(j) : return *j,
+            None    : {},
+        }
+    }
+    NONE
+}
+
+fn add_id(ref<Vec<u32>, exclusive> v, u32 x)
+{
+    if (!Vec::contains(v, x))
+    {
+        Vec::push(v, x);
+    }
+}
+
+// An access of place `q` (a write, else a read): of parameter `i`'s
+// referent when `q` is reached through it.
+fn note_access(ref<IBody, shared> b, ref<Vec<usize>, shared> pidx, usize q, bool write, ref<PWrites, exclusive> w, ref<Names, exclusive> nm)
+{
+    if (q == NONE)
+    {
+        return;
+    }
+    ref<Place, shared> pl = &b.places[q];
+    usize i = pidx[pl.root];
+    if (i == NONE || Vec::len(&pl.proj) == 0)
+    {
+        return;
+    }
+    if (pl.proj[0].kind != PJ_DEREF || Vec::len(&pl.proj) < 2 || pl.proj[1].kind != PJ_FIELD || widen<usize>(pl.proj[1].a) >= Vec::len(&b.syms))
+    {
+        whole_access(w, i, write);
+        return;
+    }
+    u32 f = name_id(nm, &b.syms[widen<usize>(pl.proj[1].a)]);
+    if (write)
+    {
+        add_id(&mut w.fields[i], f);
+    }
+    add_id(&mut w.rfields[i], f);
+}
+
+fn whole_access(ref<PWrites, exclusive> w, usize i, bool write)
+{
+    if (write)
+    {
+        w.whole[i] = true;
+    }
+    w.rwhole[i] = true;
+}
+
+// Argument `a` of the call body `callee` makes: parameter `param`'s
+// referent given whole to it.
+struct WDep
+{
+    usize param;
+    usize callee;
+    usize arg;
+}
+
+// What body `b` writes and reads through its parameters by itself, and the
+// callees' accesses it takes on (`deps`, merged in the fixed point).
+fn body_base(
+    ref<IBody, shared> b,
+    ref<Vec<IBody>, shared> bodies,
+    ref<HashMap<String, usize>, shared> index,
+    ref<Vec<u64>, shared> argat,
+    ref<Names, exclusive> nm,
+    ref<Vec<WDep>, exclusive> deps,
+) : PWrites
+{
+    usize n = Vec::len(&b.params);
+    PWrites w = pwrites_new(n, false);
+    Vec<usize> pidx = Vec::filled(Vec::len(&b.locals), NONE);
+    for (usize i = 0; i < n; i += 1)
+    {
+        pidx[b.params[i]] = i;
+    }
+    for (usize k = 0; k < Vec::len(&b.points); k += 1)
+    {
+        ref<Point, shared> p = &b.points[k];
+        u32 kind = p.kind;
+        if (kind == K_WRITE || kind == K_CALL || kind == K_COPY || kind == K_MOVE || kind == K_BORROW)
+        {
+            note_access(b, &pidx, p.dst, true, &mut w, nm);
+        }
+        if (kind == K_CALL)
+        {
+            // A parameter itself passed: the callee does what it may.
+            for (usize a = 0; a < Vec::len(&p.args); a += 1)
+            {
+                if (p.args[a] != NONE && Vec::len(&b.places[p.args[a]].proj) == 0 && pidx[b.places[p.args[a]].root] != NONE)
+                {
+                    usize i = pidx[b.places[p.args[a]].root];
+                    whole_access(&mut w, i, !b.locals[b.params[i]].is_ref || b.locals[b.params[i]].excl);
+                }
+            }
+        }
+        if ((kind != K_BORROW && kind != K_COPY && kind != K_MOVE && kind != K_READ) || p.src == NONE)
+        {
+            continue;
+        }
+        ref<Place, shared> sp = &b.places[p.src];
+        usize i = pidx[sp.root];
+        if (i == NONE)
+        {
+            continue;
+        }
+        if (!b.locals[b.params[i]].is_ref)
+        {
+            // A value parameter (a `move` closure's capture): a read, or
+            // what it holds given on, written for all we know.
+            whole_access(&mut w, i, kind != K_READ && !(kind == K_BORROW && !p.excl));
+            continue;
+        }
+        bool excl_use = (kind == K_BORROW && p.excl) || kind == K_MOVE;
+        if (Vec::len(&sp.proj) == 0 && (kind == K_BORROW || kind == K_READ))
+        {
+            // `&p`, `&mut p`: the reference itself.
+            whole_access(&mut w, i, kind == K_BORROW && p.excl && b.locals[b.params[i]].excl);
+            continue;
+        }
+        // `*p` (or the reference `p`) given whole to a call: the callee's
+        // accesses; else what the place reaches.
+        bool via_ref = ((kind == K_COPY || kind == K_MOVE) && Vec::len(&sp.proj) == 0) || (kind == K_BORROW && Vec::len(&sp.proj) == 1 && sp.proj[0].kind == PJ_DEREF);
+        bool done = false;
+        if (via_ref && p.dst != NONE && Vec::len(&b.places[p.dst].proj) == 0)
+        {
+            u64 at = argat[b.places[p.dst].root];
+            if (at != 0xFFFFFFFFFFFFFFFF)
+            {
+                usize ck = narrow<usize>(at >> 16);
+                usize a = narrow<usize>(at & 0xFFFF);
+                usize j = callee_index(index, &b.calls[b.points[ck].call]);
+                if (j != NONE && a < Vec::len(&bodies[j].params))
+                {
+                    Vec::push(deps, WDep { .param = i, .callee = j, .arg = a });
+                    done = true;
+                }
+            }
+        }
+        if (!done)
+        {
+            if (Vec::len(&sp.proj) == 0)
+            {
+                // The reference copied elsewhere: all it reaches, in its mode.
+                whole_access(&mut w, i, b.locals[b.params[i]].excl);
+            }
+            else
+            {
+                note_access(b, &pidx, p.src, excl_use, &mut w, nm);
+            }
+        }
+    }
+    w
+}
+
+fn merge_arg(ref<PWrites, exclusive> w, usize i, ref<PWrites, shared> cw, usize a)
+{
+    w.whole[i] = w.whole[i] || cw.whole[a];
+    w.rwhole[i] = w.rwhole[i] || cw.rwhole[a];
+    foreach (f in &cw.fields[a])
+    {
+        add_id(&mut w.fields[i], *f);
+        add_id(&mut w.rfields[i], *f);
+    }
+    foreach (f in &cw.rfields[a])
+    {
+        add_id(&mut w.rfields[i], *f);
+    }
+}
+
+// Sets only grow: equal sizes are equal sets.
+fn same_pwrites(ref<PWrites, shared> a, ref<PWrites, shared> b) : bool
+{
+    if (Vec::len(&a.whole) != Vec::len(&b.whole))
+    {
+        return false;
+    }
+    for (usize i = 0; i < Vec::len(&a.whole); i += 1)
+    {
+        if (a.whole[i] != b.whole[i] || a.rwhole[i] != b.rwhole[i] || Vec::len(&a.fields[i]) != Vec::len(&b.fields[i]) || Vec::len(&a.rfields[i]) != Vec::len(&b.rfields[i]))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn names_of(ref<Names, shared> nm, ref<Vec<u32>, shared> ids) : Vec<String>
+{
+    Vec<String> out = Vec::new();
+    foreach (x in ids)
+    {
+        Vec::push(&mut out, String::clone(&nm.names[widen<usize>(*x)]));
+    }
+    out
+}
+
+// The access summaries to a fixed point (sets only grow), then per body the
+// argument reborrows they free (`An::argw`, `An::arga`, `An::ro_copy`).
+// Each body's own accesses are found once; a round merges its callees'.
+fn write_summaries(ref<Vec<IBody>, shared> bodies, ref<HashMap<String, usize>, shared> index) : Vec<WOut>
+{
+    usize n = Vec::len(bodies);
+    Vec<WOut> wo = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut wo, WOut { .set = false, .argw_ok = Vec::new(), .argw = Vec::new(), .arga_ok = Vec::new(), .arga = Vec::new(), .ro_copy = Vec::new() });
+    }
+    Names nm = Names { .ids = HashMap::new(), .names = Vec::new() };
+    Vec<Vec<u64>> argat = Vec::new();
+    Vec<PWrites> base = Vec::new();
+    Vec<Vec<WDep>> deps = Vec::new();
+    Vec<PWrites> ws = Vec::new();
+    Vec<Vec<usize>> users = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut users, Vec::new());
+    }
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut argat, arg_slots(&bodies[i]));
+        Vec<WDep> d = Vec::new();
+        if (accesses_modelled(&bodies[i]))
+        {
+            PWrites w = body_base(&bodies[i], bodies, index, &argat[i], &mut nm, &mut d);
+            Vec::push(&mut ws, clone(&w));
+            Vec::push(&mut base, w);
+            foreach (x in &d)
+            {
+                if (!Vec::contains(&users[x.callee], i))
+                {
+                    Vec::push(&mut users[x.callee], i);
+                }
+            }
+        }
+        else
+        {
+            Vec::push(&mut ws, pwrites_new(Vec::len(&bodies[i].params), true));
+            Vec::push(&mut base, pwrites_new(0, false));
+        }
+        Vec::push(&mut deps, d);
+    }
+    Vec<bool> queued = Vec::filled(n, false);
+    Vec<usize> todo = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        if (Vec::len(&deps[i]) > 0)
+        {
+            Vec::push(&mut todo, i);
+            queued[i] = true;
+        }
+    }
+    usize runs = 0;
+    while (Vec::len(&todo) > 0 && runs < 40 * n + 100)
+    {
+        usize i = Option::expect(Vec::pop(&mut todo), "a body");
+        queued[i] = false;
+        runs += 1;
+        PWrites w = clone(&ws[i]);
+        foreach (x in &deps[i])
+        {
+            merge_arg(&mut w, x.param, &ws[x.callee], x.arg);
+        }
+        if (!same_pwrites(&ws[i], &w))
+        {
+            ws[i] = w;
+            foreach (u in &users[i])
+            {
+                if (!queued[*u])
+                {
+                    queued[*u] = true;
+                    Vec::push(&mut todo, *u);
+                }
+            }
+        }
+    }
+    if (Vec::len(&todo) > 0)
+    {
+        // Not settled: no argument is freed.
+        return wo;
+    }
+    for (usize i = 0; i < n; i += 1)
+    {
+        ref<IBody, shared> b = &bodies[i];
+        usize np = Vec::len(&b.points);
+        wo[i].set = true;
+        wo[i].argw_ok = Vec::filled(np, false);
+        wo[i].arga_ok = Vec::filled(np, false);
+        wo[i].ro_copy = Vec::filled(np, false);
+        for (usize k = 0; k < np; k += 1)
+        {
+            Vec::push(&mut wo[i].argw, Vec::new());
+            Vec::push(&mut wo[i].arga, Vec::new());
+        }
+        for (usize k = 0; k < np; k += 1)
+        {
+            ref<Point, shared> p = &b.points[k];
+            if (p.kind == K_COPY && p.cap != 0xFFFFFFFFFFFFFFFF)
+            {
+                usize j = callee_index(index, &b.calls[narrow<usize>(p.cap >> 16)]);
+                usize a = narrow<usize>(p.cap & 0xFFFF);
+                if (j != NONE)
+                {
+                    wo[i].ro_copy[k] = a < Vec::len(&ws[j].whole) && !ws[j].whole[a] && Vec::len(&ws[j].fields[a]) == 0;
+                }
+                continue;
+            }
+            if (p.kind != K_BORROW || !p.excl || p.src == NONE || p.dst == NONE || Vec::len(&b.places[p.dst].proj) > 0)
+            {
+                continue;
+            }
+            ref<Place, shared> sp = &b.places[p.src];
+            if (Vec::len(&sp.proj) != 1 || sp.proj[0].kind != PJ_DEREF)
+            {
+                continue;
+            }
+            u64 at = argat[i][b.places[p.dst].root];
+            if (at == 0xFFFFFFFFFFFFFFFF)
+            {
+                continue;
+            }
+            usize ck = narrow<usize>(at >> 16);
+            usize a = narrow<usize>(at & 0xFFFF);
+            usize j = callee_index(index, &b.calls[b.points[ck].call]);
+            if (j != NONE && a < Vec::len(&ws[j].whole) && !ws[j].whole[a])
+            {
+                wo[i].argw_ok[k] = true;
+                wo[i].argw[k] = names_of(&nm, &ws[j].fields[a]);
+                wo[i].arga_ok[k] = !ws[j].rwhole[a];
+                wo[i].arga[k] = names_of(&nm, &ws[j].rfields[a]);
+            }
+        }
+    }
+    wo
+}
+
+// A body's analysis before it is prepared (decision 65).
+fn an_shell() : An
+{
+    An {
+        .np = 0,
+        .ns = 0,
+        .w = 0,
+        .uses = Vec::new(),
+        .defs = Vec::new(),
+        .live_out = Vec::new(),
+        .live_sure = Vec::new(),
+        .live_real = Vec::new(),
+        .end_uses = Vec::new(),
+        .live_settled = false,
+        .loans = Vec::new(),
+        .loan_at = Vec::new(),
+        .ext_loan = Vec::new(),
+        .ext_deep = Vec::new(),
+        .deref_slot = Vec::new(),
+        .own = Vec::new(),
+        .own_ext = Vec::new(),
+        .borrowed = Vec::new(),
+        .deref_loaned = Vec::new(),
+        .need_filter = Vec::new(),
+        .reb = Vec::new(),
+        .may = Vec::new(),
+        .must = Vec::new(),
+        .reached = Vec::new(),
+        .settled = false,
+        .argw_ok = Vec::new(),
+        .argw = Vec::new(),
+        .arga_ok = Vec::new(),
+        .arga = Vec::new(),
+        .ro_copy = Vec::new(),
+    }
+}
+
+// The strongly connected components of graph `g` (edges to callees), each
+// after every component it reaches (Tarjan, without recursion).
+fn components(ref<Vec<Vec<usize>>, shared> g) : Vec<Vec<usize>>
+{
+    usize n = Vec::len(g);
+    Vec<usize> idx = Vec::filled(n, NONE);
+    Vec<usize> low = Vec::filled(n, 0);
+    Vec<bool> on = Vec::filled(n, false);
+    Vec<usize> st = Vec::new();
+    Vec<u64> work = Vec::new();
+    Vec<Vec<usize>> out = Vec::new();
+    usize next = 0;
+    for (usize r = 0; r < n; r += 1)
+    {
+        if (idx[r] != NONE)
+        {
+            continue;
+        }
+        idx[r] = next;
+        low[r] = next;
+        next += 1;
+        Vec::push(&mut st, r);
+        on[r] = true;
+        Vec::push(&mut work, pair(r, 0));
+        while (Vec::len(&work) > 0)
+        {
+            usize top = Vec::len(&work) - 1;
+            usize v = pair_slot(work[top]);
+            usize e = pair_loan(work[top]);
+            if (e < Vec::len(&g[v]))
+            {
+                work[top] = pair(v, e + 1);
+                usize w = g[v][e];
+                if (idx[w] == NONE)
+                {
+                    idx[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    Vec::push(&mut st, w);
+                    on[w] = true;
+                    Vec::push(&mut work, pair(w, 0));
+                }
+                else if (on[w] && idx[w] < low[v])
+                {
+                    low[v] = idx[w];
+                }
+                continue;
+            }
+            _ = Vec::pop(&mut work);
+            if (Vec::len(&work) > 0)
+            {
+                usize u = pair_slot(work[Vec::len(&work) - 1]);
+                if (low[v] < low[u])
+                {
+                    low[u] = low[v];
+                }
+            }
+            if (low[v] == idx[v])
+            {
+                Vec<usize> comp = Vec::new();
+                while (true)
+                {
+                    usize x = Option::expect(Vec::pop(&mut st), "a node");
+                    on[x] = false;
+                    Vec::push(&mut comp, x);
+                    if (x == v)
+                    {
+                        break;
+                    }
+                }
+                Vec::push(&mut out, comp);
+            }
+        }
+    }
+    out
+}
+
+fn free_an(ref<An, exclusive> an)
+{
+    an.may = Vec::new();
+    an.must = Vec::new();
+    an.uses = Vec::new();
+    an.defs = Vec::new();
+    an.live_out = Vec::new();
+    an.live_sure = Vec::new();
+    an.live_real = Vec::new();
+    an.end_uses = Vec::new();
+    an.loans = Vec::new();
+    an.argw = Vec::new();
+    an.arga = Vec::new();
+    an.ro_copy = Vec::new();
+}
+
+fn sorted_has(ref<Vec<u64>, shared> v, u64 x) : bool
+{
+    usize lo = 0;
+    usize hi = Vec::len(v);
+    while (lo < hi)
+    {
+        usize mid = lo + (hi - lo) / 2;
+        if (v[mid] == x)
+        {
+            return true;
+        }
+        if (v[mid] < x)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    false
+}
+
+fn check_rule(ref<IBody, shared> b, ref<An, shared> an) : Vec<Found>
+{
+    Vec<Found> out = Vec::new();
+    for (usize k = 0; k < an.np; k += 1)
+    {
+        if (!an.reached[k] || Vec::len(&an.may[k]) == 0)
+        {
+            continue;
+        }
+        ref<Point, shared> p = &b.points[k];
+        u32 kind = p.kind;
+        if (kind == K_BORROW)
+        {
+            access_check(b, an, k, p.src, if (p.excl) { A_BORROW_X } else if (p.measure) { A_MEASURE } else { A_READ }, &mut out);
+            access_check(b, an, k, p.dst, A_WRITE, &mut out);
+        }
+        else if (kind == K_COPY || kind == K_READ)
+        {
+            // A copy of a value holding an exclusive reference uses what it
+            // refers to exclusively.
+            bool xc = kind == K_COPY && p.src != NONE && Vec::len(&b.places[p.src].proj) == 0 && b.locals[b.places[p.src].root].excl_inside && !an.ro_copy[k];
+            access_check(b, an, k, p.src, if (xc) { A_BORROW_X } else { A_VALUE }, &mut out);
+            access_check(b, an, k, p.dst, A_WRITE, &mut out);
+        }
+        else if (kind == K_MOVE)
+        {
+            access_check(b, an, k, p.src, A_MOVE, &mut out);
+            access_check(b, an, k, p.dst, A_WRITE, &mut out);
+        }
+        else if (kind == K_CALL || kind == K_WRITE)
+        {
+            access_check(b, an, k, p.dst, A_WRITE, &mut out);
+        }
+        else if (kind == K_END)
+        {
+            access_check(b, an, k, p.dst, A_END, &mut out);
+        }
+    }
+    out
+}
+
+fn diag_of(ref<IBody, shared> b, ref<Found, shared> f) : str
+{
+    if (f.access == A_END)
+    {
+        return if (b.points[f.point].why == 1) { "destroy-while-aliased" } else { "reference-escapes-scope" };
+    }
+    if (f.access == A_MOVE)
+    {
+        return "move-while-aliased";
+    }
+    "aliasing-conflict"
+}
+
+fn access_word(u32 a) : str
+{
+    if (a == A_READ)
+    {
+        return "read";
+    }
+    if (a == A_WRITE)
+    {
+        return "write";
+    }
+    if (a == A_MOVE)
+    {
+        return "move";
+    }
+    if (a == A_BORROW_X)
+    {
+        return "exclusive borrow";
+    }
+    "end"
+}
+
+// Whether the borrow at `k` makes an argument of the call that follows it,
+// and `holder` is another argument of that call.
+fn arg_pair(ref<IBody, shared> b, usize k, usize holder) : bool
+{
+    ref<Point, shared> p = &b.points[k];
+    if (p.kind != K_BORROW || p.dst == NONE || Vec::len(&b.places[p.dst].proj) > 0)
+    {
+        return false;
+    }
+    usize d = b.places[p.dst].root;
+    if (!b.locals[d].temp || !b.locals[holder].temp)
+    {
+        return false;
+    }
+    usize j = k;
+    for (usize steps = 0; steps < 64; steps += 1)
+    {
+        if (Vec::len(&b.points[j].succ) != 1)
+        {
+            return false;
+        }
+        j = b.points[j].succ[0];
+        if (b.points[j].kind == K_CALL)
+        {
+            bool has_d = false;
+            bool has_h = false;
+            for (usize a = 0; a < Vec::len(&b.points[j].args); a += 1)
+            {
+                usize ap = b.points[j].args[a];
+                if (ap != NONE)
+                {
+                    if (b.places[ap].root == d)
+                    {
+                        has_d = true;
+                    }
+                    if (b.places[ap].root == holder)
+                    {
+                        has_h = true;
+                    }
+                }
+            }
+            return has_d && has_h;
+        }
+    }
+    false
+}
+
+// ---- one body ----
+
+fn prepare(ref<IBody, exclusive> b) : An
+{
+    usize np = Vec::len(&b.points);
+    usize ns = Vec::len(&b.slots);
+    // Locals written once are stable (an index that names one is a value).
+    for (usize k = 0; k < np; k += 1)
+    {
+        u32 kind = b.points[k].kind;
+        usize d = b.points[k].dst;
+        if (d != NONE && kind != K_END && kind != K_NOP && kind != K_EXIT)
+        {
+            if (Vec::len(&b.places[d].proj) == 0)
+            {
+                usize r = b.places[d].root;
+                b.locals[r].writes += 1;
+            }
+        }
+    }
+    for (usize l = 0; l < Vec::len(&b.locals); l += 1)
+    {
+        b.locals[l].stable = (b.locals[l].param && b.locals[l].writes == 0) || (!b.locals[l].param && b.locals[l].writes == 1);
+    }
+    An an = An {
+            .np = np,
+            .ns = ns,
+            .w = ns / 64 + 1,
+            .uses = Vec::new(),
+            .defs = Vec::new(),
+            .live_out = Vec::new(),
+            .live_sure = Vec::new(),
+        .live_real = Vec::new(),
+        .end_uses = Vec::new(),
+            .live_settled = true,
+            .loans = Vec::new(),
+            .loan_at = Vec::filled(np, NONE),
+            .ext_loan = Vec::new(),
+            .ext_deep = Vec::new(),
+            .deref_slot = Vec::filled(Vec::len(&b.locals), NONE),
+            .own = Vec::filled(Vec::len(&b.locals), NONE),
+            .own_ext = Vec::filled(Vec::len(&b.locals), NONE),
+            .borrowed = Vec::filled(Vec::len(&b.locals), false),
+            .deref_loaned = Vec::filled(Vec::len(&b.locals), false),
+            .need_filter = Vec::new(),
+            .reb = Vec::filled(np, NONE),
+            .may = Vec::new(),
+            .must = Vec::new(),
+            .reached = Vec::new(),
+            .settled = true,
+            .argw_ok = Vec::filled(np, false),
+            .argw = Vec::new(),
+            .arga_ok = Vec::filled(np, false),
+            .arga = Vec::new(),
+            .ro_copy = Vec::filled(np, false),
+    };
+    for (usize i = 0; i < Vec::len(&b.params); i += 1)
+    {
+        an.deref_slot[b.params[i]] = b.param_deref[i];
+    }
+    for (usize k = 0; k < np; k += 1)
+    {
+        if (b.points[k].kind == K_BORROW && b.points[k].src != NONE)
+        {
+            an.loan_at[k] = Vec::len(&an.loans);
+            Vec::push(&mut an.loans, Loan { .place = b.points[k].src, .excl = b.points[k].excl, .point = k, .param = NONE, .deep = false });
+            if (deref_beyond(&b.places[b.points[k].src], 0))
+            {
+                an.deref_loaned[b.places[b.points[k].src].root] = true;
+            }
+        }
+    }
+    for (usize i = 0; i < Vec::len(&b.params); i += 1)
+    {
+        usize pl = b.params[i];
+        if (b.locals[pl].nslots > 0)
+        {
+            Vec::push(&mut an.ext_loan, Vec::len(&an.loans));
+            Vec::push(&mut an.loans, Loan { .place = NONE, .excl = b.locals[pl].excl, .point = NONE, .param = i, .deep = false });
+        }
+        else
+        {
+            Vec::push(&mut an.ext_loan, NONE);
+        }
+        if (b.param_deref[i] != NONE)
+        {
+            Vec::push(&mut an.ext_deep, Vec::len(&an.loans));
+            Vec::push(&mut an.loans, Loan { .place = NONE, .excl = true, .point = NONE, .param = i, .deep = true });
+        }
+        else
+        {
+            Vec::push(&mut an.ext_deep, NONE);
+        }
+    }
+    for (usize k = 0; k < np; k += 1)
+    {
+        ref<Point, shared> p = &b.points[k];
+        if (p.kind == K_BORROW && p.src != NONE)
+        {
+            an.borrowed[b.places[p.src].root] = true;
+        }
+        if (p.kind != K_BORROW || p.dst == NONE || p.src == NONE || Vec::len(&b.places[p.dst].proj) > 0)
+        {
+            continue;
+        }
+        usize t = b.places[p.dst].root;
+        if (!b.locals[t].temp)
+        {
+            continue;
+        }
+        an.own[t] = an.loan_at[k];
+        ref<Place, shared> sp = &b.places[p.src];
+        if (Vec::len(&sp.proj) == 1 && sp.proj[0].kind == PJ_DEREF)
+        {
+            for (usize i = 0; i < Vec::len(&b.params); i += 1)
+            {
+                if (b.params[i] == sp.root)
+                {
+                    an.own_ext[t] = an.ext_loan[i];
+                }
+            }
+        }
+    }
+    for (usize k = 0; k < np; k += 1)
+    {
+        if (b.points[k].kind != K_BORROW || b.points[k].src == NONE)
+        {
+            continue;
+        }
+        usize sp = b.points[k].src;
+        usize last = NONE;
+        for (usize q = 0; q < Vec::len(&b.places[sp].proj); q += 1)
+        {
+            if (b.places[sp].proj[q].kind == PJ_DEREF)
+            {
+                last = q;
+            }
+        }
+        // Only through a shared reference: what it refers to does not
+        // need the path that reached it (a copy of it would do).
+        if (last != NONE && b.places[sp].proj[last].a == 1)
+        {
+            Vec<Proj> pr = Vec::new();
+            for (usize q = 0; q < last; q += 1)
+            {
+                Vec::push(&mut pr, b.places[sp].proj[q]);
+            }
+            an.reb[k] = Vec::len(&b.places);
+            Vec::push(&mut b.places, Place { .root = b.places[sp].root, .proj = pr });
+        }
+    }
+    point_effects(&*b, &mut an);
+    liveness(&*b, &mut an);
+    an.need_filter = need_filters(&*b, &an);
+    an
+}
+
+// Per point, whether its transfer must filter its state by liveness: the
+// state it gets holds only slots its predecessors kept (live after them,
+// or of a borrowed local), so it need not where every slot live after a
+// predecessor and not of a borrowed local is live after it too, and what
+// it adds goes to its destination's local, every slot of which is live
+// after it or borrowed (no store through a reference, no exclusive
+// argument a call may store through). Point 0 filters its entry state.
+fn need_filters(ref<IBody, shared> b, ref<An, shared> an) : Vec<bool>
+{
+    usize np = an.np;
+    Vec<bool> need = Vec::filled(np, true);
+    if (np == 0)
+    {
+        return need;
+    }
+    Vec<u64> bm = Vec::filled(an.w, 0: u64);
+    for (usize s = 0; s < an.ns; s += 1)
+    {
+        if (an.borrowed[b.slots[s].local])
+        {
+            set_bit(&mut bm, 0, s);
+        }
+    }
+    Vec<Vec<usize>> preds = Vec::new();
+    for (usize k = 0; k < np; k += 1)
+    {
+        Vec::push(&mut preds, Vec::new());
+    }
+    for (usize k = 0; k < np; k += 1)
+    {
+        foreach (s in &b.points[k].succ)
+        {
+            Vec::push(&mut preds[*s], k);
+        }
+    }
+    for (usize k = 1; k < np; k += 1)
+    {
+        ref<Point, shared> p = &b.points[k];
+        bool must = false;
+        if (p.kind == K_CALL)
+        {
+            for (usize i = 0; i < Vec::len(&p.args) && i < Vec::len(&b.calls[p.call].excl_args); i += 1)
+            {
+                if (p.args[i] != NONE && b.calls[p.call].excl_args[i])
+                {
+                    must = true;
+                }
+            }
+        }
+        if (p.dst != NONE && !must)
+        {
+            ref<Place, shared> dp = &b.places[p.dst];
+            if (deref_beyond(dp, 0))
+            {
+                must = true;
+            }
+            else
+            {
+                ref<Local, shared> dl = &b.locals[dp.root];
+                for (usize s = dl.slot0; s < dl.slot0 + dl.nslots; s += 1)
+                {
+                    if (!live_after(an, k, s) && !bit(&bm, 0, s))
+                    {
+                        must = true;
+                    }
+                }
+            }
+        }
+        for (usize q = 0; q < Vec::len(&preds[k]) && !must; q += 1)
+        {
+            usize pb = preds[k][q] * an.w;
+            usize kb = k * an.w;
+            for (usize i = 0; i < an.w; i += 1)
+            {
+                if ((an.live_out[pb + i] & ~an.live_out[kb + i] & ~bm[i]) != 0)
+                {
+                    must = true;
+                    break;
+                }
+            }
+        }
+        need[k] = must;
+    }
+    need
+}
+
+// The summary the body's exit gives (decision 8).
+fn exit_summary(ref<IBody, shared> b, ref<An, shared> an) : Summary
+{
+    usize n = Vec::len(&b.params);
+    Summary s = Summary { .widest = false, .ret_from = Vec::filled(n, false), .ret_thru = Vec::filled(n, false), .store = Vec::new(), .store_thru = Vec::new() };
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut s.store, Vec::filled(n, false));
+        Vec::push(&mut s.store_thru, Vec::filled(n, false));
+    }
+    if (b.exit == NONE || !an.reached[b.exit])
+    {
+        return s;
+    }
+    ref<Vec<u64>, shared> st = &an.may[b.exit];
+    for (usize i = 0; i < Vec::len(st); i += 1)
+    {
+        usize sl = pair_slot(st[i]);
+        ref<Loan, shared> l = &an.loans[pair_loan(st[i])];
+        usize from = l.param;
+        // A loan of a place reached through a reference the parameter's
+        // referent holds (two `*` or more): what the referent holds.
+        bool deep = l.deep;
+        if (from == NONE)
+        {
+            usize r = b.places[l.place].root;
+            for (usize j = 0; j < n; j += 1)
+            {
+                if (b.params[j] == r)
+                {
+                    from = j;
+                }
+            }
+            usize derefs = 0;
+            ref<Place, shared> lp = &b.places[l.place];
+            for (usize q = 0; q < Vec::len(&lp.proj); q += 1)
+            {
+                if (lp.proj[q].kind == PJ_DEREF)
+                {
+                    derefs += 1;
+                }
+            }
+            deep = derefs >= 2;
+        }
+        if (from == NONE)
+        {
+            continue;
+        }
+        usize holder = b.slots[sl].local;
+        if (holder == b.ret)
+        {
+            if (deep)
+            {
+                s.ret_thru[from] = true;
+            }
+            else
+            {
+                s.ret_from[from] = true;
+            }
+        }
+        else if (b.slots[sl].deref)
+        {
+            for (usize j = 0; j < n; j += 1)
+            {
+                if (b.params[j] == holder && j != from)
+                {
+                    if (deep)
+                    {
+                        s.store_thru[j][from] = true;
+                    }
+                    else
+                    {
+                        s.store[j][from] = true;
+                    }
+                }
+            }
+        }
+    }
+    s
+}
+
+fn join_summary(ref<Summary, exclusive> s, ref<Summary, shared> old)
+{
+    if (old.widest || s.widest)
+    {
+        s.widest = true;
+        return;
+    }
+    for (usize i = 0; i < Vec::len(&s.ret_from) && i < Vec::len(&old.ret_from); i += 1)
+    {
+        s.ret_from[i] = s.ret_from[i] || old.ret_from[i];
+        s.ret_thru[i] = s.ret_thru[i] || old.ret_thru[i];
+        for (usize j = 0; j < Vec::len(&s.store[i]) && j < Vec::len(&old.store[i]); j += 1)
+        {
+            s.store[i][j] = s.store[i][j] || old.store[i][j];
+            s.store_thru[i][j] = s.store_thru[i][j] || old.store_thru[i][j];
+        }
+    }
+}
+
+fn same_summary(ref<Summary, shared> a, ref<Summary, shared> b) : bool
+{
+    if (a.widest != b.widest || Vec::len(&a.ret_from) != Vec::len(&b.ret_from))
+    {
+        return false;
+    }
+    for (usize i = 0; i < Vec::len(&a.ret_from); i += 1)
+    {
+        if (a.ret_from[i] != b.ret_from[i] || a.ret_thru[i] != b.ret_thru[i])
+        {
+            return false;
+        }
+        for (usize j = 0; j < Vec::len(&a.ret_from); j += 1)
+        {
+            if (a.store[i][j] != b.store[i][j] || a.store_thru[i][j] != b.store_thru[i][j])
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether a body's accesses are all lowered (what it stores may not be
+// modelled: its writes and reads still are).
+fn accesses_modelled(ref<IBody, shared> b) : bool
+{
+    Option::is_none(&b.not_modelled) && !b.has_unsafe && !b.failed
+}
+
+fn modelled(ref<IBody, shared> b) : bool
+{
+    Option::is_none(&b.not_modelled) && !b.has_unsafe && !b.failed && !b.opaque_stores
+}
+
+fn verdict_of(ref<IBody, shared> b, ref<An, shared> an) : Verdict
+{
+    match (&b.not_modelled)
+    {
+        Some(w) : return Verdict { .kind = 3, .why = String::clone(w) },
+        None    : {},
+    }
+    if (!an.settled || !an.live_settled)
+    {
+        return Verdict { .kind = 3, .why = "flow did not settle" };
+    }
+    Vec<Found> fs = check_rule(b, an);
+    // The first certain conflict refuses; any other leaves the body to the run.
+    for (usize i = 0; i < Vec::len(&fs); i += 1)
+    {
+        if (fs[i].certain)
+        {
+            ref<Point, shared> p = &b.points[fs[i].point];
+            return Verdict { .kind = 2, .why = sprintf("diag.%s@%v:%v", diag_of(b, &fs[i]), p.line, p.col) };
+        }
+    }
+    // Decision 6: where the only doubt is whether two arguments of one call
+    // overlap, a point check at the call.
+    bool all_pairs = Vec::len(&fs) > 0;
+    for (usize i = 0; i < Vec::len(&fs); i += 1)
+    {
+        if (!arg_pair(b, fs[i].point, fs[i].holder))
+        {
+            all_pairs = false;
+        }
+    }
+    if (all_pairs)
+    {
+        ref<Point, shared> p = &b.points[fs[0].point];
+        return Verdict { .kind = 4, .why = sprintf("arguments at %v:%v", p.line, p.col) };
+    }
+    // A closure that stores what an argument holds into a capture: where the
+    // closure is called from is not known here (the checker's K7).
+    if (b.ncaps > 0 && Vec::len(&fs) == 0)
+    {
+        Summary s = exit_summary(b, an);
+        for (usize i = 0; i < b.ncaps && i < Vec::len(&s.store); i += 1)
+        {
+            for (usize j = b.ncaps; j < Vec::len(&s.store[i]); j += 1)
+            {
+                if (s.store[i][j] || s.store_thru[i][j])
+                {
+                    return Verdict { .kind = 1, .why = sprintf("perhaps: the closure stores what argument %v holds into capture %v", j - b.ncaps, i) };
+                }
+            }
+        }
+    }
+    if (Vec::len(&fs) > 0)
+    {
+        ref<Point, shared> p = &b.points[fs[0].point];
+        ref<Loan, shared> l = &an.loans[fs[0].loan];
+        ref<Point, shared> bp = &b.points[l.point];
+        return Verdict {
+                .kind = 1,
+                .why = sprintf(
+                    "perhaps: %s at %v:%v while the borrow at %v:%v lives",
+                    access_word(fs[0].access),
+                    p.line,
+                    p.col,
+                    bp.line,
+                    bp.col,
+                ),
+        };
+    }
+    Verdict { .kind = 0, .why = String::new() }
+}
+
+// `[Result-Source-Form]` (decision 8): a `from` clause states the result's
+// row; the row computed from the body must be within it.
+fn from_problem(ref<Items, shared> it, ref<IBody, shared> b, ref<HashMap<String, Summary>, shared> sums) : Option<String>
+{
+    if (!modelled(b) || StringView::contains(&b.key, "#closure@"))
+    {
+        return None;
+    }
+    ref<FnDecl, shared> f = match (HashMap::get(&it.fns, &b.fname))
+    {
+        Some(f) : f,
+        None    : return None,
+    };
+    if (Vec::len(&f.source) == 0)
+    {
+        return None;
+    }
+    ref<Summary, shared> s = match (HashMap::get(sums, &b.key))
+    {
+        Some(s) : s,
+        None    : return None,
+    };
+    for (usize j = 0; j < Vec::len(&s.ret_from) && j < Vec::len(&f.params); j += 1)
+    {
+        // A fn value's own captures are not what a `from` clause names.
+        bool fnv = match (&f.params[j].ty)
+        {
+            Type::TFn(_)      : true,
+            Type::TClosure(_) : true,
+            _                 : false,
+        };
+        if (!fnv && (s.ret_from[j] || s.ret_thru[j]) && !Vec::contains(&f.source, &f.params[j].name))
+        {
+            // Rows are "may": a result that perhaps holds what `p` holds
+            // is left to the run, not refused.
+            return Some(sprintf("perhaps: the result may hold what `%s` holds (not in its from clause, line %v)", &f.params[j].name, f.line));
+        }
+    }
+    None
+}
+
+// ---- a dump of one body (debugging) ----
+
+fn place_text(ref<IBody, shared> b, usize q) : String
+{
+    if (q == NONE)
+    {
+        return "-";
+    }
+    ref<Place, shared> p = &b.places[q];
+    String t = String::clone(&b.locals[p.root].name);
+    for (usize i = 0; i < Vec::len(&p.proj); i += 1)
+    {
+        ref<Proj, shared> j = &p.proj[i];
+        if (j.kind == PJ_DEREF)
+        {
+            t = sprintf("(*%s)", &t);
+        }
+        else if (j.kind == PJ_FIELD)
+        {
+            t = sprintf("%s.f%v", &t, j.a);
+        }
+        else if (j.kind == PJ_ELEM)
+        {
+            t = sprintf("%s[%v:%v]", &t, bound_kind(j.a), bound_val(j.a));
+        }
+        else if (j.kind == PJ_RANGE)
+        {
+            t = sprintf("%s[%v:%v..%v:%v]", &t, bound_kind(j.a), bound_val(j.a), bound_kind(j.b), bound_val(j.b));
+        }
+        else
+        {
+            t = sprintf("%s.v%v.%v", &t, j.a, j.b);
+        }
+    }
+    t
+}
+
+fn dump_body(ref<IBody, shared> b, ref<An, shared> an, ref<String, exclusive> out)
+{
+    String::append(out, &sprintf("#dump %s locals=%v slots=%v points=%v\n", &b.key, Vec::len(&b.locals), Vec::len(&b.slots), Vec::len(&b.points)));
+    for (usize s = 0; s < Vec::len(&b.slots); s += 1)
+    {
+        String::append(out, &sprintf("#  slot %v = %s%s\n", s, &b.locals[b.slots[s].local].name, if (b.slots[s].deref) { " (deref)" } else { "" }));
+    }
+    for (usize l = 0; l < Vec::len(&an.loans); l += 1)
+    {
+        ref<Loan, shared> x = &an.loans[l];
+        String::append(out, &sprintf("#  loan %v = %s excl=%v at=%v param=%v deep=%v\n", l, &place_text(b, x.place), x.excl, x.point, x.param, x.deep));
+    }
+    for (usize k = 0; k < Vec::len(&b.points); k += 1)
+    {
+        ref<Point, shared> p = &b.points[k];
+        String args = String::new();
+        for (usize a = 0; a < Vec::len(&p.args); a += 1)
+        {
+            String::append(&mut args, &sprintf(" %s", &place_text(b, p.args[a])));
+        }
+        String held = String::new();
+        if (k < Vec::len(&an.may))
+        {
+            for (usize q = 0; q < Vec::len(&an.may[k]); q += 1)
+            {
+                String::append(&mut held, &sprintf(" %v:%v", pair_slot(an.may[k][q]), pair_loan(an.may[k][q])));
+            }
+        }
+        String::append(
+            out,
+            &sprintf("#  %v k%v %v:%v %s <- %s%s%s succ=%v |%s\n", k, p.kind, p.line, p.col, &place_text(b, p.dst), &place_text(b, p.src), if (p.excl) { " excl" } else { "" }, &args, Vec::len(&p.succ), &held),
+        );
+    }
+}
+
+// ---- the shadow pass ----
+
+fn clean(StringView s) : String
+{
+    String o = String::new();
+    Vec<StringView> cs = StringView::chars(s);
+    for (usize i = 0; i < Vec::len(&cs) && i < 160; i += 1)
+    {
+        if (cs[i] == "\t" || cs[i] == "\n" || cs[i] == "\u{1}" || cs[i] == "\u{2}")
+        {
+            String::append(&mut o, " ");
+        }
+        else
+        {
+            String::append(&mut o, cs[i]);
+        }
+    }
+    o
+}
+
+fn first_word(StringView s) : String
+{
+    match (StringView::find(s, " "))
+    {
+        Some(i) : String::copy(&s[0..i]),
+        None    : String::copy(s),
+    }
+}
+
+// Runs Injunoo over the checked bodies and appends its verdicts beside the
+// checker's to `path` (one line per body, then a summary line).
+// What judge mode acts on: a body the checker decided that Injunoo does
+// not (decision 14): `refuse` (kind 2) refuses the program with `diag`;
+// any other kind leaves the body to the run with `why`.
+export struct Judged
+{
+    export String key;
+    export u32 kind;
+    export String why;
+    export String diag;
+}
+
+// The checker's error text for body `b`'s first certain conflict:
+// `diag.ID\u{1}message@LINE:COL`, the message naming the access, the
+// borrow it meets and the later use of the borrow's holder.
+fn refusal_text(ref<IBody, shared> b, ref<An, shared> an) : String
+{
+    Vec<Found> fs = check_rule(b, an);
+    for (usize i = 0; i < Vec::len(&fs); i += 1)
+    {
+        if (!fs[i].certain)
+        {
+            continue;
+        }
+        ref<Found, shared> f = &fs[i];
+        ref<Point, shared> p = &b.points[f.point];
+        ref<Loan, shared> l = &an.loans[f.loan];
+        String what = sprintf("%s of `%s`", access_word(f.access), &shown_place(b, f.place));
+        String made = if (l.point != NONE)
+        {
+            sprintf(
+                "the %s borrow of `%s` made at %v:%v",
+                if (l.excl) { "exclusive" } else { "shared" },
+                &shown_place(b, l.place),
+                b.points[l.point].line,
+                b.points[l.point].col,
+            )
+        }
+        else
+        {
+            sprintf("what the parameter `%s` refers to", &b.locals[b.params[l.param]].name)
+        };
+        String later = match (later_use(b, an, f.point, f.holder))
+        {
+            Some(u) : sprintf("; it is used again at %v:%v", b.points[u].line, b.points[u].col),
+            None    : String::new(),
+        };
+        String holder = if (b.locals[f.holder].temp) { "a temporary" } else { sprintf("`%s`", &b.locals[f.holder].name) };
+        return sprintf("diag.%s\u{1}%s while %s holds %s%s (Injunoo, D-0356)@%v:%v", diag_of(b, f), &what, &holder, &made, &later, p.line, p.col);
+    }
+    String::new()
+}
+
+// The first point after `k` (on any path) that uses local `h`.
+fn later_use(ref<IBody, shared> b, ref<An, shared> an, usize k, usize h) : Option<usize>
+{
+    Vec<bool> seen = Vec::filled(Vec::len(&b.points), false);
+    Vec<usize> work = clone(&b.points[k].succ);
+    usize at = 0;
+    while (at < Vec::len(&work))
+    {
+        usize q = work[at];
+        at += 1;
+        if (seen[q])
+        {
+            continue;
+        }
+        seen[q] = true;
+        for (usize u = 0; u < Vec::len(&an.uses[q]); u += 1)
+        {
+            if (b.slots[an.uses[q][u]].local == h)
+            {
+                return Some(q);
+            }
+        }
+        Vec::extend_from(&mut work, &b.points[q].succ);
+    }
+    None
+}
+
+// A place as the program writes it (field names, `*`, `[..]`).
+fn shown_place(ref<IBody, shared> b, usize q) : String
+{
+    if (q == NONE)
+    {
+        return "-";
+    }
+    ref<Place, shared> p = &b.places[q];
+    String t = if (b.locals[p.root].temp) { "a temporary" } else { String::clone(&b.locals[p.root].name) };
+    for (usize i = 0; i < Vec::len(&p.proj); i += 1)
+    {
+        ref<Proj, shared> j = &p.proj[i];
+        if (j.kind == PJ_DEREF)
+        {
+            t = if (i + 1 < Vec::len(&p.proj)) { t } else { sprintf("*%s", &t) };
+        }
+        else if (j.kind == PJ_FIELD)
+        {
+            t = if (widen<usize>(j.a) < Vec::len(&b.syms)) { sprintf("%s.%s", &t, &b.syms[widen<usize>(j.a)]) } else { sprintf("%s.?", &t) };
+        }
+        else if (j.kind == PJ_ELEM || j.kind == PJ_RANGE)
+        {
+            t = sprintf("%s[..]", &t);
+        }
+    }
+    t
+}
+
+export fn shadow(ref<Items, shared> it, Vec<IBody> bodies, Option<String> path) : Vec<Judged>
+{
+    Vec<Judged> judged = Vec::new();
+    u64 t0 = monotonic_ns();
+    usize n = Vec::len(&bodies);
+    // The summaries, to a fixed point.
+    HashMap<String, Summary> sums = HashMap::new();
+    HashMap<String, usize> index = HashMap::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        HashMap::insert(&mut index, String::clone(&bodies[i].key), i);
+        if (!modelled(&bodies[i]))
+        {
+            HashMap::insert(
+                &mut sums,
+                String::clone(&bodies[i].key),
+                Summary { .widest = true, .ret_from = Vec::new(), .ret_thru = Vec::new(), .store = Vec::new(), .store_thru = Vec::new() },
+            );
+        }
+        else
+        {
+            usize np = Vec::len(&bodies[i].params);
+            Summary s = Summary { .widest = false, .ret_from = Vec::filled(np, false), .ret_thru = Vec::filled(np, false), .store = Vec::new(), .store_thru = Vec::new() };
+            for (usize j = 0; j < np; j += 1)
+            {
+                Vec::push(&mut s.store, Vec::filled(np, false));
+                Vec::push(&mut s.store_thru, Vec::filled(np, false));
+            }
+            HashMap::insert(&mut sums, String::clone(&bodies[i].key), s);
+        }
+    }
+    // Callers of each body, by index.
+    Vec<Vec<usize>> callers = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut callers, Vec::new());
+    }
+    for (usize i = 0; i < n; i += 1)
+    {
+        for (usize c = 0; c < Vec::len(&bodies[i].calls); c += 1)
+        {
+            // By key, or the generic body an instance reads (`summary_for`).
+            usize jj = match (HashMap::get(&index, &bodies[i].calls[c].key))
+            {
+                Some(j) : *j,
+                None    : callee_index(&index, &bodies[i].calls[c]),
+            };
+            if (jj != NONE && !Vec::contains(&callers[jj], i))
+            {
+                Vec::push(&mut callers[jj], i);
+            }
+        }
+    }
+    // Decision 54's access summaries first: they read only the form.
+    Vec<WOut> wo = write_summaries(&bodies, &index);
+    // `COBALTC_DUMP_INJUNOO=TEXT`: the form and the flow of every body whose
+    // key contains TEXT, into the shadow file (a debugging aid).
+    Option<String> dump = match (env_var("COBALTC_DUMP_INJUNOO"))
+    {
+        Ok(Some(d)) : Some(d),
+        _           : None,
+    };
+    String text = String::new();
+    u64 t1 = monotonic_ns();
+    // Decision 65: the bodies in callee-first order, a strongly connected
+    // component of the call graph at a time; each body is prepared when its
+    // component comes, judged when the component's summaries settle, and
+    // its analysis freed then.
+    Vec<Vec<usize>> callees = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut callees, Vec::new());
+    }
+    for (usize j = 0; j < n; j += 1)
+    {
+        foreach (c in &callers[j])
+        {
+            Vec::push(&mut callees[*c], j);
+        }
+    }
+    Vec<Vec<usize>> comps = components(&callees);
+    Vec<usize> comp_of = Vec::filled(n, NONE);
+    for (usize c = 0; c < Vec::len(&comps); c += 1)
+    {
+        foreach (x in &comps[c])
+        {
+            comp_of[*x] = c;
+        }
+    }
+    Vec<An> ans = Vec::new();
+    Vec<Verdict> verds = Vec::new();
+    Vec<String> diags = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut ans, an_shell());
+        Vec::push(&mut verds, Verdict { .kind = 3, .why = "not judged" });
+        Vec::push(&mut diags, String::new());
+    }
+    Vec<bool> queued = Vec::filled(n, false);
+    usize runs = 0;
+    bool sums_settled = true;
+    for (usize c = 0; c < Vec::len(&comps); c += 1)
+    {
+        Vec<usize> todo = Vec::new();
+        foreach (x in &comps[c])
+        {
+            usize i = *x;
+            ans[i] = prepare(&mut bodies[i]);
+            if (wo[i].set)
+            {
+                ans[i].argw_ok = replace(&mut wo[i].argw_ok, Vec::new());
+                ans[i].argw = replace(&mut wo[i].argw, Vec::new());
+                ans[i].arga_ok = replace(&mut wo[i].arga_ok, Vec::new());
+                ans[i].arga = replace(&mut wo[i].arga, Vec::new());
+                ans[i].ro_copy = replace(&mut wo[i].ro_copy, Vec::new());
+            }
+            if (modelled(&bodies[i]))
+            {
+                Vec::push(&mut todo, i);
+                queued[i] = true;
+            }
+        }
+        // The component's summaries, to a fixed point (its callees' are
+        // settled).
+        while (Vec::len(&todo) > 0 && runs < 20 * n + 100)
+        {
+            usize i = Option::expect(Vec::pop(&mut todo), "a body");
+            queued[i] = false;
+            runs += 1;
+            flow(&bodies[i], &mut ans[i], &sums);
+            Summary s = if (ans[i].settled) { exit_summary(&bodies[i], &ans[i]) } else { Summary { .widest = true, .ret_from = Vec::new(), .ret_thru = Vec::new(), .store = Vec::new(), .store_thru = Vec::new() } };
+            bool same = match (HashMap::get(&sums, &bodies[i].key))
+            {
+                Some(old) :
+                {
+                    // Rows only grow (the fixed point is reached from below).
+                    join_summary(&mut s, old);
+                    same_summary(old, &s)
+                },
+                None      : false,
+            };
+            if (!same)
+            {
+                HashMap::insert(&mut sums, String::clone(&bodies[i].key), s);
+                foreach (u in &callers[i])
+                {
+                    usize j = *u;
+                    if (comp_of[j] == c && !queued[j] && modelled(&bodies[j]))
+                    {
+                        queued[j] = true;
+                        Vec::push(&mut todo, j);
+                    }
+                }
+            }
+        }
+        if (Vec::len(&todo) > 0)
+        {
+            sums_settled = false;
+            foreach (x in &todo)
+            {
+                queued[*x] = false;
+            }
+        }
+        // A body alone in its component and not calling itself was last run
+        // with every summary it reads settled: its flow stands.
+        bool alone = Vec::len(&comps[c]) == 1 && !Vec::contains(&callers[comps[c][0]], comps[c][0]);
+        foreach (x in &comps[c])
+        {
+            usize i = *x;
+            if (bodies[i].failed)
+            {
+                free_an(&mut ans[i]);
+                continue;
+            }
+            if (!(alone && modelled(&bodies[i])))
+            {
+                flow(&bodies[i], &mut ans[i], &sums);
+            }
+            match (&dump)
+            {
+                Some(d) :
+                {
+                    if (StringView::contains(&bodies[i].key, d))
+                    {
+                        dump_body(&bodies[i], &ans[i], &mut text);
+                    }
+                },
+                None    : {},
+            }
+            Verdict v = verdict_of(&bodies[i], &ans[i]);
+            if (v.kind == 2)
+            {
+                diags[i] = refusal_text(&bodies[i], &ans[i]);
+            }
+            verds[i] = v;
+            free_an(&mut ans[i]);
+        }
+    }
+    u64 t2 = monotonic_ns();
+    // The verdicts, with the summaries settled.
+    usize agree = 0;
+    usize lost = 0;
+    usize lost_refuse = 0;
+    usize lost_nm = 0;
+    usize better = 0;
+    usize left_refuse = 0;
+    usize generic_deferred = 0;
+    usize old_left = 0;
+    usize old_decided = 0;
+    HashMap<String, usize> nm = HashMap::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        if (bodies[i].failed)
+        {
+            continue;
+        }
+        Verdict v = replace(&mut verds[i], Verdict { .kind = 3, .why = String::new() });
+        if (!sums_settled && v.kind != 3)
+        {
+            v = Verdict { .kind = 3, .why = "summaries did not settle" };
+        }
+        if (v.kind < 2)
+        {
+            match (from_problem(it, &bodies[i], &sums))
+            {
+                Some(w) : v = Verdict { .kind = 1, .why = w },
+                None    : {},
+            }
+        }
+        // A closure's body is judged with its enclosing body by the checker.
+        String okey = match (StringView::find(&bodies[i].key, "#closure@"))
+        {
+            Some(c) : String::copy(&bodies[i].key[0..c]),
+            None    : String::clone(&bodies[i].key),
+        };
+        // Decision 55: a generic body (its type parameters opaque) that
+        // Injunoo leaves is judged by its instances, each a body of its own
+        // with its types known; the generic body itself is never lowered.
+        if ((v.kind == 1 || v.kind == 3 || v.kind == 4) && StringView::contains(&okey, "<") && key_targs_opaque(&okey))
+        {
+            String::append(&mut text, &sprintf("#generic-by-instances %s %s\n", &bodies[i].key, &clean(&v.why)));
+            generic_deferred += 1;
+            v = Verdict { .kind = 0, .why = String::new() };
+        }
+        String old = match (HashMap::get(&it.tracking_needed, &okey))
+        {
+            Some(w) :
+            {
+                old_left += 1;
+                sprintf("left:%s", &clean(w))
+            },
+            None    :
+            {
+                if (HashSet::contains(&it.point_check_fns, &okey))
+                {
+                    old_left += 1;
+                    "point-check"
+                }
+                else
+                {
+                    old_decided += 1;
+                    "decided"
+                }
+            },
+        };
+        bool old_dec = old == "decided";
+        if (old_dec && v.kind != 0)
+        {
+            Vec::push(
+                &mut judged,
+                Judged {
+                    .key = String::clone(&okey),
+                    .kind = v.kind,
+                    .why = sprintf("Injunoo: %s", &clean(&v.why)),
+                    .diag = if (v.kind == 2) { replace(&mut diags[i], String::new()) } else { String::new() },
+                },
+            );
+        }
+        String inj = match (v.kind)
+        {
+            0 : "decided",
+            1 : sprintf("left:%s", &clean(&v.why)),
+            2 : sprintf("refuse:%s", &v.why),
+            4 : "point-check",
+            _ : sprintf("not-modelled:%s", &clean(&v.why)),
+        };
+        if (v.kind == 3)
+        {
+            *HashMap::entry(&mut nm, &first_word(&v.why), 0) += 1;
+        }
+        if (old_dec && v.kind == 0)
+        {
+            agree += 1;
+        }
+        else if (!old_dec && (v.kind == 1 || v.kind == 4))
+        {
+            agree += 1;
+        }
+        else if (old_dec && v.kind == 4)
+        {
+            lost += 1;
+        }
+        else if (old_dec && v.kind == 1)
+        {
+            lost += 1;
+        }
+        else if (old_dec && v.kind == 2)
+        {
+            lost_refuse += 1;
+        }
+        else if (old_dec && v.kind == 3)
+        {
+            lost_nm += 1;
+        }
+        else if (!old_dec && v.kind == 0)
+        {
+            better += 1;
+        }
+        else if (!old_dec && v.kind == 2)
+        {
+            left_refuse += 1;
+        }
+        if (Option::is_some(&path))
+        {
+            String::append(&mut text, &sprintf("%s\told=%s\tinj=%s\n", &clean(&bodies[i].key), &old, &inj));
+        }
+    }
+    u64 t3 = monotonic_ns();
+    String nms = String::new();
+    for (usize i = 0; i < HashMap::len(&nm); i += 1)
+    {
+        String::append(&mut nms, &sprintf(" nm:%s=%v", HashMap::key_at(&nm, i), *HashMap::value_at(&nm, i)));
+    }
+    String::append(&mut nms, &sprintf(" generic_by_instances=%v", generic_deferred));
+    String::append(
+        &mut text,
+        &sprintf(
+            "#summary bodies=%v old_decided=%v old_left=%v agree=%v lost_left=%v lost_refuse=%v lost_nm=%v better_decided=%v left_refuse=%v runs=%v ms_writes=%v ms_flows=%v ms_report=%v%s\n",
+            n,
+            old_decided,
+            old_left,
+            agree,
+            lost,
+            lost_refuse,
+            lost_nm,
+            better,
+            left_refuse,
+            runs,
+            (t1 - t0) / 1000000,
+            (t2 - t1) / 1000000,
+            (t3 - t2) / 1000000,
+            &nms,
+        ),
+    );
+    match (&path)
+    {
+        Some(pa) : match (File::append(pa))
+        {
+            Ok(f)  :
+            {
+                File fh = f;
+                _ = File::write_text(&mut fh, &text);
+            },
+            Err(_) : eprintf("injunoo: cannot write %s\n", pa),
+        },
+        None : {},
+    }
+    judged
+}

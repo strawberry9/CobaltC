@@ -1,0 +1,909 @@
+// D-0116 and D-0118: a derived `T::clone` for every struct or enum that
+// declares none, is not marked `resource` and has a field that may own a
+// resource, and a `bitstruct`'s `Name::bits` and `Name::from_bits`;
+// ordinary functions added to the program before its names are resolved.
+//
+// Update 219: a type whose values can hold values of its own type, at any
+// distance (`Box<N>`, a `Vec` of another type whose field is an `N`, a
+// `HashMap` whose values are, in any module: `linked_types`), has spec/16
+// §4a's body behind one statement,
+//   if (N::clone$now(self)) { return N::clone$walk(self); }
+// and two functions beside it that the lowering gives bodies of its own
+// (`impl/back/deepclone.cb`): `N::clone$now`, whether the thread's stack is
+// deep, and `N::clone$walk`, the runtime's copy of the value in one loop
+// over a stack of its own, the same `clone` calls in the same order
+// (`cb_clone_walk`). As written here they are `false` and `N::clone(self)`:
+// what they mean. So the copy of a deep value never ends the stack, and the
+// checker reads no more than §4a's body. A type whose module declares its
+// own `N::clone_now` or `N::clone_walk` (the helpers' C names) keeps §4a's
+// body alone. In such a type's body a field or payload written `Box<…>` or
+// `Option<Box<…>>` is copied where it stands (`link_copy`), so that the copy
+// of a list or a tree is one function calling itself, as fast as written by
+// hand.
+
+import std;
+import ast;
+
+export fn add_derived(ref<Program, exclusive> p)
+{
+    HashSet<String> linked = linked_types(&p.items);
+    add_in(&mut p.items, &linked);
+}
+
+fn add_in(ref<Vec<Item>, exclusive> items, ref<HashSet<String>, shared> linked)
+{
+    HashSet<String> declared = HashSet::new();
+    HashSet<String> helper_taken = HashSet::new();
+    // Whether this module declares a type of its own named as `std`'s `Box`
+    // or `Option`: a field written `Box<…>` is then not `std`'s.
+    bool own_box = false;
+    // Each struct's place, for the hidden struct of a variant with fields.
+    HashMap<String, usize> structs = HashMap::new();
+    for (usize i = 0; i < Vec::len(items); i += 1)
+    {
+        match (&items[i])
+        {
+            Item::IStruct(b) :
+            {
+                ref<String, shared> n = &Box::get(b).name;
+                own_box = own_box || *n == "Box" || *n == "Option";
+                _ = HashMap::insert(&mut structs, String::clone(n), i);
+            },
+            Item::IEnum(b)   :
+            {
+                ref<String, shared> n = &Box::get(b).name;
+                own_box = own_box || *n == "Box" || *n == "Option";
+            },
+            Item::IFn(f)     :
+            {
+                ref<FnDecl, shared> d = Box::get(f);
+                match (&d.assoc_type)
+                {
+                    Some(t) :
+                    {
+                        if (d.name == "clone")
+                        {
+                            HashSet::insert(&mut declared, String::clone(t));
+                        }
+                        if (d.name == "clone_now" || d.name == "clone_walk")
+                        {
+                            HashSet::insert(&mut helper_taken, String::clone(t));
+                        }
+                    },
+                    None    : {},
+                }
+            },
+            _                : {},
+        }
+    }
+    Vec<Item> made = Vec::new();
+    for (usize i = 0; i < Vec::len(items); i += 1)
+    {
+        match (&items[i])
+        {
+            Item::IStruct(b) :
+            {
+                ref<StructDecl, shared> s = Box::get(b);
+                if (Option::is_some(&s.bits))
+                {
+                    Vec::push(&mut made, Item::IFn(Box::new(bitstruct_bits(s))));
+                    Vec::push(&mut made, Item::IFn(Box::new(bitstruct_from_bits(s))));
+                }
+                else if (!s.resource_ && !HashSet::contains(&declared, &s.name) && fields_may_own(&s.fields))
+                {
+                    bool walk = HashSet::contains(linked, &s.name) && !HashSet::contains(&helper_taken, &s.name);
+                    Vec::push(&mut made, Item::IFn(Box::new(struct_clone(s, walk, walk && !own_box))));
+                    if (walk)
+                    {
+                        Vec::push(&mut made, Item::IFn(Box::new(walk_now(&s.name, &s.type_params, s.line, s.export_))));
+                        Vec::push(&mut made, Item::IFn(Box::new(walk_whole(&s.name, &s.type_params, s.line, s.export_))));
+                    }
+                }
+            },
+            Item::IEnum(b)   :
+            {
+                ref<EnumDecl, shared> e = Box::get(b);
+                if (!e.resource_ && !HashSet::contains(&declared, &e.name) && payloads_may_own(&e.variants))
+                {
+                    bool walk = HashSet::contains(linked, &e.name) && !HashSet::contains(&helper_taken, &e.name);
+                    // The fields of each variant written with them (its
+                    // hidden struct's), where the links are copied in place.
+                    Vec<Option<Vec<FieldDecl>>> hidden = Vec::new();
+                    foreach (v in &e.variants)
+                    {
+                        Option<Vec<FieldDecl>> fs = None;
+                        if (v.fields && walk && !own_box)
+                        {
+                            String hn = sprintf("%s$%s", &e.name, &v.name);
+                            match (HashMap::get(&structs, &hn))
+                            {
+                                Some(k) :
+                                {
+                                    match (&items[*k])
+                                    {
+                                        Item::IStruct(hb) : fs = Some(clone(&Box::get(hb).fields)),
+                                        _                 : {},
+                                    }
+                                },
+                                None    : {},
+                            }
+                        }
+                        Vec::push(&mut hidden, fs);
+                    }
+                    Vec::push(&mut made, Item::IFn(Box::new(enum_clone(e, walk, walk && !own_box, &hidden))));
+                    if (walk)
+                    {
+                        Vec::push(&mut made, Item::IFn(Box::new(walk_now(&e.name, &e.type_params, e.line, e.export_))));
+                        Vec::push(&mut made, Item::IFn(Box::new(walk_whole(&e.name, &e.type_params, e.line, e.export_))));
+                    }
+                }
+            },
+            _                : {},
+        }
+    }
+    Vec::append(items, made);
+    for (usize i = 0; i < Vec::len(items); i += 1)
+    {
+        match (&mut items[i])
+        {
+            Item::IModule(m) : add_in(&mut Box::get_mut(m).items, linked),
+            _                : {},
+        }
+    }
+}
+
+fn fields_may_own(ref<Vec<FieldDecl>, shared> fs) : bool
+{
+    for (usize i = 0; i < Vec::len(fs); i += 1)
+    {
+        if (may_own(&fs[i].ty))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn payloads_may_own(ref<Vec<VariantDecl>, shared> vs) : bool
+{
+    for (usize i = 0; i < Vec::len(vs); i += 1)
+    {
+        match (&vs[i].payload)
+        {
+            Some(t) :
+            {
+                if (may_own(t))
+                {
+                    return true;
+                }
+            },
+            None    : {},
+        }
+    }
+    false
+}
+
+// A field type that may own a resource, so a read is not a copy: a named
+// type (a struct, an enum, `String`, `Vec<…>`, …) or an array of one.
+fn may_own(ref<Type, shared> t) : bool
+{
+    match (t)
+    {
+        Type::TNamed(_) : true,
+        Type::TArray(s) : may_own(&Box::get(s).inner),
+        _               : false,
+    }
+}
+
+fn self_type(ref<String, shared> name, ref<Vec<String>, shared> params) : Type
+{
+    Vec<Type> args = Vec::new();
+    for (usize i = 0; i < Vec::len(params); i += 1)
+    {
+        Vec::push(&mut args, named(&params[i], Vec::new()));
+    }
+    named(name, args)
+}
+
+fn path_of(Vec<String> segs, usize line) : Expr
+{
+    mk(ExprKind::EPath(Box::new(PathExpr { .segs = segs, .targs = Vec::new() })), line, 0)
+}
+
+fn path_word(StringView w, usize line) : Expr
+{
+    Vec<String> segs = Vec::new();
+    Vec::push(&mut segs, String::copy(w));
+    path_of(segs, line)
+}
+
+fn call_of(Expr callee, Vec<Expr> args, usize line) : Expr
+{
+    mk(ExprKind::ECall(Box::new(CallExpr { .callee = callee, .args = args })), line, 0)
+}
+
+fn clone_of(Expr arg, usize line) : Expr
+{
+    Vec<Expr> args = Vec::new();
+    Vec::push(&mut args, arg);
+    call_of(path_word("clone", line), args, line)
+}
+
+fn field_of(Expr e, ref<String, shared> name, usize line) : Expr
+{
+    mk(ExprKind::EField(Box::new(FieldExpr { .e = e, .name = String::clone(name) })), line, 0)
+}
+
+fn header(ref<String, shared> name, ref<Vec<String>, shared> params, usize line, Block body, bool export_) : FnDecl
+{
+    header_of(name, params, "clone", line, body, export_)
+}
+
+// A derived function of `name`'s: `fn name::fn_name<P1: clone, …>(ref<name<P1…>, shared> self) : name<P1…>`.
+fn header_of(
+    ref<String, shared> name,
+    ref<Vec<String>, shared> params,
+    str fn_name,
+    usize line,
+    Block body,
+    bool export_,
+) : FnDecl
+{
+    Vec<Option<Bound>> bounds = Vec::new();
+    for (usize i = 0; i < Vec::len(params); i += 1)
+    {
+        Vec::push(&mut bounds, Some(Bound::BClone));
+    }
+    Vec<ParamDecl> ps = Vec::new();
+    Vec::push(&mut ps, ParamDecl {
+        .ty = Type::TRef(Box::new(ModedTy { .inner = self_type(name, params), .mode = Mode::Shared })),
+        .name = "self",
+    });
+    FnDecl {
+        .export_ = export_,
+        .assoc_type = Some(String::clone(name)),
+        .name = String::copy(fn_name),
+        .type_params = Vec::clone(params),
+        .type_bounds = bounds,
+        .params = ps,
+        .ret = self_type(name, params),
+        .body = body,
+        .line = line,
+        .is_const = false,
+        .auto_type = false,
+        .derived = true,
+        .c_entry = false,
+        .source = Vec::new(),
+        .requires = Vec::new(),
+        // D-0303: the language's own code; a use in it never counts.
+        .retired = Retired::Live,
+    }
+}
+
+// D-0118: `fn Name::bits(Name v) : uN { widen<uN>(v.f0) << 0 | … }` and
+// `fn Name::from_bits(uN b) : Name { Name { .f0 = narrow<t0>(b & m0), … } }`,
+// the fields low bit first; a field as wide as the backing type is taken
+// as it is.
+fn lit_of(u128 v, IntTy ty, usize line) : Expr
+{
+    mk(ExprKind::EInt(Box::new(IntLit { .v = v, .sfx = Some(String::copy(int_ty_name(ty))) })), line, 0)
+}
+
+fn call_generic(str name, Type targ, Expr arg, usize line) : Expr
+{
+    Vec<String> segs = Vec::new();
+    Vec::push(&mut segs, String::copy(name));
+    Vec<Type> targs = Vec::new();
+    Vec::push(&mut targs, targ);
+    Vec<Expr> args = Vec::new();
+    Vec::push(&mut args, arg);
+    call_of(mk(ExprKind::EPath(Box::new(PathExpr { .segs = segs, .targs = targs })), line, 0), args, line)
+}
+
+fn bin(BinOp op, Expr a, Expr b, usize line) : Expr
+{
+    binary(op, a, b, line, 0)
+}
+
+fn is_int(ref<Type, shared> t, IntTy it) : bool
+{
+    match (t)
+    {
+        Type::TInt(i) : *i == it,
+        _             : false,
+    }
+}
+
+fn bitstruct_bits(ref<StructDecl, shared> s) : FnDecl
+{
+    usize line = s.line;
+    IntTy backing = Option::expect(s.bits, "bitstruct");
+    Option<Expr> acc = None;
+    u32 off = 0;
+    for (usize i = 0; i < Vec::len(&s.fields); i += 1)
+    {
+        ref<FieldDecl, shared> f = &s.fields[i];
+        u32 w = Option::expect(f.width, "width");
+        Expr field = field_of(path_word("v", line), &f.name, line);
+        Expr wide = if (is_int(
+            &f.ty,
+            backing,
+        )) { field } else { call_generic("widen", Type::TInt(backing), field, line) };
+        Expr placed = if (off == 0) { wide } else
+        {
+            bin(
+                BinOp::Shl,
+                wide,
+                lit_of(widen<u128>(off), IntTy::U32, line),
+                line,
+            )
+        };
+        acc = match (acc)
+        {
+            None    : Some(placed),
+            Some(a) : Some(bin(BinOp::BitOr, a, placed, line)),
+        };
+        off += w;
+    }
+    Vec<ParamDecl> ps = Vec::new();
+    Vec::push(&mut ps, ParamDecl { .ty = self_type(&s.name, &Vec::new()), .name = "v" });
+    FnDecl {
+        .export_ = s.export_,
+        .assoc_type = Some(String::clone(&s.name)),
+        .name = "bits",
+        .type_params = Vec::new(),
+        .type_bounds = Vec::new(),
+        .params = ps,
+        .ret = Type::TInt(backing),
+        .body = block_of(Vec::new(), Some(Option::expect(acc, "a bitstruct has fields"))),
+        .line = line,
+        .is_const = false,
+        .auto_type = false,
+        .derived = true,
+        .c_entry = false,
+        .source = Vec::new(),
+        .requires = Vec::new(),
+        // D-0303: the language's own code; a use in it never counts.
+        .retired = Retired::Live,
+    }
+}
+
+fn bitstruct_from_bits(ref<StructDecl, shared> s) : FnDecl
+{
+    usize line = s.line;
+    IntTy backing = Option::expect(s.bits, "bitstruct");
+    Vec<FieldInit> fields = Vec::new();
+    u32 off = 0;
+    for (usize i = 0; i < Vec::len(&s.fields); i += 1)
+    {
+        ref<FieldDecl, shared> f = &s.fields[i];
+        u32 w = Option::expect(f.width, "width");
+        u128 one = 1;
+        u128 mask = if (w >= 128) { max_value<u128>() } else { (one << w) - 1 };
+        Expr shifted = if (off == 0)
+        {
+            path_word(
+                "b",
+                line,
+            )
+        }
+        else { bin(BinOp::Shr, path_word("b", line), lit_of(widen<u128>(off), IntTy::U32, line), line) };
+        Expr masked = bin(BinOp::BitAnd, shifted, lit_of(mask, backing, line), line);
+        Expr value = if (is_int(&f.ty, backing)) { masked } else { call_generic("narrow", clone(&f.ty), masked, line) };
+        Vec::push(&mut fields, FieldInit { .name = String::clone(&f.name), .value = value });
+        off += w;
+    }
+    Vec<String> segs = Vec::new();
+    Vec::push(&mut segs, String::clone(&s.name));
+    Expr lit = mk(
+        ExprKind::EStructLit(Box::new(StructLitExpr { .segs = segs, .targs = Vec::new(), .fields = fields })),
+        line,
+        0,
+    );
+    Vec<ParamDecl> ps = Vec::new();
+    Vec::push(&mut ps, ParamDecl { .ty = Type::TInt(backing), .name = "b" });
+    FnDecl {
+        .export_ = s.export_,
+        .assoc_type = Some(String::clone(&s.name)),
+        .name = "from_bits",
+        .type_params = Vec::new(),
+        .type_bounds = Vec::new(),
+        .params = ps,
+        .ret = self_type(&s.name, &Vec::new()),
+        .body = block_of(Vec::new(), Some(lit)),
+        .line = line,
+        .is_const = false,
+        .auto_type = false,
+        .derived = true,
+        .c_entry = false,
+        .source = Vec::new(),
+        .requires = Vec::new(),
+        // D-0303: the language's own code; a use in it never counts.
+        .retired = Retired::Live,
+    }
+}
+
+// spec/16 §4a's body; `walk`: behind the statement that gives a deep value
+// to the loop (`walk_guard`); `links`: a field written `Box<…>` or
+// `Option<Box<…>>` copied in place (`link_copy`).
+fn struct_clone(ref<StructDecl, shared> s, bool walk, bool links) : FnDecl
+{
+    usize line = s.line;
+    Vec<FieldInit> fields = Vec::new();
+    for (usize i = 0; i < Vec::len(&s.fields); i += 1)
+    {
+        ref<String, shared> name = &s.fields[i].name;
+        Expr place = field_of(path_word("self", line), name, line);
+        Expr borrowed = mk(ExprKind::EBorrow(Box::new(BorrowExpr { .mode = Mode::Shared, .e = place })), line, 0);
+        Expr value = match (if (links) { box_link(&s.fields[i].ty) } else { None })
+        {
+            Some(k) : link_copy(k, borrowed, line),
+            None    : clone_of(borrowed, line),
+        };
+        Vec::push(&mut fields, FieldInit { .name = String::clone(name), .value = value });
+    }
+    Vec<String> segs = Vec::new();
+    Vec::push(&mut segs, String::clone(&s.name));
+    Expr lit = mk(
+        ExprKind::EStructLit(Box::new(StructLitExpr { .segs = segs, .targs = Vec::new(), .fields = fields })),
+        line,
+        0,
+    );
+    Vec<Stmt> stmts = Vec::new();
+    if (walk)
+    {
+        Vec::push(&mut stmts, walk_guard(&s.name, line));
+    }
+    header(&s.name, &s.type_params, line, block_of(stmts, Some(lit)), s.export_)
+}
+
+fn enum_clone(ref<EnumDecl, shared> e, bool walk, bool links, ref<Vec<Option<Vec<FieldDecl>>>, shared> hidden) : FnDecl
+{
+    usize line = e.line;
+    Expr m = mk(
+        ExprKind::EMatch(Box::new(MatchExpr {
+            .scrut = path_word("self", line),
+            .arms = enum_clone_arms(e, links, hidden),
+        })),
+        line,
+        0,
+    );
+    Vec<Stmt> stmts = Vec::new();
+    if (walk)
+    {
+        Vec::push(&mut stmts, walk_guard(&e.name, line));
+    }
+    header(&e.name, &e.type_params, line, block_of(stmts, Some(m)), e.export_)
+}
+
+// The arms of spec/16 §4a's match: `V1(p) : N::V1(clone(p)), V2 : N::V2, …`;
+// `links`: a payload written `Box<…>` or `Option<Box<…>>` copied in place,
+// and a variant written with fields (`hidden`: its hidden struct's) made
+// from its fields' copies here, as that struct's `clone` makes it, without
+// the call: `V(p) : N::V(N$V { .f = clone(&p.f), … })`.
+fn enum_clone_arms(ref<EnumDecl, shared> e, bool links, ref<Vec<Option<Vec<FieldDecl>>>, shared> hidden) : Vec<Arm>
+{
+    usize line = e.line;
+    Vec<Arm> arms = Vec::new();
+    for (usize i = 0; i < Vec::len(&e.variants); i += 1)
+    {
+        ref<VariantDecl, shared> v = &e.variants[i];
+        Vec<String> segs = Vec::new();
+        Vec::push(&mut segs, String::clone(&e.name));
+        Vec::push(&mut segs, String::clone(&v.name));
+        Expr make = path_of(segs, line);
+        if (Option::is_some(&v.payload))
+        {
+            Vec<Expr> args = Vec::new();
+            Option<LinkKind> link = match (&v.payload)
+            {
+                Some(t) : if (links && !v.fields) { box_link(t) } else { None },
+                None    : None,
+            };
+            Expr copy = match (&hidden[i])
+            {
+                Some(fs) :
+                {
+                    Vec<FieldInit> fields = Vec::new();
+                    for (usize f = 0; f < Vec::len(fs); f += 1)
+                    {
+                        Expr r = mk(
+                            ExprKind::EBorrow(Box::new(BorrowExpr {
+                                .mode = Mode::Shared,
+                                .e = field_of(path_word("p", line), &fs[f].name, line),
+                            })),
+                            line,
+                            0,
+                        );
+                        Expr value = match (box_link(&fs[f].ty))
+                        {
+                            Some(k) : link_copy(k, r, line),
+                            None    : clone_of(r, line),
+                        };
+                        Vec::push(&mut fields, FieldInit { .name = String::clone(&fs[f].name), .value = value });
+                    }
+                    Vec<String> hsegs = Vec::new();
+                    Vec::push(&mut hsegs, sprintf("%s$%s", &e.name, &v.name));
+                    mk(
+                        ExprKind::EStructLit(Box::new(StructLitExpr { .segs = hsegs, .targs = Vec::new(), .fields = fields })),
+                        line,
+                        0,
+                    )
+                },
+                None : match (link)
+                {
+                    Some(k) : link_copy(k, path_word("p", line), line),
+                    None    : clone_of(path_word("p", line), line),
+                },
+            };
+            Vec::push(&mut args, copy);
+            Vec::push(&mut arms, Arm {
+                .variant = Some(String::clone(&v.name)),
+                .nested = Vec::new(),
+                .binder = Some("p"),
+                .lit = None,
+                .body = Box::new(call_of(make, args, line)),
+                .quals = Vec::new(),
+            });
+        }
+        else
+        {
+            Vec::push(&mut arms, Arm {
+                .variant = Some(String::clone(&v.name)),
+                .nested = Vec::new(),
+                .binder = None,
+                .lit = None,
+                .body = Box::new(make),
+                .quals = Vec::new(),
+            });
+        }
+    }
+    arms
+}
+
+// ---- Update 219: the types whose values can hold their own type ----
+
+// The names of the structs and enums on a cycle of the declarations'
+// mentions of one another: `N` mentions `M` where `M`'s name is written
+// anywhere in the type of a field or payload of `N` (in an argument too:
+// `Box<M>`, `Vec<Pair<M, K>>`). Every chain of values that returns to its
+// own type passes a type that is so, whatever the generic types between
+// (a type argument is only ever part of the type that wrote it). Names
+// are taken without their modules, so two types of one name count as one:
+// more types than needed may be found, never fewer.
+fn linked_types(ref<Vec<Item>, shared> items) : HashSet<String>
+{
+    Vec<String> names = Vec::new();
+    Vec<Vec<String>> uses = Vec::new();
+    collect_decls(items, &mut names, &mut uses);
+    HashMap<String, usize> at = HashMap::new();
+    usize n = 0;
+    for (usize i = 0; i < Vec::len(&names); i += 1)
+    {
+        if (!HashMap::contains(&at, &names[i]))
+        {
+            _ = HashMap::insert(&mut at, String::clone(&names[i]), n);
+            n += 1;
+        }
+    }
+    Vec<Vec<usize>> edges = Vec::new();
+    Vec<bool> own = Vec::new();
+    for (usize i = 0; i < n; i += 1)
+    {
+        Vec::push(&mut edges, Vec::new());
+        Vec::push(&mut own, false);
+    }
+    for (usize i = 0; i < Vec::len(&names); i += 1)
+    {
+        usize v = *Option::expect(HashMap::get(&at, &names[i]), "a declared type");
+        for (usize k = 0; k < Vec::len(&uses[i]); k += 1)
+        {
+            match (HashMap::get(&at, &uses[i][k]))
+            {
+                Some(w) :
+                {
+                    if (*w == v)
+                    {
+                        own[v] = true;
+                    }
+                    Vec::push(&mut edges[v], *w);
+                },
+                None    : {},
+            }
+        }
+    }
+    // The strongly connected parts (Tarjan's, with a stack of its own):
+    // `index` is a node's number + 1, 0 while not reached.
+    Vec<usize> index = Vec::filled(n, 0);
+    Vec<usize> low = Vec::filled(n, 0);
+    Vec<bool> on = Vec::filled(n, false);
+    Vec<bool> cyc = Vec::filled(n, false);
+    Vec<usize> stack = Vec::new();
+    Vec<usize> work = Vec::new();
+    Vec<usize> edge = Vec::new();
+    usize next = 1;
+    for (usize s = 0; s < n; s += 1)
+    {
+        if (index[s] != 0)
+        {
+            continue;
+        }
+        index[s] = next;
+        low[s] = next;
+        next += 1;
+        Vec::push(&mut stack, s);
+        on[s] = true;
+        Vec::push(&mut work, s);
+        Vec::push(&mut edge, 0);
+        while (Vec::len(&work) > 0)
+        {
+            usize top = Vec::len(&work) - 1;
+            usize v = work[top];
+            usize k = edge[top];
+            if (k < Vec::len(&edges[v]))
+            {
+                edge[top] = k + 1;
+                usize w = edges[v][k];
+                if (index[w] == 0)
+                {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    Vec::push(&mut stack, w);
+                    on[w] = true;
+                    Vec::push(&mut work, w);
+                    Vec::push(&mut edge, 0);
+                }
+                else if (on[w] && index[w] < low[v])
+                {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            if (low[v] == index[v])
+            {
+                usize size = 0;
+                usize from = Vec::len(&stack);
+                while (true)
+                {
+                    from -= 1;
+                    size += 1;
+                    if (stack[from] == v)
+                    {
+                        break;
+                    }
+                }
+                for (usize j = from; j < Vec::len(&stack); j += 1)
+                {
+                    usize w = stack[j];
+                    on[w] = false;
+                    cyc[w] = size > 1 || own[w];
+                }
+                Vec::truncate(&mut stack, from);
+            }
+            _ = Vec::pop(&mut work);
+            _ = Vec::pop(&mut edge);
+            if (Vec::len(&work) > 0)
+            {
+                usize u = work[Vec::len(&work) - 1];
+                if (low[v] < low[u])
+                {
+                    low[u] = low[v];
+                }
+            }
+        }
+    }
+    HashSet<String> out = HashSet::new();
+    for (usize i = 0; i < Vec::len(&names); i += 1)
+    {
+        usize v = *Option::expect(HashMap::get(&at, &names[i]), "a declared type");
+        if (cyc[v])
+        {
+            _ = HashSet::insert(&mut out, String::clone(&names[i]));
+        }
+    }
+    out
+}
+
+// Each struct and enum of `items` and the modules in them: its name, and
+// the type names its fields or payloads write.
+fn collect_decls(ref<Vec<Item>, shared> items, ref<Vec<String>, exclusive> names, ref<Vec<Vec<String>>, exclusive> uses)
+{
+    for (usize i = 0; i < Vec::len(items); i += 1)
+    {
+        match (&items[i])
+        {
+            Item::IStruct(b) :
+            {
+                ref<StructDecl, shared> s = Box::get(b);
+                Vec<String> u = Vec::new();
+                for (usize k = 0; k < Vec::len(&s.fields); k += 1)
+                {
+                    type_names(&s.fields[k].ty, &mut u);
+                }
+                Vec::push(names, String::clone(&s.name));
+                Vec::push(uses, u);
+            },
+            Item::IEnum(b)   :
+            {
+                ref<EnumDecl, shared> e = Box::get(b);
+                Vec<String> u = Vec::new();
+                for (usize k = 0; k < Vec::len(&e.variants); k += 1)
+                {
+                    match (&e.variants[k].payload)
+                    {
+                        Some(t) : type_names(t, &mut u),
+                        None    : {},
+                    }
+                }
+                Vec::push(names, String::clone(&e.name));
+                Vec::push(uses, u);
+            },
+            Item::IModule(m) : collect_decls(&Box::get(m).items, names, uses),
+            _                : {},
+        }
+    }
+}
+
+// The names of the named types `t` writes, each without its module.
+fn type_names(ref<Type, shared> t, ref<Vec<String>, exclusive> out)
+{
+    match (t)
+    {
+        Type::TNamed(b)  :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            StringView name = &n.name;
+            match (StringView::rfind(name, "::"))
+            {
+                Some(k) : Vec::push(out, String::copy(&n.name[k + 2..$])),
+                None    : Vec::push(out, String::clone(&n.name)),
+            }
+            for (usize i = 0; i < Vec::len(&n.args); i += 1)
+            {
+                type_names(&n.args[i], out);
+            }
+        },
+        Type::TRef(m)    : type_names(&Box::get(m).inner, out),
+        Type::TSlice(m)  : type_names(&Box::get(m).inner, out),
+        Type::TRawptr(i) : type_names(Box::get(i), out),
+        Type::TArray(s)  : type_names(&Box::get(s).inner, out),
+        Type::THandle(i) : type_names(Box::get(i), out),
+        Type::TMutex(i)  : type_names(Box::get(i), out),
+        Type::TGuard(i)  : type_names(Box::get(i), out),
+        _                : {},
+    }
+}
+
+fn segs2(ref<String, shared> a, str b) : Vec<String>
+{
+    Vec<String> segs = Vec::new();
+    Vec::push(&mut segs, String::clone(a));
+    Vec::push(&mut segs, String::copy(b));
+    segs
+}
+
+fn call1(Expr callee, Expr x, usize line) : Expr
+{
+    Vec<Expr> args = Vec::new();
+    Vec::push(&mut args, x);
+    call_of(callee, args, line)
+}
+
+// A linked type's field or payload written `Box<…>` or `Option<Box<…>>`
+// (as `std`'s are written: `add_in`'s `own_box`) is copied where it stands,
+// as `Box::clone` and `Option`'s derived `clone` copy it, without their
+// calls: the copy of a list or a tree is then one function calling itself.
+enum LinkKind
+{
+    Boxed,
+    Optional,
+}
+
+fn is_box_name(ref<Type, shared> t, str name) : bool
+{
+    match (t)
+    {
+        Type::TNamed(b) : Vec::len(&Box::get(b).args) == 1 && Box::get(b).name == name,
+        _               : false,
+    }
+}
+
+fn box_link(ref<Type, shared> t) : Option<LinkKind>
+{
+    if (is_box_name(t, "Box"))
+    {
+        return Some(LinkKind::Boxed);
+    }
+    if (is_box_name(t, "Option"))
+    {
+        match (t)
+        {
+            Type::TNamed(b) :
+            {
+                if (is_box_name(&Box::get(b).args[0], "Box"))
+                {
+                    return Some(LinkKind::Optional);
+                }
+            },
+            _               : {},
+        }
+    }
+    None
+}
+
+// `std::a::b`.
+fn std_path(str a, str b, usize line) : Expr
+{
+    Vec<String> segs = Vec::new();
+    Vec::push(&mut segs, "std");
+    Vec::push(&mut segs, String::copy(a));
+    Vec::push(&mut segs, String::copy(b));
+    path_of(segs, line)
+}
+
+// `std::Box::new(clone(std::Box::get(r)))`.
+fn box_copy(Expr r, usize line) : Expr
+{
+    call1(std_path("Box", "new", line), clone_of(call1(std_path("Box", "get", line), r, line), line), line)
+}
+
+// A link's copy, `r` a reference to it: `std::Box::new(clone(std::Box::get(r)))`, in
+// `match (r) { Some($b) : std::Option::Some(…), None : std::Option::None }` for an `Option`.
+fn link_copy(LinkKind k, Expr r, usize line) : Expr
+{
+    match (k)
+    {
+        LinkKind::Boxed    : box_copy(r, line),
+        LinkKind::Optional :
+        {
+            Vec<Arm> arms = Vec::new();
+            Vec::push(&mut arms, Arm {
+                .variant = Some("Some"),
+                .nested = Vec::new(),
+                .binder = Some("$b"),
+                .lit = None,
+                .body = Box::new(call1(std_path("Option", "Some", line), box_copy(path_word("$b", line), line), line)),
+                .quals = Vec::new(),
+            });
+            Vec::push(&mut arms, Arm {
+                .variant = Some("None"),
+                .nested = Vec::new(),
+                .binder = None,
+                .lit = None,
+                .body = Box::new(std_path("Option", "None", line)),
+                .quals = Vec::new(),
+            });
+            mk(ExprKind::EMatch(Box::new(MatchExpr { .scrut = r, .arms = arms })), line, 0)
+        },
+    }
+}
+
+// `if (N::clone$now(self)) { return N::clone$walk(self); }`.
+fn walk_guard(ref<String, shared> name, usize line) : Stmt
+{
+    Expr cond = call1(path_of(segs2(name, "clone$now"), line), path_word("self", line), line);
+    Expr give = call1(path_of(segs2(name, "clone$walk"), line), path_word("self", line), line);
+    Vec<Stmt> then_ = Vec::new();
+    Vec::push(&mut then_, Stmt::SExpr(Box::new(mk(ExprKind::EReturn(Some(Box::new(give))), line, 0))));
+    Stmt::SBlockLike(Box::new(mk(
+        ExprKind::EIf(Box::new(IfExpr { .cond = cond, .then_ = block_of(then_, None), .else_ = None })),
+        line,
+        0,
+    )))
+}
+
+// `fn N::clone$now<P…: clone>(ref<N<P…>, shared> self) : bool { false }`.
+fn walk_now(ref<String, shared> name, ref<Vec<String>, shared> params, usize line, bool export_) : FnDecl
+{
+    FnDecl f = header_of(name, params, "clone$now", line, block_of(Vec::new(), Some(mk(ExprKind::EBool(false), line, 0))), export_);
+    f.ret = Type::TBool;
+    f
+}
+
+// `fn N::clone$walk<P…: clone>(ref<N<P…>, shared> self) : N<P…> { N::clone(self) }`.
+fn walk_whole(ref<String, shared> name, ref<Vec<String>, shared> params, usize line, bool export_) : FnDecl
+{
+    Expr whole = call1(path_of(segs2(name, "clone"), line), path_word("self", line), line);
+    header_of(name, params, "clone$walk", line, block_of(Vec::new(), Some(whole)), export_)
+}

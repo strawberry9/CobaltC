@@ -1,0 +1,283 @@
+// Injunoo (stage 1, shadow): the form a checked body is lowered to, and the
+// record the type checker keeps of a body while it walks it (the design's
+// decision 13). A body is a control-flow graph of points; each point is one
+// access: a borrow of a place, a copy or a move of a place's value, a call
+// of evaluated arguments, a read or a write, the end of a local's storage,
+// or a join. A place is a local followed by projections (field, element,
+// range, payload, `*`). The ids of locals, slots, places, points and loans
+// are dense, so the analysis keeps bit sets and vectors, not maps of names.
+
+import std;
+import ast;
+
+// What the checker records of one body instance while it walks it, when
+// the shadow switch is on: the type of each expression it checked, the
+// type each local was given, and for each call it resolved to a function
+// the callee and its instance (keyed by the callee expression's id).
+export struct InjRec
+{
+    export String key;
+    export String fname;
+    export HashMap<usize, Type> types;
+    export HashMap<String, Type> locals;
+    export HashMap<usize, String> calls;
+    export HashMap<usize, String> call_fns;
+    export bool failed;
+}
+
+export fn inj_rec_new(String key, String fname) : InjRec
+{
+    InjRec {
+            .key = key,
+            .fname = fname,
+            .types = HashMap::new(),
+            .locals = HashMap::new(),
+            .calls = HashMap::new(),
+            .call_fns = HashMap::new(),
+            .failed = false,
+    }
+}
+
+// "none" for an id.
+export const usize NONE = 18446744073709551615;
+
+// Projection kinds.
+export const u32 PJ_FIELD = 1;
+export const u32 PJ_DEREF = 2;
+export const u32 PJ_ELEM = 3;
+export const u32 PJ_RANGE = 4;
+export const u32 PJ_PAYLOAD = 5;
+
+// A bound (an element's index, a range's end): its kind in the top two
+// bits: unknown, a literal, a stable local (its id), the length (`$`).
+export const u64 BK_ANY = 0;
+export const u64 BK_LIT = 1;
+export const u64 BK_NAME = 2;
+export const u64 BK_END = 3;
+
+export fn bound_of(u64 kind, u64 v) : u64
+{
+    (kind << 62) | (v & 4611686018427387903)
+}
+
+export fn bound_kind(u64 b) : u64
+{
+    b >> 62
+}
+
+export fn bound_val(u64 b) : u64
+{
+    b & 4611686018427387903
+}
+
+export struct Proj
+{
+    export u32 kind;
+    export u64 a;
+    export u64 b;
+}
+
+export struct Place
+{
+    export usize root;
+    export Vec<Proj> proj;
+}
+
+export struct Local
+{
+    export String name;
+    // A reference, a slice or a view: what it holds is a loan of what it
+    // refers to; reached through with `*`.
+    export bool is_ref;
+    export bool excl;
+    // A value of a plain type is copied; any other is moved.
+    export bool copy;
+    // Whether its value may hold loans (its type may hold a reference).
+    export bool holds;
+    export usize slot0;
+    export usize nslots;
+    export bool param;
+    export bool temp;
+    // Written once, at its declaration (an index that names it is stable).
+    export bool stable;
+    export usize writes;
+    // Declared inside a loop (a new value each round).
+    export bool looped;
+    // Its end runs a destructor that may reach through what it holds (a
+    // guard, a type with a `drop` function of the program's): its end is a
+    // use of its loans.
+    export bool drop_uses;
+    // Its end keeps what it holds live without reading it: a closure or a
+    // `fn` value in it holds its captures as long as it lives (decision 67).
+    export bool end_holds;
+    // Its value holds an exclusive reference: a copy of it is an exclusive
+    // use of what that reference refers to (`[Excl-Copy-Twice]`).
+    export bool excl_inside;
+    // Declared at (for messages).
+    export usize line;
+    export usize col;
+}
+
+// A part of a local that holds loans: the local's field path to it (field
+// symbols); the empty path is the whole local. A `*p` slot (a parameter's
+// referent, `deref`) holds what the caller's referent holds.
+export struct Slot
+{
+    export usize local;
+    export Vec<u64> path;
+    export bool deref;
+}
+
+// Point kinds.
+export const u32 K_NOP = 0;
+// dst = &m src
+export const u32 K_BORROW = 1;
+// dst = src (a copy)
+export const u32 K_COPY = 2;
+// dst = src (a move: ends src's value)
+export const u32 K_MOVE = 3;
+// dst = callee(args)
+export const u32 K_CALL = 4;
+// read src
+export const u32 K_READ = 5;
+// write dst with a value that holds no loans
+export const u32 K_WRITE = 6;
+// end the storage of local `dst`'s root
+export const u32 K_END = 7;
+// the body's exit
+export const u32 K_EXIT = 8;
+
+export struct Point
+{
+    export u32 kind;
+    export usize dst;
+    export usize src;
+    export bool excl;
+    // A copy, move or borrow into `dst` that adds to what `dst` holds
+    // instead of replacing it (a closure's captures, an aggregate's parts).
+    export bool weak;
+    export Vec<usize> args;
+    export usize call;
+    export Vec<usize> succ;
+    export usize line;
+    export usize col;
+    // The diagnostic an end at this point stands for (0 block end, 1 an
+    // explicit `drop`, 2 a temporary's end).
+    export u32 why;
+    // The facts that hold here (an index into `IBody.fact_sets`; NONE: none).
+    export usize facts;
+    // Emitted while a call's later argument is evaluated (inside a nested
+    // expression of it), and the formation of an argument itself.
+    export bool nested;
+    export bool argform;
+    // `[Swap-Places]`: the borrow of `swap`'s first argument, which this
+    // borrow (its second) may meet: one place or disjoint (NONE: none).
+    export usize partner;
+    // A shared borrow given to a call that only measures its argument
+    // (`Vec::len(&v)`): it reads the place, not what it refers to.
+    export bool measure;
+    // A `move` closure's capture copied from a value holding an exclusive
+    // reference: `(call << 16) | argument` of the closure's making, whose
+    // summary says whether the body writes through it (decision 61).
+    export u64 cap;
+}
+
+// How a call's callee is known.
+export const u32 CALL_FN = 1;
+export const u32 CALL_VALUE = 2;
+export const u32 CALL_CTOR = 3;
+export const u32 CALL_INTRINSIC = 4;
+export const u32 CALL_UNKNOWN = 5;
+
+export struct CallInfo
+{
+    export u32 how;
+    export String fname;
+    export String key;
+    // Per argument: an exclusive reference (stores through it are possible),
+    // whether its value may hold loans, and whether what it refers to may
+    // hold loans.
+    export Vec<bool> excl_args;
+    export Vec<bool> holds_args;
+    export Vec<bool> deep_args;
+    // Per argument: a reference by the callee's declared types, which a
+    // result of its declared type cannot be (a result built from type
+    // parameters holds at most what the referent holds, never the
+    // reference itself).
+    export Vec<bool> thru_args;
+    // The declared result holds no reference of its own; per argument, what
+    // the declared parameter (a reference) refers to holds none of its own:
+    // neither can be given an argument's own loan, only what it refers to.
+    export bool ret_thru_ok;
+    export Vec<bool> store_thru_ok;
+    // A closure's effect (made where the closure is made, for every later
+    // call): argument i is a capture borrowed by the closure, stored into
+    // directly (not through what it refers to); the last argument is the
+    // closure value.
+    export Vec<bool> direct;
+    // The callee's generic body (its own type parameters), whose summary
+    // stands for an instance not checked on its own (a generic caller's).
+    export String gkey;
+    // Parameters declared as a bare type parameter (`T x`): the callee
+    // cannot reach through them, so stores into them are none.
+    export Vec<bool> opaque_param;
+    export bool ret_holds;
+}
+
+export struct IBody
+{
+    export String key;
+    export String fname;
+    export Vec<Local> locals;
+    export Vec<Slot> slots;
+    export Vec<Place> places;
+    export Vec<Point> points;
+    export Vec<CallInfo> calls;
+    export Vec<String> syms;
+    export usize exit;
+    export usize ret;
+    export Vec<usize> params;
+    // Per parameter: the slot of its referent (`*p`), or NONE.
+    export Vec<usize> param_deref;
+    export Option<String> not_modelled;
+    export bool has_unsafe;
+    export bool failed;
+    export usize line;
+    // Expressions whose type the checker did not record.
+    export usize untyped;
+    // A closure's body: its first `ncaps` parameters are its captures.
+    export usize ncaps;
+    // A parameter holds an exclusive reference inside a value (a struct, an
+    // array): what is stored through it is not in the summary's rows, so the
+    // summary is the widest.
+    export bool opaque_stores;
+    // Sets of facts that hold at points: pairs of locals known different
+    // (`a << 32 | b`, a < b), as inside `if (i != j)`.
+    export Vec<Vec<u64>> fact_sets;
+}
+
+export fn ibody_new(String key, String fname) : IBody
+{
+    IBody {
+            .key = key,
+            .fname = fname,
+            .locals = Vec::new(),
+            .slots = Vec::new(),
+            .places = Vec::new(),
+            .points = Vec::new(),
+            .calls = Vec::new(),
+            .syms = Vec::new(),
+            .exit = NONE,
+            .ret = NONE,
+            .params = Vec::new(),
+            .param_deref = Vec::new(),
+            .not_modelled = None,
+            .has_unsafe = false,
+            .failed = false,
+            .line = 0,
+            .untyped = 0,
+            .ncaps = 0,
+            .opaque_stores = false,
+            .fact_sets = Vec::new(),
+    }
+}

@@ -1,0 +1,2537 @@
+// D-0352: the compiled `std`. `cobc --build-std` lowers `std` alone, once for
+// each form, and writes its C as one file per `std` source file with a
+// manifest; a program's build leaves out of its C every `std` function whose
+// text is the library's, and links the library's object of that file instead,
+// compiled the first time it is needed and kept under a key made of its text,
+// the C compiler and every flag. Nothing is reused that this build did not
+// write itself, byte for byte (the "honest compile" rule of D-0338/D-0339,
+// changed by D-0352 for `std` only).
+
+import std;
+import state;
+import gen;
+import proto;
+import stack_checks;
+import check;
+import typecheck;
+import cc;
+import driverbase;
+import target;
+import frontend;
+import ast;
+import items;
+import pprog;
+
+// A `std` function whose body is at most this many lines stays in the
+// program, so that the C compiler can inline it as before (stage A: the
+// perf guide and the bench within 3% with this and the two rules of
+// `plan_program`).
+const usize KEEP_LINES = 40;
+// A library function kept in the program because every `std` caller of it
+// stays there is one of at most this many lines: a C compiler inlines no
+// larger one called from several places.
+const usize CALLERS_LINES = 120;
+// A library function the program's own code reaches (through functions that
+// stay) is kept in the program when it has at most this many lines: the C
+// compiler inlined such a function into the program's code, or shaped it for
+// its one caller there, and the perf guide's reading and joining rows lost a
+// seventh of their speed where it could not.
+const usize GUEST_LINES = 240;
+
+// The library's functions: external, hidden from other objects where the
+// format has the notion.
+const str STDLIB_MACRO = "#ifndef CB_STDLIB_FN\n#if defined(_WIN32)\n#define CB_STDLIB_FN\n#else\n#define CB_STDLIB_FN __attribute__((visibility(\"hidden\")))\n#endif\n#endif\n";
+
+// The program `std` is lowered alone in.
+const str ROOT_SOURCE = "import std;\n\nfn main()\n{\n}\n";
+
+const str MANIFEST_HEAD = "cobc compiled std 3";
+
+// ---- text ----
+
+// A hash of `s`: 128 bits of its SHA-256, in hexadecimal.
+export fn hash_of(StringView s) : String
+{
+    Sha256 h = Sha256::new();
+    Sha256::update(&mut h, StringView::as_bytes(s));
+    array<u8, 32> d = Sha256::finish(h);
+    to_hex(&d[0..16])
+}
+
+// A top-level item of the C: a function's definition (`def`: its head from
+// `first` to `head_end`, `{` on the next line, its `}` at `last`), or any
+// other line (`first == last`).
+struct CItem
+{
+    bool def;
+    usize first;
+    usize head_end;
+    usize last;
+}
+
+fn is_space(StringView l) : bool
+{
+    StringView::len(l) > 0 && (StringView::starts_with(l, " ") || StringView::starts_with(l, "\t"))
+}
+
+// The items of `lines`: a definition is a head at the left margin that does
+// not end in `;` (continued by indented lines), then a line `{`, to the next
+// line `}`.
+fn c_items(ref<Vec<StringView>, shared> lines) : Vec<CItem>
+{
+    Vec<CItem> out = Vec::new();
+    usize n = Vec::len(lines);
+    usize i = 0;
+    while (i < n)
+    {
+        StringView l = lines[i];
+        bool may = StringView::len(l) > 0 && !is_space(l) && !StringView::starts_with(l, "#")
+            && !StringView::starts_with(l, "/*") && !StringView::starts_with(l, "}") && !StringView::starts_with(l, "{")
+            && !StringView::ends_with(StringView::trim_end(l), ";");
+        if (may)
+        {
+            usize j = i;
+            while (j + 1 < n && lines[j + 1] != "{" && !StringView::ends_with(StringView::trim_end(lines[j + 1]), ";")
+                && is_space(lines[j + 1]))
+            {
+                j += 1;
+            }
+            if (j + 1 < n && lines[j + 1] == "{")
+            {
+                usize k = j + 2;
+                while (k < n && lines[k] != "}")
+                {
+                    k += 1;
+                }
+                if (k < n)
+                {
+                    Vec::push(&mut out, CItem { .def = true, .first = i, .head_end = j, .last = k });
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        // A table over several lines (`static const T NAME[] = {`, its rows,
+        // `};`) is one item.
+        if (StringView::ends_with(StringView::trim_end(l), "= {"))
+        {
+            usize k = i + 1;
+            while (k < n && !StringView::starts_with(lines[k], "}"))
+            {
+                k += 1;
+            }
+            if (k < n)
+            {
+                Vec::push(&mut out, CItem { .def = false, .first = i, .head_end = i, .last = k });
+                i = k + 1;
+                continue;
+            }
+        }
+        Vec::push(&mut out, CItem { .def = false, .first = i, .head_end = i, .last = i });
+        i += 1;
+    }
+    out
+}
+
+fn is_idb(u8 c) : bool
+{
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+}
+
+// Each `std` function `l` names (`f_std__…`), as often as it names it.
+fn std_names_in(StringView l, ref<Vec<String>, exclusive> out)
+{
+    slice<u8, shared> b = StringView::as_bytes(l);
+    usize n = slice_len(b);
+    usize i = 0;
+    while (i + 7 <= n)
+    {
+        bool at = b[i] == b'f' && b[i + 1] == b'_' && b[i + 2] == b's' && b[i + 3] == b't' && b[i + 4] == b'd'
+            && b[i + 5] == b'_' && b[i + 6] == b'_' && (i == 0 || !is_idb(b[i - 1]));
+        if (!at)
+        {
+            i += 1;
+            continue;
+        }
+        usize j = i;
+        while (j < n && is_idb(b[j]))
+        {
+            j += 1;
+        }
+        Vec::push(out, String::copy(&l[i..j]));
+        i = j;
+    }
+}
+
+// A generic instance's C name holds its type arguments (`_L…_R`).
+fn is_generic(StringView name) : bool
+{
+    match (StringView::find(name, "_L"))
+    {
+        Some(i) : StringView::contains(&name[i..$], "_R"),
+        None    : false,
+    }
+}
+
+// The head of a definition or a prototype given external linkage: `static `
+// becomes `CB_STDLIB_FN `.
+fn externalize(StringView l) : String
+{
+    match (StringView::strip_prefix(l, "static "))
+    {
+        Some(rest) : sprintf("CB_STDLIB_FN %s", rest),
+        None       : String::copy(l),
+    }
+}
+
+// Whether a definition's head may be one of the library's: `static`, not
+// `static inline` (an inline one is small) nor `CB_SMALL`.
+fn library_head(StringView l) : bool
+{
+    StringView::starts_with(l, "static ") && !StringView::starts_with(l, "static inline")
+}
+
+// A definition's body lines, `#line` directives left out.
+fn body_lines(ref<Vec<StringView>, shared> lines, ref<CItem, shared> it) : usize
+{
+    usize n = 0;
+    for (usize m = it.head_end + 2; m < it.last; m += 1)
+    {
+        if (!StringView::starts_with(lines[m], "#line"))
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+// A definition's text, as the manifest hashes it: `static ` left out of its
+// first line, and its stack checks left out: a lowering places them for
+// its own call graph, and the library's copy always checks at its start
+// (`write_library`).
+fn def_text(ref<Vec<StringView>, shared> lines, ref<CItem, shared> it) : String
+{
+    String t = String::new();
+    for (usize m = it.first; m <= it.last; m += 1)
+    {
+        StringView l = lines[m];
+        if (StringView::trim(l) == "cb_stack_check();")
+        {
+            continue;
+        }
+        if (m == it.first)
+        {
+            l = Option::unwrap_or(StringView::strip_prefix(l, "static "), l);
+        }
+        String::append(&mut t, l);
+        String::push_ascii(&mut t, b'\n');
+    }
+    t
+}
+
+// The text of an item a library file copies (a small function, an instance,
+// glue, a table, a literal), as the manifest hashes it: a function without
+// its stack checks, which each lowering places for its own call graph.
+fn copy_text(ref<Vec<StringView>, shared> lines, ref<CItem, shared> it) : String
+{
+    String t = String::new();
+    for (usize m = it.first; m <= it.last; m += 1)
+    {
+        StringView l = lines[m];
+        if (it.def && StringView::trim(l) == "cb_stack_check();")
+        {
+            continue;
+        }
+        String::append(&mut t, l);
+        String::push_ascii(&mut t, b'\n');
+    }
+    t
+}
+
+// Whether a library file's copy of the item `name` is compared with the
+// program's own (`copy` lines): not a call thunk, which the library has in
+// its general form and a program may have for its one target (CHG-0436).
+fn compared_copy(StringView name) : bool
+{
+    !StringView::starts_with(name, "cb_call_")
+}
+
+// A definition's head on one line, as a prototype.
+fn head_prototype(ref<Vec<StringView>, shared> lines, ref<CItem, shared> it) : String
+{
+    String t = String::new();
+    for (usize m = it.first; m <= it.head_end; m += 1)
+    {
+        if (m > it.first)
+        {
+            String::push_ascii(&mut t, b' ');
+        }
+        String::append(&mut t, StringView::trim(lines[m]));
+    }
+    String::push_ascii(&mut t, b';');
+    t
+}
+
+// A prototype at the left margin: a line ending in `;` with a `(` in it.
+fn is_prototype(StringView l) : bool
+{
+    StringView::len(l) > 0 && !is_space(l) && StringView::ends_with(StringView::trim_end(l), ";")
+        && StringView::contains(l, "(") && !StringView::contains(l, "=") && !StringView::starts_with(l, "_Static_assert")
+}
+
+// A definition at file scope that is not `static` and fits on one line (the
+// runtime's thread-locals and helpers the program's tail defines): the
+// program's alone.
+fn program_only_line(StringView l) : bool
+{
+    if (StringView::len(l) == 0 || is_space(l))
+    {
+        return false;
+    }
+    foreach (p in ["static", "typedef", "struct", "union", "enum", "extern", "#", "/*", "_Static_assert", "}", "{", "CB_SMALL"])
+    {
+        if (StringView::starts_with(l, p))
+        {
+            return false;
+        }
+    }
+    StringView t = StringView::trim_end(l);
+    (StringView::contains(l, "=") && StringView::ends_with(t, ";")) || (StringView::contains(l, "{") && StringView::ends_with(t, "}"))
+}
+
+// The types a C text defines (`struct NAME { … };` and `union`, one line
+// each), each name's line hashed.
+fn type_hashes(StringView types) : HashMap<String, String>
+{
+    HashMap<String, String> out = HashMap::new();
+    Vec<StringView> tl = StringView::split(types, "\n");
+    foreach (l in &tl)
+    {
+        bool s = StringView::starts_with(*l, "struct ") || StringView::starts_with(*l, "union ");
+        if (!s || !StringView::contains(*l, "{"))
+        {
+            continue;
+        }
+        Vec<StringView> w = StringView::split(*l, " ");
+        if (Vec::len(&w) < 3)
+        {
+            continue;
+        }
+        HashMap::insert(&mut out, String::copy(w[1]), hash_of(*l));
+    }
+    out
+}
+
+// What comes before `cbrt.h` in a library of the decided form, `quiet` and
+// `spawns` as the program's `gen::prefix` says them.
+fn form_prefix(bool quiet, bool spawns) : String
+{
+    String p = "#define CB_PATHLESS 1\n#define CB_DECIDED 1\n";
+    if (quiet)
+    {
+        String::append(&mut p, "#define CB_QUIET_CELLS 1\n");
+    }
+    if (spawns)
+    {
+        String::append(&mut p, "#define CB_SPAWNS 1\n");
+    }
+    p
+}
+
+fn write_new(StringView path, StringView text) : Result<void, String>
+{
+    String tmp = sprintf("%s.tmp-%v-%v", path, process_id(), monotonic_ns());
+    match (write_file(&tmp, text))
+    {
+        Ok(_)  : {},
+        Err(e) : return Err(sprintf("cannot write %s: %v", &tmp, io_text(&e))),
+    }
+    match (rename(&tmp, path))
+    {
+        Ok(_)  : Ok(()),
+        Err(e) :
+        {
+            _ = remove_file(&tmp);
+            Err(sprintf("cannot write %s: %v", path, io_text(&e)))
+        },
+    }
+}
+
+// ---- the library ----
+
+// The name an item after the runtime's interface defines, for the closure
+// of what a library file needs: a function's, or an object's (`static const
+// T NAME[] = …;`, a line with `=` at the left margin); `None` for a
+// declaration, which every file keeps.
+fn defined_name(ref<Vec<StringView>, shared> lines, ref<CItem, shared> it) : Option<String>
+{
+    StringView l = lines[it.first];
+    if (it.def)
+    {
+        return match (def_name(l))
+        {
+            Some(n) : Some(String::copy(n)),
+            None    : None,
+        };
+    }
+    if (is_space(l) || !StringView::contains(l, "=") || StringView::starts_with(l, "#") || StringView::starts_with(l, "/*"))
+    {
+        return None;
+    }
+    StringView head = StringView::trim_end(&l[0..Option::unwrap(StringView::find(l, "="))]);
+    match (StringView::find(head, "["))
+    {
+        Some(i) : head = StringView::trim_end(&head[0..i]),
+        None    : {},
+    }
+    slice<u8, shared> b = StringView::as_bytes(head);
+    usize end = slice_len(b);
+    usize start = end;
+    while (start > 0 && is_idb(b[start - 1]))
+    {
+        start -= 1;
+    }
+    if (start == end)
+    {
+        return None;
+    }
+    Some(String::copy(&head[start..end]))
+}
+
+// The indices of the items `l` names, by the identifiers in it.
+fn named_items(StringView l, ref<HashMap<String, usize>, shared> index, ref<Vec<usize>, exclusive> out)
+{
+    slice<u8, shared> b = StringView::as_bytes(l);
+    usize n = slice_len(b);
+    usize i = 0;
+    while (i < n)
+    {
+        u8 c = b[i];
+        bool start = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_';
+        if (!start)
+        {
+            // A number's digits and letters are not a name.
+            if (c >= b'0' && c <= b'9')
+            {
+                while (i < n && is_idb(b[i]))
+                {
+                    i += 1;
+                }
+            }
+            else
+            {
+                i += 1;
+            }
+            continue;
+        }
+        usize j = i;
+        while (j < n && is_idb(b[j]))
+        {
+            j += 1;
+        }
+        match (HashMap::get(index, &l[i..j]))
+        {
+            Some(k) : Vec::push(out, *k),
+            None    : {},
+        }
+        i = j;
+    }
+}
+
+// A function head or prototype with external linkage (the lowering writes
+// `cb_eq_…` so), made `static`: a library file's copy of a function that is
+// not the library's own is its private one, as the program's is.
+fn internal(StringView l) : String
+{
+    StringView head = match (StringView::find(l, "("))
+    {
+        Some(i) : &l[0..i],
+        None    : l,
+    };
+    if (StringView::contains(head, "static") || StringView::starts_with(l, "CB_SMALL") || StringView::starts_with(l, "CB_STDLIB_FN")
+        || StringView::starts_with(l, "extern") || StringView::starts_with(l, "typedef"))
+    {
+        return String::copy(l);
+    }
+    sprintf("static %s", l)
+}
+
+// The library of one form from `std` lowered alone (`gen`): `form` in place
+// of the lowering's own prefix, one C file per `std` source file and the
+// manifest, under `dir`. A file holds the runtime's interface and every
+// declaration, its own library functions with external linkage, and of the
+// rest only what they reach (static functions, thunks, tables, literals); the
+// other files' library functions it calls are declared. The number of
+// library functions.
+fn write_library(
+    ref<Generated, shared> gen,
+    StringView form,
+    StringView dir,
+    ref<HashMap<String, u64>, exclusive> lib_needs,
+    ref<HashSet<String>, exclusive> lib_checks,
+) : Result<usize, String>
+{
+    match (make_dir_all(dir))
+    {
+        Ok(_)  : {},
+        Err(e) : return Err(sprintf("cannot make %s: %v", dir, io_text(&e))),
+    }
+    // Each function's `std` file, from the units it was lowered in.
+    HashMap<String, String> file_of = HashMap::new();
+    for (usize k = 0; k < Vec::len(&gen.units) && k < Vec::len(&gen.unit_files); k += 1)
+    {
+        if (StringView::len(&gen.unit_files[k]) == 0)
+        {
+            continue;
+        }
+        String r = pbuf_render(&gen.units[k].nodes);
+        Vec<StringView> ul = StringView::split(&r, "\n");
+        Vec<CItem> uitems = c_items(&ul);
+        foreach (it in &uitems)
+        {
+            if (it.def)
+            {
+                match (def_name(ul[it.first]))
+                {
+                    Some(n) :
+                    {
+                        HashMap::insert(&mut file_of, String::copy(n), String::clone(&gen.unit_files[k]));
+                    },
+                    None    : {},
+                }
+            }
+        }
+    }
+    String own = prefix(gen);
+    String text = combined(gen, "std.c");
+    if (!StringView::starts_with(&text, &own))
+    {
+        return Err("the lowering's C does not begin with its prefix");
+    }
+    String full = sprintf("%s%s%s", STDLIB_MACRO, form, &text[StringView::len(&own)..$]);
+    drop(text);
+    Vec<StringView> lines = StringView::split(&full, "\n");
+    Vec<CItem> items = c_items(&lines);
+    usize ni = Vec::len(&items);
+    // The items before the types are the runtime's interface, kept whole.
+    usize body_from = ni;
+    for (usize k = 0; k < ni; k += 1)
+    {
+        if (lines[items[k].first] == "/* ---- types ---- */")
+        {
+            body_from = k;
+            break;
+        }
+    }
+    // Each item's name, the library's functions and their files.
+    Vec<Option<String>> names = Vec::new();
+    Vec<Option<String>> lib_file = Vec::new();
+    HashMap<String, usize> index = HashMap::new();
+    Vec<String> files = Vec::new();
+    for (usize k = 0; k < ni; k += 1)
+    {
+        Option<String> nm = if (k >= body_from) { defined_name(&lines, &items[k]) } else { None };
+        Option<String> lf = None;
+        match (&nm)
+        {
+            Some(n) :
+            {
+                HashMap::insert(&mut index, String::clone(n), k);
+                ref<CItem, shared> it = &items[k];
+                if (it.def && StringView::starts_with(n, "f_std__") && !is_generic(n) && library_head(lines[it.first])
+                    && body_lines(&lines, it) > KEEP_LINES)
+                {
+                    match (HashMap::get(&file_of, n))
+                    {
+                        Some(f) :
+                        {
+                            lf = Some(String::clone(f));
+                            if (!Vec::contains(&files, f))
+                            {
+                                Vec::push(&mut files, String::clone(f));
+                            }
+                        },
+                        None    : {},
+                    }
+                }
+            },
+            None    : {},
+        }
+        Vec::push(&mut names, nm);
+        Vec::push(&mut lib_file, lf);
+    }
+    Vec::sort(&mut files);
+    // What each named item names.
+    Vec<Vec<usize>> refs = Vec::new();
+    Vec<usize> found = Vec::new();
+    for (usize k = 0; k < ni; k += 1)
+    {
+        Vec<usize> r = Vec::new();
+        if (Option::is_some(&names[k]))
+        {
+            for (usize m = items[k].first; m <= items[k].last; m += 1)
+            {
+                Vec::clear(&mut found);
+                named_items(lines[m], &index, &mut found);
+                foreach (t in &found)
+                {
+                    if (*t != k && !Vec::contains(&r, *t))
+                    {
+                        Vec::push(&mut r, *t);
+                    }
+                }
+            }
+        }
+        Vec::push(&mut refs, r);
+    }
+    String manifest = sprintf("%s\nheader %s\n", MANIFEST_HEAD, &hash_of(generated_header()));
+    // What some file copies.
+    Vec<bool> copied = Vec::filled(ni, false);
+    foreach (f in &files)
+    {
+        // The closure from the file's own library functions; another file's
+        // library function is not followed (it is declared).
+        Vec<bool> want = Vec::filled(ni, false);
+        Vec<usize> todo = Vec::new();
+        for (usize k = 0; k < ni; k += 1)
+        {
+            match (&lib_file[k])
+            {
+                Some(g) :
+                {
+                    if (*g == *f)
+                    {
+                        want[k] = true;
+                        Vec::push(&mut todo, k);
+                    }
+                },
+                None    : {},
+            }
+        }
+        HashSet<String> uses = HashSet::new();
+        while (Vec::len(&todo) > 0)
+        {
+            usize k = Option::unwrap(Vec::pop(&mut todo));
+            foreach (t in &refs[k])
+            {
+                match (&lib_file[*t])
+                {
+                    Some(g) :
+                    {
+                        if (*g != *f)
+                        {
+                            HashSet::insert(&mut uses, String::clone(g));
+                            continue;
+                        }
+                    },
+                    None    : {},
+                }
+                if (!want[*t])
+                {
+                    want[*t] = true;
+                    Vec::push(&mut todo, *t);
+                }
+            }
+        }
+        String t = String::new();
+        for (usize k = 0; k < ni; k += 1)
+        {
+            ref<CItem, shared> it = &items[k];
+            if (k < body_from)
+            {
+                for (usize m = it.first; m <= it.last; m += 1)
+                {
+                    String::append(&mut t, lines[m]);
+                    String::push_ascii(&mut t, b'\n');
+                }
+                continue;
+            }
+            if (it.def)
+            {
+                bool lib_here = match (&lib_file[k])
+                {
+                    Some(g) : *g == *f,
+                    None    : false,
+                };
+                if (Option::is_some(&lib_file[k]) && !lib_here)
+                {
+                    String::append(&mut t, &externalize(&head_prototype(&lines, it)));
+                    String::push_ascii(&mut t, b'\n');
+                    continue;
+                }
+                if (!want[k])
+                {
+                    continue;
+                }
+                copied[k] = copied[k] || !lib_here;
+                // A library function checks the stack itself, whatever
+                // `std`'s own call graph allowed: a program that leaves it
+                // unlowered (stage D) has callers of any depth.
+                bool add_check = lib_here;
+                for (usize m = it.first; lib_here && m <= it.last; m += 1)
+                {
+                    if (StringView::trim(lines[m]) == "cb_stack_check();")
+                    {
+                        add_check = false;
+                    }
+                }
+                for (usize m = it.first; m <= it.last; m += 1)
+                {
+                    if (m == it.first && lib_here)
+                    {
+                        String::append(&mut t, &externalize(lines[m]));
+                    }
+                    else if (add_check && StringView::trim(lines[m]) == "{")
+                    {
+                        String::append(&mut t, "{\n    cb_stack_check();");
+                        add_check = false;
+                    }
+                    else if (m == it.first)
+                    {
+                        String::append(&mut t, &internal(lines[m]));
+                    }
+                    else
+                    {
+                        String::append(&mut t, lines[m]);
+                    }
+                    String::push_ascii(&mut t, b'\n');
+                }
+                continue;
+            }
+            StringView l = lines[it.first];
+            if (program_only_line(l))
+            {
+                continue;
+            }
+            if (Option::is_some(&names[k]) && !want[k])
+            {
+                continue;
+            }
+            if (is_prototype(l) && library_head(l))
+            {
+                bool is_lib = match (def_name(l))
+                {
+                    Some(n) : match (HashMap::get(&index, n))
+                    {
+                        Some(j) : Option::is_some(&lib_file[*j]),
+                        None    : false,
+                    },
+                    None : false,
+                };
+                if (is_lib)
+                {
+                    String::append(&mut t, &externalize(l));
+                    String::push_ascii(&mut t, b'\n');
+                    continue;
+                }
+            }
+            // The prototype of a function this file copies, as its head.
+            if (is_prototype(l))
+            {
+                bool copied = match (def_name(l))
+                {
+                    Some(n) : match (HashMap::get(&index, n))
+                    {
+                        Some(j) : want[*j] && Option::is_none(&lib_file[*j]),
+                        None    : false,
+                    },
+                    None : false,
+                };
+                if (copied)
+                {
+                    String::append(&mut t, &internal(l));
+                    String::push_ascii(&mut t, b'\n');
+                    continue;
+                }
+            }
+            // An object of the library is a constant: one a function could
+            // write would be one object for every program's threads, and a
+            // second one beside the program's own.
+            match (&names[k])
+            {
+                Some(n) :
+                {
+                    if (!StringView::contains(l, "const ") && !is_prototype(l))
+                    {
+                        return Err(sprintf("the library's file %s would hold the object `%s`, which is not a constant", f, n));
+                    }
+                    copied[k] = true;
+                },
+                None    : {},
+            }
+            for (usize m = it.first; m <= it.last; m += 1)
+            {
+                String::append(&mut t, lines[m]);
+                String::push_ascii(&mut t, b'\n');
+            }
+        }
+        String h = hash_of(&t);
+        String cname = sprintf("%s-%s.c", f, &h);
+        String path = pjoin(dir, &cname);
+        if (!exists(&path))
+        {
+            write_new(&path, &t)?;
+        }
+        String::appendf(&mut manifest, "file %s %s %s\n", f, &cname, &h);
+        Vec<String> us = Vec::new();
+        for (usize i = 0; i < HashSet::len(&uses); i += 1)
+        {
+            Vec::push(&mut us, String::clone(HashSet::key_at(&uses, i)));
+        }
+        Vec::sort(&mut us);
+        String::appendf(&mut manifest, "uses %s", f);
+        foreach (u in &us)
+        {
+            String::appendf(&mut manifest, " %s", u);
+        }
+        String::push_ascii(&mut manifest, b'\n');
+    }
+    usize count = 0;
+    for (usize k = 0; k < ni; k += 1)
+    {
+        match (&lib_file[k])
+        {
+            Some(f) :
+            {
+                String name = match (&names[k])
+                {
+                    Some(n) : String::clone(n),
+                    None    : continue,
+                };
+                u64 need = match (HashMap::get(&gen.std_needs, &name))
+                {
+                    Some(v) : *v,
+                    None    : 18446744073709551615,
+                };
+                String body = def_text(&lines, &items[k]);
+                bool checks = true;
+                String::appendf(&mut manifest, "fn %s %s %s %v %v\n", &name, f, &hash_of(&body), need, if (checks) { 1 } else { 0 });
+                if (checks)
+                {
+                    HashSet::insert(lib_checks, String::clone(&name));
+                }
+                HashMap::insert(lib_needs, name, need);
+                count += 1;
+            },
+            None    : {},
+        }
+    }
+    // What the files copy, each with its text's hash: a program whose own
+    // text of one differs does not link the library (`plan_program`).
+    for (usize k = body_from; k < ni; k += 1)
+    {
+        if (!copied[k] || Option::is_some(&lib_file[k]))
+        {
+            continue;
+        }
+        match (&names[k])
+        {
+            Some(n) :
+            {
+                if (compared_copy(n))
+                {
+                    String::appendf(&mut manifest, "copy %s %s\n", n, &hash_of(&copy_text(&lines, &items[k])));
+                }
+            },
+            None    : {},
+        }
+    }
+    String types = sprintf("%s%s", &gen.fwd, &gen.types);
+    HashMap<String, String> th = type_hashes(&types);
+    Vec<String> tnames = Vec::new();
+    for (usize i = 0; i < HashMap::len(&th); i += 1)
+    {
+        Vec::push(&mut tnames, String::clone(HashMap::key_at(&th, i)));
+    }
+    Vec::sort(&mut tnames);
+    foreach (n in &tnames)
+    {
+        String::appendf(&mut manifest, "type %s %s\n", n, Option::unwrap(HashMap::get(&th, n)));
+    }
+    write_new(&pjoin(dir, "manifest"), &manifest)?;
+    Ok(count)
+}
+
+// The C file names the manifests under `store` name, each form's and in all:
+// what pruning keeps.
+fn named_files(StringView store) : HashSet<String>
+{
+    HashSet<String> out = HashSet::new();
+    match (list_dir(store))
+    {
+        Ok(ds) :
+        {
+            foreach (d in &ds)
+            {
+                match (read_file(&pjoin(&pjoin(store, d), "manifest")))
+                {
+                    Ok(m)  :
+                    {
+                        Vec<StringView> ml = StringView::split(&m, "\n");
+                        foreach (l in &ml)
+                        {
+                            Vec<StringView> w = StringView::split(*l, " ");
+                            if (Vec::len(&w) == 4 && w[0] == "file")
+                            {
+                                HashSet::insert(&mut out, String::copy(w[2]));
+                                HashSet::insert(&mut out, String::copy(w[3]));
+                            }
+                        }
+                    },
+                    Err(_) : {},
+                }
+            }
+        },
+        Err(_) : {},
+    }
+    out
+}
+
+// What no manifest names any more: a form's old C files, and the objects of
+// C files no manifest names (an object's name begins with its C file's hash).
+fn prune(StringView store) : usize
+{
+    HashSet<String> keep = named_files(store);
+    usize gone = 0;
+    match (list_dir(store))
+    {
+        Ok(ds) :
+        {
+            foreach (d in &ds)
+            {
+                String sub = pjoin(store, d);
+                bool objects = *d == "obj";
+                match (list_dir(&sub))
+                {
+                    Ok(fs) :
+                    {
+                        foreach (f in &fs)
+                        {
+                            bool dead = if (objects)
+                            {
+                                match (StringView::find(f, "-"))
+                                {
+                                    Some(i) : !HashSet::contains(&keep, &String::copy(&f[0..i])),
+                                    None    : true,
+                                }
+                            }
+                            else { StringView::ends_with(f, ".c") && !HashSet::contains(&keep, f) };
+                            if (dead)
+                            {
+                                match (remove_file(&pjoin(&sub, f)))
+                                {
+                                    Ok(_)  : gone += 1,
+                                    Err(_) : {},
+                                }
+                            }
+                        }
+                    },
+                    Err(_) : {},
+                }
+            }
+        },
+        Err(_) : {},
+    }
+    gone
+}
+
+// ---- the units a program leaves to the library (stages D and E) ----
+
+const str UNITS_HEAD = "cobc compiled std units 2";
+
+// One unit a program may leave to the library, as `std` lowered alone tells
+// it (`items::OpaqueUnit`, its lists by their texts).
+struct UnitSum
+{
+    Vec<String> fns;
+    Vec<String> protos;
+    Vec<String> arrive;
+    Vec<String> types;
+    Vec<String> clones;
+    Vec<String> targets;
+    bool spawns;
+    Vec<bool> makers;
+    Vec<String> need_names;
+    Vec<u64> needs;
+    // The longest of the unit's own functions, in lines.
+    usize lines;
+}
+
+// What one unit's own C says: its functions, whether it spawns, the maker
+// facts (`pprog::unit_maker_facts`, for `gen::quiet_cells`' makers and for
+// `version_live_entry_nodes`'), and whether a program must lower it and all
+// that reaches it itself (the static pass left its body to the run, a call
+// in it is checked when made, it makes a closure, whose type is numbered by
+// the lowering, or a type it names has no code that reads back).
+struct UnitOwn
+{
+    Vec<String> defs;
+    bool spawns;
+    Vec<bool> makers;
+    bool bad;
+    usize lines;
+}
+
+fn add_all(ref<Vec<String>, exclusive> out, ref<HashSet<String>, exclusive> seen, ref<Vec<String>, shared> more)
+{
+    foreach (m in more)
+    {
+        if (HashSet::insert(seen, String::clone(m)))
+        {
+            Vec::push(out, String::clone(m));
+        }
+    }
+}
+
+// The units of `std` lowered alone (`gen`) a decided program may leave to
+// the library, by the request's key: a non-generic function's unit whose
+// every C function is the library's (`lib_needs` has it), with what its
+// lowering and the lowering of every unit it reaches asked for, where none
+// of those must be lowered by the program (`UnitOwn::bad`).
+fn unit_summaries(
+    ref<Generated, shared> gen,
+    ref<HashMap<String, u64>, shared> lib_needs,
+    ref<HashSet<String>, shared> lib_checks,
+) : HashMap<String, UnitSum>
+{
+    usize n = Vec::len(&gen.units);
+    if (Vec::len(&gen.unit_recs) < n)
+    {
+        n = Vec::len(&gen.unit_recs);
+    }
+    Vec<String> m1 = Vec::new();
+    Vec::push(&mut m1, "cb_reclaim");
+    Vec::push(&mut m1, "cb_raw_move_in");
+    Vec<String> m2 = clone(&m1);
+    Vec::push(&mut m2, "cb_elem_borrow");
+    Vec::push(&mut m2, "cb_elem_borrow_here");
+    Vec::push(&mut m2, "cb_elem_borrow_datum");
+    HashMap<String, usize> at = HashMap::new();
+    Vec<UnitOwn> own = Vec::new();
+    for (usize k = 0; k < n; k += 1)
+    {
+        ref<UnitRec, shared> rec = &gen.unit_recs[k];
+        if (StringView::len(&rec.key) > 0)
+        {
+            HashMap::insert(&mut at, String::clone(&rec.key), k);
+        }
+        String text = pbuf_render(&gen.units[k].nodes);
+        Vec<String> defs = Vec::new();
+        usize longest = 0;
+        {
+            Vec<StringView> ul = StringView::split(&text, "\n");
+            Vec<CItem> uitems = c_items(&ul);
+            foreach (it in &uitems)
+            {
+                if (it.def)
+                {
+                    match (def_name(ul[it.first]))
+                    {
+                        Some(d) : Vec::push(&mut defs, String::copy(d)),
+                        None    : {},
+                    }
+                    usize bl = body_lines(&ul, it);
+                    if (bl > longest)
+                    {
+                        longest = bl;
+                    }
+                }
+            }
+        }
+        bool bad = rec.tracked || StringView::contains(&text, "cb_point_check(") || StringView::contains(&text, "cb_env_");
+        foreach (t in &rec.types)
+        {
+            bool reads = match (StringView::find(t, " "))
+            {
+                Some(sp) : Option::is_some(&type_of_code(&t[sp + 1..$])),
+                None     : false,
+            };
+            bad = bad || !reads;
+        }
+        foreach (c in &rec.clones)
+        {
+            bad = bad || Option::is_none(&type_of_code(c));
+        }
+        MakerFacts f1 = unit_maker_facts(&gen.units[k].nodes, &m1);
+        MakerFacts f2 = unit_maker_facts(&gen.units[k].nodes, &m2);
+        Vec<bool> makers = Vec::new();
+        Vec::push(&mut makers, f1.outside);
+        Vec::push(&mut makers, f1.anywhere);
+        Vec::push(&mut makers, f1.named);
+        Vec::push(&mut makers, f2.outside);
+        Vec::push(&mut makers, f2.anywhere);
+        Vec::push(&mut makers, f2.named);
+        Vec::push(&mut own, UnitOwn { .defs = defs, .spawns = spawns(&text), .makers = makers, .bad = bad, .lines = longest });
+    }
+    HashMap<String, UnitSum> out = HashMap::new();
+    for (usize k = 0; k < n; k += 1)
+    {
+        ref<UnitRec, shared> rec = &gen.unit_recs[k];
+        if (!StringView::starts_with(&rec.key, "std::") || !StringView::contains(&rec.key, "|#") || Vec::len(&own[k].defs) == 0)
+        {
+            continue;
+        }
+        bool all_lib = true;
+        foreach (d in &own[k].defs)
+        {
+            all_lib = all_lib && HashMap::contains(lib_needs, d);
+        }
+        if (!all_lib)
+        {
+            continue;
+        }
+        UnitSum u = UnitSum {
+            .fns = clone(&own[k].defs),
+            .protos = Vec::new(),
+            .arrive = clone(&rec.arrive),
+            .types = Vec::new(),
+            .clones = Vec::new(),
+            .targets = Vec::new(),
+            .spawns = false,
+            .makers = Vec::filled(6, false),
+            .need_names = Vec::new(),
+            .needs = Vec::new(),
+            .lines = own[k].lines,
+        };
+        {
+            Vec<StringView> pl = StringView::split(&rec.protos, "\n");
+            foreach (l in &pl)
+            {
+                if (StringView::len(*l) > 0)
+                {
+                    Vec::push(&mut u.protos, String::copy(*l));
+                }
+            }
+        }
+        Vec<bool> seen = Vec::filled(n, false);
+        Vec<usize> todo = Vec::new();
+        seen[k] = true;
+        Vec::push(&mut todo, k);
+        HashSet<String> ts = HashSet::new();
+        HashSet<String> cs = HashSet::new();
+        HashSet<String> gs = HashSet::new();
+        bool ok = true;
+        while (ok && Vec::len(&todo) > 0)
+        {
+            usize j = Option::unwrap(Vec::pop(&mut todo));
+            if (own[j].bad)
+            {
+                ok = false;
+                break;
+            }
+            u.spawns = u.spawns || own[j].spawns;
+            for (usize i = 0; i < 6; i += 1)
+            {
+                u.makers[i] = u.makers[i] || own[j].makers[i];
+            }
+            ref<UnitRec, shared> rj = &gen.unit_recs[j];
+            add_all(&mut u.types, &mut ts, &rj.types);
+            add_all(&mut u.clones, &mut cs, &rj.clones);
+            add_all(&mut u.targets, &mut gs, &rj.targets);
+            foreach (e in &rj.edges)
+            {
+                match (HashMap::get(&at, e))
+                {
+                    Some(i) :
+                    {
+                        if (!seen[*i])
+                        {
+                            seen[*i] = true;
+                            Vec::push(&mut todo, *i);
+                        }
+                    },
+                    None    : ok = false,
+                }
+            }
+        }
+        if (!ok)
+        {
+            continue;
+        }
+        foreach (d in &own[k].defs)
+        {
+            if (!HashSet::contains(lib_checks, d))
+            {
+                Vec::push(&mut u.need_names, String::clone(d));
+                Vec::push(&mut u.needs, need_of(lib_needs, d));
+            }
+        }
+        HashMap::insert(&mut out, String::clone(&rec.key), u);
+    }
+    out
+}
+
+fn same_set(ref<Vec<String>, shared> a, ref<Vec<String>, shared> b) : bool
+{
+    if (Vec::len(a) != Vec::len(b))
+    {
+        return false;
+    }
+    foreach (x in a)
+    {
+        if (!Vec::contains(b, x))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// A unit both lowerings of `std` alone hold whole, with what either asks.
+fn merge_units(ref<HashMap<String, UnitSum>, shared> a, ref<HashMap<String, UnitSum>, shared> b) : HashMap<String, UnitSum>
+{
+    HashMap<String, UnitSum> out = HashMap::new();
+    for (usize i = 0; i < HashMap::len(a); i += 1)
+    {
+        ref<String, shared> key = HashMap::key_at(a, i);
+        ref<UnitSum, shared> x = HashMap::value_at(a, i);
+        ref<UnitSum, shared> y = match (HashMap::get(b, key))
+        {
+            Some(y) : y,
+            None    : continue,
+        };
+        if (!same_set(&x.fns, &y.fns) || !same_set(&x.protos, &y.protos) || !same_set(&x.arrive, &y.arrive))
+        {
+            continue;
+        }
+        UnitSum u = UnitSum {
+            .fns = clone(&x.fns),
+            .protos = clone(&x.protos),
+            .arrive = clone(&x.arrive),
+            .types = clone(&x.types),
+            .clones = clone(&x.clones),
+            .targets = clone(&x.targets),
+            .spawns = x.spawns || y.spawns,
+            .makers = clone(&x.makers),
+            .need_names = clone(&x.need_names),
+            .needs = clone(&x.needs),
+            .lines = if (x.lines > y.lines) { x.lines } else { y.lines },
+        };
+        foreach (t in &y.types)
+        {
+            if (!Vec::contains(&u.types, t))
+            {
+                Vec::push(&mut u.types, String::clone(t));
+            }
+        }
+        foreach (t in &y.clones)
+        {
+            if (!Vec::contains(&u.clones, t))
+            {
+                Vec::push(&mut u.clones, String::clone(t));
+            }
+        }
+        foreach (t in &y.targets)
+        {
+            if (!Vec::contains(&u.targets, t))
+            {
+                Vec::push(&mut u.targets, String::clone(t));
+            }
+        }
+        for (usize k = 0; k < 6; k += 1)
+        {
+            u.makers[k] = u.makers[k] || y.makers[k];
+        }
+        for (usize k = 0; k < Vec::len(&y.need_names); k += 1)
+        {
+            bool found = false;
+            for (usize m = 0; m < Vec::len(&u.need_names); m += 1)
+            {
+                if (u.need_names[m] == y.need_names[k])
+                {
+                    found = true;
+                    if (y.needs[k] > u.needs[m])
+                    {
+                        u.needs[m] = y.needs[k];
+                    }
+                }
+            }
+            if (!found)
+            {
+                Vec::push(&mut u.need_names, String::clone(&y.need_names[k]));
+                Vec::push(&mut u.needs, y.needs[k]);
+            }
+        }
+        HashMap::insert(&mut out, String::clone(key), u);
+    }
+    out
+}
+
+fn intern(ref<Vec<String>, exclusive> table, ref<HashMap<String, usize>, exclusive> at, ref<String, shared> s) : usize
+{
+    match (HashMap::get(at, s))
+    {
+        Some(i) : return *i,
+        None    : {},
+    }
+    usize i = Vec::len(table);
+    Vec::push(table, String::clone(s));
+    HashMap::insert(at, String::clone(s), i);
+    i
+}
+
+fn join_names(ref<Vec<String>, shared> names) : String
+{
+    String o = String::new();
+    foreach (n in names)
+    {
+        String::appendf(&mut o, " %s", n);
+    }
+    o
+}
+
+// The store's `units` file: the units a program may leave to the library,
+// the tables their records name by position, the functions whose bodies the
+// static pass leaves unchecked (`unchecked`), those of them a program keeps
+// where its own code reaches them (`short`), and the manifests it was made
+// with (`forms`, each one's hash).
+fn write_units(
+    StringView store,
+    ref<HashMap<String, UnitSum>, shared> units,
+    ref<Vec<String>, shared> unchecked,
+    ref<Vec<String>, shared> short,
+    ref<Vec<String>, shared> forms,
+) : Result<void, String>
+{
+    Vec<String> keys = Vec::new();
+    for (usize i = 0; i < HashMap::len(units); i += 1)
+    {
+        Vec::push(&mut keys, String::clone(HashMap::key_at(units, i)));
+    }
+    Vec::sort(&mut keys);
+    Vec<String> types = Vec::new();
+    Vec<String> clones = Vec::new();
+    Vec<String> targets = Vec::new();
+    HashMap<String, usize> ta = HashMap::new();
+    HashMap<String, usize> ca = HashMap::new();
+    HashMap<String, usize> ga = HashMap::new();
+    String body = String::new();
+    foreach (k in &keys)
+    {
+        ref<UnitSum, shared> u = Option::unwrap(HashMap::get(units, k));
+        String::appendf(&mut body, "U %s\nf%s\n", k, &join_names(&u.fns));
+        foreach (p in &u.protos)
+        {
+            String::appendf(&mut body, "p %s\n", p);
+        }
+        String::appendf(&mut body, "a%s\nt", &join_names(&u.arrive));
+        foreach (t in &u.types)
+        {
+            String::appendf(&mut body, " %v", intern(&mut types, &mut ta, t));
+        }
+        String::append(&mut body, "\nc");
+        foreach (t in &u.clones)
+        {
+            String::appendf(&mut body, " %v", intern(&mut clones, &mut ca, t));
+        }
+        String::append(&mut body, "\ng");
+        foreach (t in &u.targets)
+        {
+            String::appendf(&mut body, " %v", intern(&mut targets, &mut ga, t));
+        }
+        String::appendf(&mut body, "\nx %v", if (u.spawns) { 1 } else { 0 });
+        foreach (m in &u.makers)
+        {
+            String::appendf(&mut body, " %v", if (*m) { 1 } else { 0 });
+        }
+        String::append(&mut body, "\nn");
+        for (usize i = 0; i < Vec::len(&u.need_names); i += 1)
+        {
+            String::appendf(&mut body, " %s=%v", &u.need_names[i], u.needs[i]);
+        }
+        String::append(&mut body, "\n");
+    }
+    String text = sprintf("%s\nheader %s\n", UNITS_HEAD, &hash_of(generated_header()));
+    foreach (f in forms)
+    {
+        String::appendf(&mut text, "form %s\n", f);
+    }
+    foreach (t in &types)
+    {
+        String::appendf(&mut text, "T %s\n", t);
+    }
+    foreach (t in &clones)
+    {
+        String::appendf(&mut text, "C %s\n", t);
+    }
+    foreach (t in &targets)
+    {
+        String::appendf(&mut text, "G %s\n", t);
+    }
+    foreach (e in unchecked)
+    {
+        String::appendf(&mut text, "E %s\n", e);
+    }
+    foreach (e in short)
+    {
+        String::appendf(&mut text, "S %s\n", e);
+    }
+    String::append(&mut text, &body);
+    match (write_file(&pjoin(store, "units"), &text))
+    {
+        Ok(_)  : Ok(()),
+        Err(e) : Err(sprintf("cannot write %s: %v", &pjoin(store, "units"), io_text(&e))),
+    }
+}
+
+fn indices(ref<Vec<StringView>, shared> w) : Option<Vec<u32>>
+{
+    Vec<u32> out = Vec::new();
+    for (usize i = 1; i < Vec::len(w); i += 1)
+    {
+        if (StringView::len(w[i]) == 0)
+        {
+            continue;
+        }
+        match (StringView::parse<u32>(w[i]))
+        {
+            Ok(v)  : Vec::push(&mut out, v),
+            Err(_) : return None,
+        }
+    }
+    Some(out)
+}
+
+// D-0352 (stages D and E): the store's `units` file, read for a program's
+// build; none where there is none, it is another compiler's, or it does not
+// read.
+export fn read_units(StringView store) : Option<OpaqueIndex>
+{
+    String text = match (read_file(&pjoin(store, "units")))
+    {
+        Ok(t)  : t,
+        Err(_) : return None,
+    };
+    Vec<StringView> lines = StringView::split(&text, "\n");
+    if (Vec::len(&lines) < 2 || lines[0] != UNITS_HEAD || lines[1] != sprintf("header %s", &hash_of(generated_header())))
+    {
+        return None;
+    }
+    OpaqueIndex ix = no_opaque();
+    String key = String::new();
+    OpaqueUnit cur = OpaqueUnit {
+        .fns = Vec::new(),
+        .protos = Vec::new(),
+        .arrive = Vec::new(),
+        .types = Vec::new(),
+        .clones = Vec::new(),
+        .targets = Vec::new(),
+        .spawns = false,
+        .makers = Vec::new(),
+        .need_names = Vec::new(),
+        .needs = Vec::new(),
+    };
+    for (usize li = 2; li < Vec::len(&lines); li += 1)
+    {
+        StringView l = lines[li];
+        if (StringView::len(l) < 1)
+        {
+            continue;
+        }
+        StringView rest = if (StringView::len(l) > 2) { &l[2..$] } else { "" };
+        u8 c = StringView::as_bytes(l)[0];
+        if (c == b'T')
+        {
+            Vec::push(&mut ix.types, String::copy(rest));
+        }
+        else if (c == b'C')
+        {
+            Vec::push(&mut ix.clones, String::copy(rest));
+        }
+        else if (c == b'G')
+        {
+            Vec::push(&mut ix.targets, String::copy(rest));
+        }
+        else if (c == b'E')
+        {
+            HashSet::insert(&mut ix.fns, String::copy(rest));
+        }
+        else if (c == b'S')
+        {
+            HashSet::insert(&mut ix.guests, String::copy(rest));
+        }
+        else if (c == b'U')
+        {
+            key = String::copy(rest);
+            cur.fns = Vec::new();
+            cur.protos = Vec::new();
+        }
+        else if (c == b'p')
+        {
+            Vec::push(&mut cur.protos, String::copy(rest));
+        }
+        else if (c == b'f' && l != "form" && !StringView::starts_with(l, "form "))
+        {
+            Vec<StringView> w = StringView::split(l, " ");
+            for (usize i = 1; i < Vec::len(&w); i += 1)
+            {
+                Vec::push(&mut cur.fns, String::copy(w[i]));
+            }
+        }
+        else if (c == b'a')
+        {
+            Vec<StringView> w = StringView::split(l, " ");
+            cur.arrive = Vec::new();
+            for (usize i = 1; i < Vec::len(&w); i += 1)
+            {
+                Vec::push(&mut cur.arrive, String::copy(w[i]));
+            }
+        }
+        else if (c == b't')
+        {
+            cur.types = indices(&StringView::split(l, " "))?;
+        }
+        else if (c == b'c')
+        {
+            cur.clones = indices(&StringView::split(l, " "))?;
+        }
+        else if (c == b'g')
+        {
+            cur.targets = indices(&StringView::split(l, " "))?;
+        }
+        else if (c == b'x')
+        {
+            Vec<StringView> w = StringView::split(l, " ");
+            if (Vec::len(&w) != 8)
+            {
+                return None;
+            }
+            cur.spawns = w[1] == "1";
+            cur.makers = Vec::new();
+            for (usize i = 2; i < 8; i += 1)
+            {
+                Vec::push(&mut cur.makers, w[i] == "1");
+            }
+        }
+        else if (c == b'n')
+        {
+            // The unit's last line.
+            Vec<StringView> w = StringView::split(l, " ");
+            cur.need_names = Vec::new();
+            cur.needs = Vec::new();
+            for (usize i = 1; i < Vec::len(&w); i += 1)
+            {
+                usize eq = StringView::find(w[i], "=")?;
+                u64 need = match (StringView::parse<u64>(&w[i][eq + 1..$]))
+                {
+                    Ok(v)  : v,
+                    Err(_) : return None,
+                };
+                Vec::push(&mut cur.need_names, String::copy(&w[i][0..eq]));
+                Vec::push(&mut cur.needs, need);
+            }
+            if (StringView::len(&key) == 0)
+            {
+                return None;
+            }
+            HashMap::insert(&mut ix.units, String::clone(&key), clone(&cur));
+            key = String::new();
+        }
+    }
+    Some(ix)
+}
+
+// Whether the store's `units` file was made with the manifest of this hash.
+fn units_made_with(StringView store, StringView manifest_hash) : bool
+{
+    match (read_file(&pjoin(store, "units")))
+    {
+        Ok(t)  : StringView::contains(&t, &sprintf("\nform %s\n", manifest_hash)),
+        Err(_) : false,
+    }
+}
+
+// `cobc --build-std`: `std` lowered alone, not spawning and spawning, and its
+// library written for the four forms of a decided program under `store`.
+export fn build_std(StringView store) : Result<String, String>
+{
+    usize fns = 0;
+    usize forms = 0;
+    Option<UnitMode> no_units = None;
+    set_check_all();
+    Vec<HashMap<String, UnitSum>> sums = Vec::new();
+    Vec<String> form_hashes = Vec::new();
+    // The functions a later check found facts of for their callers
+    // (`Items::self_views`): a program checks their bodies itself.
+    HashSet<String> viewed = HashSet::new();
+    foreach (spawns in [false, true])
+    {
+        Checked prog = match (analyze(ROOT_SOURCE, "std-root.cb", &no_units, None))
+        {
+            Ok(c)  : c,
+            Err(r) : return Err(sprintf("std does not check alone: %s", &r.raw)),
+        };
+        for (usize i = 0; i < HashMap::len(&prog.table.self_views); i += 1)
+        {
+            if (Vec::len(HashMap::value_at(&prog.table.self_views, i)) > 0)
+            {
+                HashSet::insert(&mut viewed, String::clone(HashMap::key_at(&prog.table.self_views, i)));
+            }
+        }
+        Gen g = new_gen(prog);
+        g.pathless = true;
+        g.decided = true;
+        g.all_checks = false;
+        g.line_directives = false;
+        g.report_guards = false;
+        g.std_alone = true;
+        g.std_spawns = spawns;
+        u64 t0 = monotonic_ns();
+        Generated lowered = generate_parts(&mut g, false);
+        eprintf("cobc: --build-std: std lowered alone (%s) in %v ms\n", if (spawns) { "spawning" } else { "not spawning" }, (monotonic_ns() - t0) / 1000000);
+        match (&lowered.unsupported)
+        {
+            Some(why) : return Err(sprintf("std lowered alone: unsupported: %s", why)),
+            None      : {},
+        }
+        match (&lowered.kept)
+        {
+            Some(why) : return Err(sprintf("std lowered alone keeps paths: %s", why)),
+            None      : {},
+        }
+        HashMap<String, u64> lib_needs = HashMap::new();
+        HashSet<String> lib_checks = HashSet::new();
+        foreach (quiet in [true, false])
+        {
+            String form = form_prefix(quiet, spawns);
+            u64 t1 = monotonic_ns();
+            String fdir = pjoin(store, &hash_of(&form));
+            fns = write_library(&lowered, &form, &fdir, &mut lib_needs, &mut lib_checks)?;
+            match (read_file(&pjoin(&fdir, "manifest")))
+            {
+                Ok(t)  : Vec::push(&mut form_hashes, hash_of(&t)),
+                Err(e) : return Err(sprintf("cannot read back %s: %v", &pjoin(&fdir, "manifest"), io_text(&e))),
+            }
+            eprintf("cobc: --build-std: a form written in %v ms\n", (monotonic_ns() - t1) / 1000000);
+            forms += 1;
+        }
+        u64 t2 = monotonic_ns();
+        Vec::push(&mut sums, unit_summaries(&lowered, &lib_needs, &lib_checks));
+        eprintf("cobc: --build-std: the units summed in %v ms\n", (monotonic_ns() - t2) / 1000000);
+    }
+    HashMap<String, UnitSum> units = if (Vec::len(&sums) == 2) { merge_units(&sums[0], &sums[1]) } else { HashMap::new() };
+    // A function's body is left unchecked in a program where its plain unit
+    // is the library's.
+    Vec<String> unchecked = Vec::new();
+    // Of those, the ones a program keeps where its own code reaches them:
+    // every form of the function is short.
+    HashMap<String, usize> longest = HashMap::new();
+    for (usize i = 0; i < HashMap::len(&units); i += 1)
+    {
+        ref<String, shared> key = HashMap::key_at(&units, i);
+        match (StringView::find(key, "|#"))
+        {
+            Some(at) :
+            {
+                String name = String::copy(&key[0..at]);
+                usize l = HashMap::value_at(&units, i).lines;
+                usize was = match (HashMap::get(&longest, &name))
+                {
+                    Some(v) : *v,
+                    None    : 0,
+                };
+                if (l > was || !HashMap::contains(&longest, &name))
+                {
+                    HashMap::insert(&mut longest, name, l);
+                }
+            },
+            None     : {},
+        }
+    }
+    Vec<String> short = Vec::new();
+    for (usize i = 0; i < HashMap::len(&units); i += 1)
+    {
+        ref<String, shared> key = HashMap::key_at(&units, i);
+        match (StringView::strip_suffix(key, "|#0"))
+        {
+            Some(name) :
+            {
+                if (!HashSet::contains(&viewed, &String::copy(name)))
+                {
+                    Vec::push(&mut unchecked, String::copy(name));
+                    match (HashMap::get(&longest, &String::copy(name)))
+                    {
+                        Some(l) : if (*l <= GUEST_LINES) { Vec::push(&mut short, String::copy(name)); },
+                        None    : {},
+                    }
+                }
+            },
+            None       : {},
+        }
+    }
+    Vec::sort(&mut unchecked);
+    Vec::sort(&mut short);
+    write_units(store, &units, &unchecked, &short, &form_hashes)?;
+    usize gone = prune(store);
+    Ok(sprintf(
+        "compiled std: %v library functions, %v forms, %v units a program leaves whole, in %s (%v old files removed)",
+        fns,
+        forms,
+        HashMap::len(&units),
+        store,
+        gone
+    ))
+}
+
+// ---- a program's build ----
+
+fn count_of(ref<HashMap<String, usize>, shared> m, ref<String, shared> k) : usize
+{
+    match (HashMap::get(m, k))
+    {
+        Some(v) : *v,
+        None    : 0,
+    }
+}
+
+// The program's stack need of a `std` function: none known counts as none
+// allowed.
+fn need_of(ref<HashMap<String, u64>, shared> m, ref<String, shared> k) : u64
+{
+    match (HashMap::get(m, k))
+    {
+        Some(v) : *v,
+        None    : 0,
+    }
+}
+
+struct LibEntry
+{
+    String file;
+    String hash;
+    u64 need;
+    bool checks;
+}
+
+struct Manifest
+{
+    String header;
+    HashMap<String, LibEntry> fns;
+    // Each file's C file name and hash, and the files it calls into.
+    HashMap<String, String> cfile;
+    HashMap<String, String> chash;
+    HashMap<String, Vec<String>> uses;
+    HashMap<String, String> types;
+    // What the files copy, by name: the hash of each one's text.
+    HashMap<String, String> copies;
+}
+
+fn read_manifest(StringView text) : Option<Manifest>
+{
+    Vec<StringView> lines = StringView::split(text, "\n");
+    if (Vec::len(&lines) == 0 || lines[0] != MANIFEST_HEAD)
+    {
+        return None;
+    }
+    Manifest m = Manifest {
+        .header = String::new(),
+        .fns = HashMap::new(),
+        .cfile = HashMap::new(),
+        .chash = HashMap::new(),
+        .uses = HashMap::new(),
+        .types = HashMap::new(),
+        .copies = HashMap::new(),
+    };
+    foreach (l in &lines)
+    {
+        Vec<StringView> w = StringView::split(*l, " ");
+        if (Vec::len(&w) == 0)
+        {
+            continue;
+        }
+        if (w[0] == "header" && Vec::len(&w) == 2)
+        {
+            m.header = String::copy(w[1]);
+        }
+        else if (w[0] == "file" && Vec::len(&w) == 4)
+        {
+            HashMap::insert(&mut m.cfile, String::copy(w[1]), String::copy(w[2]));
+            HashMap::insert(&mut m.chash, String::copy(w[1]), String::copy(w[3]));
+        }
+        else if (w[0] == "uses" && Vec::len(&w) >= 2)
+        {
+            Vec<String> us = Vec::new();
+            for (usize i = 2; i < Vec::len(&w); i += 1)
+            {
+                Vec::push(&mut us, String::copy(w[i]));
+            }
+            HashMap::insert(&mut m.uses, String::copy(w[1]), us);
+        }
+        else if (w[0] == "fn" && Vec::len(&w) == 6)
+        {
+            u64 need = match (StringView::parse<u64>(w[4]))
+            {
+                Ok(v)  : v,
+                Err(_) : return None,
+            };
+            HashMap::insert(
+                &mut m.fns,
+                String::copy(w[1]),
+                LibEntry { .file = String::copy(w[2]), .hash = String::copy(w[3]), .need = need, .checks = w[5] == "1" },
+            );
+        }
+        else if (w[0] == "type" && Vec::len(&w) == 3)
+        {
+            HashMap::insert(&mut m.types, String::copy(w[1]), String::copy(w[2]));
+        }
+        else if (w[0] == "copy" && Vec::len(&w) == 3)
+        {
+            HashMap::insert(&mut m.copies, String::copy(w[1]), String::copy(w[2]));
+        }
+    }
+    Some(m)
+}
+
+// The program's C to compile (its `std` functions the library has left
+// out) and the library's objects to link with it.
+export struct StdPlan
+{
+    export String text;
+    export Vec<String> objects;
+}
+
+// One object of the library: its C file and where its object goes.
+struct ObjJob
+{
+    String c;
+    String obj;
+}
+
+fn compile_object(ObjJob j, Vec<String> argv) : Result<void, String>
+{
+    String tmp = sprintf("%s.tmp-%v-%v", &j.obj, process_id(), monotonic_ns());
+    Cmd cmd = Cmd::new(&argv[0]);
+    for (usize i = 1; i < Vec::len(&argv); i += 1)
+    {
+        Cmd::arg(&mut cmd, &argv[i]);
+    }
+    Cmd::arg(&mut cmd, "-c");
+    Cmd::arg(&mut cmd, "-o");
+    Cmd::arg(&mut cmd, &tmp);
+    Cmd::arg(&mut cmd, &j.c);
+    show(&cmd);
+    match (Cmd::output(&cmd))
+    {
+        Ok(o)  :
+        {
+            if (o.status != 0)
+            {
+                _ = remove_file(&tmp);
+                return Err(sprintf("%s: the C compiler failed on %s", &lossy(&o.stderr), &j.c));
+            }
+        },
+        Err(e) : return Err(sprintf("cannot run the C compiler: %v", io_text(&e))),
+    }
+    match (rename(&tmp, &j.obj))
+    {
+        Ok(_)  : Ok(()),
+        Err(e) :
+        {
+            _ = remove_file(&tmp);
+            // Another build placed the same object first.
+            if (exists(&j.obj)) { Ok(()) } else { Err(sprintf("cannot place %s: %v", &j.obj, io_text(&e))) }
+        },
+    }
+}
+
+// A thread's own copy of the command line (a thread is given values, not
+// references into its caller's).
+fn owned_argv(ref<Vec<String>, shared> argv) : Vec<String>
+{
+    Vec<String> v = Vec::new();
+    foreach (a in argv)
+    {
+        Vec::push(&mut v, String::clone(a));
+    }
+    v
+}
+
+fn run_object(ObjJob j, Vec<String> argv) : Result<void, String>
+{
+    compile_object(j, argv)
+}
+
+// The C compiler's command line for the library's objects, but for its
+// output and input: `facts`' flags, the level, the architecture, `-g`, and
+// one section per function, so that the link drops what is not called.
+fn object_argv(StringView cc, StringView opt, ref<Option<String>, shared> arch, bool debug, ref<CcFacts, shared> facts) : Vec<String>
+{
+    Vec<String> v = Vec::new();
+    Vec::push(&mut v, String::copy(cc));
+    foreach (f in &facts.flags)
+    {
+        Vec::push(&mut v, String::clone(f));
+    }
+    Vec::push(&mut v, String::copy(opt));
+    match (arch)
+    {
+        Some(a) : Vec::push(&mut v, String::clone(a)),
+        None    : {},
+    }
+    if (debug)
+    {
+        Vec::push(&mut v, "-g");
+    }
+    Vec::push(&mut v, "-ffunction-sections");
+    Vec::push(&mut v, "-fdata-sections");
+    v
+}
+
+// The key of an object: what it is compiled from and with (the C compiler's
+// identity and version and the whole command line but the file names).
+fn object_key(StringView chash, ref<Vec<String>, shared> argv, ref<CcFacts, shared> facts) : String
+{
+    String k = sprintf("%s\n%s\n%s\n", chash, &facts.identity, &facts.version);
+    foreach (a in argv)
+    {
+        String::append(&mut k, a);
+        String::push_ascii(&mut k, b'\n');
+    }
+    sprintf("%s-%s", chash, &hash_of(&k))
+}
+
+// The objects of `files` (and of every file they call into) in `store`,
+// compiled where missing, at most `jobs` at a time. Their paths.
+fn ensure_objects(
+    ref<Manifest, shared> m,
+    StringView dir,
+    StringView store,
+    ref<Vec<String>, shared> files,
+    ref<Vec<String>, shared> argv,
+    ref<CcFacts, shared> facts,
+) : Result<Vec<String>, String>
+{
+    // The closure over `uses`.
+    Vec<String> all = Vec::new();
+    Vec<String> todo = clone(files);
+    while (Vec::len(&todo) > 0)
+    {
+        String f = Option::unwrap(Vec::pop(&mut todo));
+        if (Vec::contains(&all, &f))
+        {
+            continue;
+        }
+        match (HashMap::get(&m.uses, &f))
+        {
+            Some(us) :
+            {
+                foreach (u in us)
+                {
+                    Vec::push(&mut todo, String::clone(u));
+                }
+            },
+            None     : {},
+        }
+        Vec::push(&mut all, f);
+    }
+    Vec::sort(&mut all);
+    String od = pjoin(store, "obj");
+    match (make_dir_all(&od))
+    {
+        Ok(_)  : {},
+        Err(e) : return Err(sprintf("cannot make %s: %v", &od, io_text(&e))),
+    }
+    Vec<String> objs = Vec::new();
+    Vec<ObjJob> jobs = Vec::new();
+    foreach (f in &all)
+    {
+        String chash = match (HashMap::get(&m.chash, f))
+        {
+            Some(h) : String::clone(h),
+            None    : return Err(sprintf("the manifest names no C file for %s", f)),
+        };
+        String c = pjoin(dir, Option::unwrap(HashMap::get(&m.cfile, f)));
+        String obj = pjoin(&od, &sprintf("%s.o", &object_key(&chash, argv, facts)));
+        if (!exists(&obj))
+        {
+            if (!exists(&c))
+            {
+                return Err(sprintf("the library's %s is gone", &c));
+            }
+            Vec::push(&mut jobs, ObjJob { .c = c, .obj = String::clone(&obj) });
+        }
+        Vec::push(&mut objs, obj);
+    }
+    usize width = cpu_count();
+    if (width < 1)
+    {
+        width = 1;
+    }
+    while (Vec::len(&jobs) > 0)
+    {
+        Vec<handle<Result<void, String>>> hs = Vec::new();
+        while (Vec::len(&jobs) > 0 && Vec::len(&hs) < width)
+        {
+            ObjJob j = Vec::remove(&mut jobs, 0);
+            Vec::push(&mut hs, spawn(run_object, j, owned_argv(argv)));
+        }
+        Option<String> failed = None;
+        while (Vec::len(&hs) > 0)
+        {
+            handle<Result<void, String>> h = Vec::remove(&mut hs, 0);
+            match (join(h))
+            {
+                Ok(_)  : {},
+                Err(e) :
+                {
+                    if (Option::is_none(&failed))
+                    {
+                        failed = Some(e);
+                    }
+                },
+            }
+        }
+        match (failed)
+        {
+            Some(e) : return Err(e),
+            None    : {},
+        }
+    }
+    Ok(objs)
+}
+
+// The program's C with the library's functions left out, and the library's
+// objects to link, where the library serves this program (`None`, with a
+// `-v` note saying why, where it does not). `full` is the program's C as
+// `gen::combined` writes it. `differs` is set where the reason is that a type
+// or an item the library copies has another text in this program, or that
+// the library has no form for it.
+export fn plan_program(
+    ref<Generated, shared> gen,
+    StringView full,
+    StringView store,
+    StringView cc,
+    StringView opt,
+    ref<Option<String>, shared> arch,
+    bool debug,
+    ref<CcFacts, shared> facts,
+    ref<bool, exclusive> differs,
+) : Option<StdPlan>
+{
+    if (Option::is_some(&gen.kept) || !gen.decided)
+    {
+        note("compiled std: not used (the program keeps paths; the library is of the decided form)");
+        return None;
+    }
+    String form = prefix(gen);
+    String dir = pjoin(store, &hash_of(&form));
+    Manifest m = match (read_file(&pjoin(&dir, "manifest")))
+    {
+        Ok(t) : match (read_manifest(&t))
+        {
+            Some(m) :
+            {
+                // Stage D: the units left to the library are those of this
+                // very library.
+                if (Vec::len(&gen.skipped) > 0 && !units_made_with(store, &hash_of(&t)))
+                {
+                    note("compiled std: not used (its `units` file is not of this library)");
+                    return None;
+                }
+                m
+            },
+            None    :
+            {
+                note("compiled std: not used (its manifest is not this compiler's format; `cobc --build-std` writes it)");
+                return None;
+            },
+        },
+        Err(_) :
+        {
+            note(&sprintf("compiled std: not used (none for this form in %s; `cobc --build-std` makes it)", store));
+            *differs = true;
+            return None;
+        },
+    };
+    if (m.header != hash_of(generated_header()))
+    {
+        note("compiled std: not used (it was made with another runtime interface; `cobc --build-std` makes it again)");
+        return None;
+    }
+    String types = sprintf("%s%s", &gen.fwd, &gen.types);
+    HashMap<String, String> th = type_hashes(&types);
+    for (usize i = 0; i < HashMap::len(&th); i += 1)
+    {
+        match (HashMap::get(&m.types, HashMap::key_at(&th, i)))
+        {
+            Some(h) :
+            {
+                if (*h != *HashMap::value_at(&th, i))
+                {
+                    note(&sprintf("compiled std: not used (the type %s differs from the library's)", HashMap::key_at(&th, i)));
+                    *differs = true;
+                    return None;
+                }
+            },
+            None    : {},
+        }
+    }
+    // Stage D: the functions the lowering left to the library are the
+    // library's.
+    HashSet<String> gone = HashSet::new();
+    foreach (n in &gen.skipped)
+    {
+        if (!HashMap::contains(&m.fns, n))
+        {
+            note(&sprintf("compiled std: not used (%s, left to the library, is not in this form of it)", n));
+            return None;
+        }
+        HashSet::insert(&mut gone, String::clone(n));
+    }
+    Vec<StringView> lines = StringView::split(full, "\n");
+    Vec<CItem> items = c_items(&lines);
+    // Each definition's name, the library's candidates (the same text, a
+    // stack need no larger than the program's analysis allowed), and who
+    // names what.
+    HashMap<String, usize> def_at = HashMap::new();
+    HashSet<String> out = HashSet::new();
+    usize differ = 0;
+    Vec<String> differ_names = Vec::new();
+    usize deeper = 0;
+    HashMap<String, usize> uses = HashMap::new();
+    HashMap<String, String> owner = HashMap::new();
+    HashMap<String, HashSet<String>> users = HashMap::new();
+    HashMap<String, Vec<String>> dispatch = HashMap::new();
+    HashMap<String, Vec<String>> calls = HashMap::new();
+    Vec<String> own_fns = Vec::new();
+    Vec<String> names = Vec::new();
+    for (usize k = 0; k < Vec::len(&items); k += 1)
+    {
+        ref<CItem, shared> it = &items[k];
+        // The library's copy of this item is the program's own text, or the
+        // library's functions were compiled against another.
+        if (it.def || !is_prototype(lines[it.first]))
+        {
+            match (defined_name(&lines, it))
+            {
+                Some(n) :
+                {
+                    match (HashMap::get(&m.copies, &n))
+                    {
+                        Some(h) :
+                        {
+                            if (*h != hash_of(&copy_text(&lines, it)))
+                            {
+                                note(&sprintf("compiled std: not used (the program's `%s` is not the one the library was compiled with)", &n));
+                                *differs = true;
+                                return None;
+                            }
+                        },
+                        None    : {},
+                    }
+                },
+                None    : {},
+            }
+        }
+        if (!it.def)
+        {
+            if (!is_prototype(lines[it.first]))
+            {
+                Vec::clear(&mut names);
+                for (usize m2 = it.first; m2 <= it.last; m2 += 1)
+                {
+                    std_names_in(lines[m2], &mut names);
+                }
+                foreach (t in &names)
+                {
+                    usize c = count_of(&uses, t);
+                    HashMap::insert(&mut uses, String::clone(t), c + 2);
+                    HashSet<String> none = HashSet::new();
+                    HashSet<String> us = Option::unwrap_or(HashMap::remove(&mut users, t), none);
+                    HashSet::insert(&mut us, "<table>");
+                    HashMap::insert(&mut users, String::clone(t), us);
+                }
+            }
+            continue;
+        }
+        String me = match (def_name(lines[it.first]))
+        {
+            Some(n) : String::copy(n),
+            None    : String::new(),
+        };
+        HashMap::insert(&mut def_at, String::clone(&me), k);
+        HashSet<String> refs = HashSet::new();
+        for (usize m2 = it.first + 1; m2 <= it.last; m2 += 1)
+        {
+            Vec::clear(&mut names);
+            std_names_in(lines[m2], &mut names);
+            foreach (t in &names)
+            {
+                if (*t == me)
+                {
+                    continue;
+                }
+                usize c = count_of(&uses, t);
+                HashMap::insert(&mut uses, String::clone(t), c + 1);
+                HashMap::insert(&mut owner, String::clone(t), String::clone(&me));
+                HashSet::insert(&mut refs, String::clone(t));
+            }
+        }
+        bool is_std = StringView::starts_with(&me, "f_std__");
+        {
+            Vec<String> cs = Vec::new();
+            for (usize i = 0; i < HashSet::len(&refs); i += 1)
+            {
+                Vec::push(&mut cs, String::clone(HashSet::key_at(&refs, i)));
+            }
+            Vec::sort(&mut cs);
+            HashMap::insert(&mut calls, String::clone(&me), cs);
+            if (!is_std)
+            {
+                Vec::push(&mut own_fns, String::clone(&me));
+            }
+        }
+        if (is_std)
+        {
+            bool all_twins = HashSet::len(&refs) > 0;
+            for (usize i = 0; i < HashSet::len(&refs); i += 1)
+            {
+                ref<String, shared> r = HashSet::key_at(&refs, i);
+                if (!StringView::ends_with(r, "__dir") && !StringView::ends_with(r, "__chk"))
+                {
+                    all_twins = false;
+                }
+            }
+            if (all_twins && body_lines(&lines, it) <= 4 && StringView::starts_with(lines[it.first], "static inline"))
+            {
+                Vec<String> rs = Vec::new();
+                for (usize i = 0; i < HashSet::len(&refs); i += 1)
+                {
+                    Vec::push(&mut rs, String::clone(HashSet::key_at(&refs, i)));
+                }
+                HashMap::insert(&mut dispatch, String::clone(&me), rs);
+            }
+            for (usize i = 0; i < HashSet::len(&refs); i += 1)
+            {
+                String r = String::clone(HashSet::key_at(&refs, i));
+                HashSet<String> none = HashSet::new();
+                HashSet<String> us = Option::unwrap_or(HashMap::remove(&mut users, &r), none);
+                HashSet::insert(&mut us, String::clone(&me));
+                HashMap::insert(&mut users, r, us);
+            }
+        }
+        match (HashMap::get(&m.fns, &me))
+        {
+            Some(e) :
+            {
+                if (hash_of(&def_text(&lines, it)) != e.hash)
+                {
+                    differ += 1;
+                    Vec::push(&mut differ_names, String::clone(&me));
+                }
+                else if (!e.checks && e.need > need_of(&gen.std_needs, &me))
+                {
+                    deeper += 1;
+                }
+                else
+                {
+                    HashSet::insert(&mut out, me);
+                }
+            },
+            None    : {},
+        }
+    }
+    // Kept in the program: a library function of at most `GUEST_LINES` lines
+    // that the program's own code reaches through functions that stay. The
+    // library's copy still serves the library's callers.
+    usize by_reach = 0;
+    {
+        HashSet<String> seen = HashSet::new();
+        Vec<String> todo = Vec::new();
+        foreach (f in &own_fns)
+        {
+            if (HashSet::insert(&mut seen, String::clone(f)))
+            {
+                Vec::push(&mut todo, String::clone(f));
+            }
+        }
+        while (Vec::len(&todo) > 0)
+        {
+            String f = Option::unwrap(Vec::pop(&mut todo));
+            Vec<String> cs = match (HashMap::get(&calls, &f))
+            {
+                Some(v) : clone(v),
+                None    : Vec::new(),
+            };
+            foreach (t in &cs)
+            {
+                if (!HashSet::insert(&mut seen, String::clone(t)))
+                {
+                    continue;
+                }
+                usize k = match (HashMap::get(&def_at, t))
+                {
+                    Some(k) : *k,
+                    None    : continue,
+                };
+                if (!HashMap::contains(&m.fns, t))
+                {
+                    Vec::push(&mut todo, String::clone(t));
+                }
+                else if (HashSet::contains(&out, t) && body_lines(&lines, &items[k]) <= GUEST_LINES)
+                {
+                    HashSet::remove(&mut out, t);
+                    by_reach += 1;
+                }
+            }
+        }
+    }
+    // Kept in the program as well: a library function of at most
+    // `CALLERS_LINES` lines whose `std` callers (seen through the dispatchers)
+    // all stay, or one named once, from a function that stays; the C compiler
+    // would have inlined it there.
+    usize by_callers = 0;
+    usize by_once = 0;
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        Vec<String> now = Vec::new();
+        for (usize i = 0; i < HashSet::len(&out); i += 1)
+        {
+            Vec::push(&mut now, String::clone(HashSet::key_at(&out, i)));
+        }
+        Vec::sort(&mut now);
+        foreach (n in &now)
+        {
+            HashSet<String> cs = callers_of(&users, &dispatch, n);
+            bool small = match (HashMap::get(&def_at, n))
+            {
+                Some(k) : body_lines(&lines, &items[*k]) <= CALLERS_LINES,
+                None    : false,
+            };
+            bool kept_callers = small && HashSet::len(&cs) > 0;
+            for (usize i = 0; i < HashSet::len(&cs); i += 1)
+            {
+                ref<String, shared> c = HashSet::key_at(&cs, i);
+                if (*c == "<table>" || HashSet::contains(&out, c))
+                {
+                    kept_callers = false;
+                }
+            }
+            bool once = count_of(&uses, n) == 1 && match (HashMap::get(&owner, n))
+            {
+                Some(o) : !HashSet::contains(&out, o),
+                None    : false,
+            };
+            if (kept_callers || once)
+            {
+                HashSet::remove(&mut out, n);
+                if (kept_callers) { by_callers += 1; } else { by_once += 1; }
+                changed = true;
+            }
+        }
+    }
+    if (HashSet::len(&out) == 0 && HashSet::len(&gone) == 0)
+    {
+        note("compiled std: not used (no std function of the program is the library's)");
+        return None;
+    }
+    // A function of the library the program defines itself must be its own
+    // (`static`), or the two would clash at the link.
+    for (usize i = 0; i < HashMap::len(&m.fns); i += 1)
+    {
+        ref<String, shared> n = HashMap::key_at(&m.fns, i);
+        if (HashSet::contains(&out, n))
+        {
+            continue;
+        }
+        match (HashMap::get(&def_at, n))
+        {
+            Some(k) :
+            {
+                if (!StringView::starts_with(lines[items[*k].first], "static") && !StringView::starts_with(lines[items[*k].first], "CB_SMALL"))
+                {
+                    note(&sprintf("compiled std: not used (the program defines %s with external linkage)", n));
+                    return None;
+                }
+            },
+            None    : {},
+        }
+    }
+    String text = String::new();
+    String::reserve(&mut text, StringView::len(full) + 256);
+    String::append(&mut text, STDLIB_MACRO);
+    HashSet<String> files_set = HashSet::new();
+    for (usize i = 0; i < HashSet::len(&gone); i += 1)
+    {
+        ref<String, shared> n = HashSet::key_at(&gone, i);
+        // One the program also keeps for its own code (above) is the
+        // program's own (`static`); the library's serves the library.
+        HashSet::insert(&mut files_set, String::clone(&Option::unwrap(HashMap::get(&m.fns, n)).file));
+    }
+    foreach (it in &items)
+    {
+        if (it.def)
+        {
+            match (def_name(lines[it.first]))
+            {
+                Some(n) :
+                {
+                    String name = String::copy(n);
+                    if (HashSet::contains(&out, &name))
+                    {
+                        HashSet::insert(&mut files_set, String::clone(&Option::unwrap(HashMap::get(&m.fns, &name)).file));
+                        continue;
+                    }
+                },
+                None    : {},
+            }
+            for (usize m2 = it.first; m2 <= it.last; m2 += 1)
+            {
+                String::append(&mut text, lines[m2]);
+                String::push_ascii(&mut text, b'\n');
+            }
+            continue;
+        }
+        StringView l = lines[it.first];
+        if (is_prototype(l) && library_head(l))
+        {
+            match (def_name(l))
+            {
+                Some(n) :
+                {
+                    String pn = String::copy(n);
+                    if (HashSet::contains(&out, &pn) || (HashSet::contains(&gone, &pn) && !HashMap::contains(&def_at, &pn)))
+                    {
+                        String::append(&mut text, &externalize(l));
+                        String::push_ascii(&mut text, b'\n');
+                        continue;
+                    }
+                },
+                None    : {},
+            }
+        }
+        for (usize m2 = it.first; m2 <= it.last; m2 += 1)
+        {
+            String::append(&mut text, lines[m2]);
+            String::push_ascii(&mut text, b'\n');
+        }
+    }
+    Vec<String> files = Vec::new();
+    for (usize i = 0; i < HashSet::len(&files_set); i += 1)
+    {
+        Vec::push(&mut files, String::clone(HashSet::key_at(&files_set, i)));
+    }
+    Vec::sort(&mut files);
+    Vec<String> argv = object_argv(cc, opt, arch, debug, facts);
+    match (ensure_objects(&m, &dir, store, &files, &argv, facts))
+    {
+        Ok(objs) :
+        {
+            note(&sprintf(
+                "compiled std: %v functions linked from %v of the library's files, %v of them never lowered here; kept in the program: %v whose text differs, %v deeper, %v reached by the program's own code, %v by their callers, %v called once",
+                HashSet::len(&out) + HashSet::len(&gone),
+                Vec::len(&objs),
+                HashSet::len(&gone),
+                differ,
+                deeper,
+                by_reach,
+                by_callers,
+                by_once
+            ));
+            if (Vec::len(&differ_names) > 0)
+            {
+                Vec::sort(&mut differ_names);
+                String l = "compiled std: the C functions whose text is not the library's:";
+                foreach (d in &differ_names)
+                {
+                    String::appendf(&mut l, " %s", d);
+                }
+                note(&l);
+            }
+            Some(StdPlan { .text = text, .objects = objs })
+        },
+        Err(e)   :
+        {
+            note(&sprintf("compiled std: not used (%s)", &e));
+            None
+        },
+    }
+}
+
+// The `std` functions that call `n`, seen through the dispatchers (a
+// dispatcher's own callers stand for it).
+fn callers_of(
+    ref<HashMap<String, HashSet<String>>, shared> users,
+    ref<HashMap<String, Vec<String>>, shared> dispatch,
+    StringView n,
+) : HashSet<String>
+{
+    HashSet<String> out = HashSet::new();
+    Vec<String> todo = Vec::new();
+    HashSet<String> seen = HashSet::new();
+    Vec::push(&mut todo, String::copy(n));
+    while (Vec::len(&todo) > 0)
+    {
+        String x = Option::unwrap(Vec::pop(&mut todo));
+        match (HashMap::get(users, &x))
+        {
+            Some(us) :
+            {
+                for (usize i = 0; i < HashSet::len(us); i += 1)
+                {
+                    ref<String, shared> u = HashSet::key_at(us, i);
+                    if (HashMap::contains(dispatch, u))
+                    {
+                        if (HashSet::insert(&mut seen, String::clone(u)))
+                        {
+                            Vec::push(&mut todo, String::clone(u));
+                        }
+                    }
+                    else
+                    {
+                        HashSet::insert(&mut out, String::clone(u));
+                    }
+                }
+            },
+            None     : {},
+        }
+    }
+    out
+}
+
+// The directory of the compiled `std` beside the runtime `lib_dir` (or
+// `COBALTC_STD_DIR`).
+export fn std_store(StringView lib_dir) : String
+{
+    match (env_var("COBALTC_STD_DIR"))
+    {
+        Ok(Some(d)) : d,
+        _           : pjoin(lib_dir, "std"),
+    }
+}
+
+// `cobc --build-std --objects`: every form's objects compiled now, with `cc`
+// at `opt`. How many there are.
+export fn compile_forms(StringView store, StringView cc, StringView opt, ref<CcFacts, shared> facts) : Result<usize, String>
+{
+    Option<String> no_arch = None;
+    Vec<String> argv = object_argv(cc, opt, &no_arch, false, facts);
+    usize n = 0;
+    foreach (quiet in [true, false])
+    {
+        foreach (spawns in [false, true])
+        {
+            String dir = pjoin(store, &hash_of(&form_prefix(quiet, spawns)));
+            Manifest m = match (read_file(&pjoin(&dir, "manifest")))
+            {
+                Ok(t) : match (read_manifest(&t))
+                {
+                    Some(m) : m,
+                    None    : return Err(sprintf("%s: not this compiler's manifest", &dir)),
+                },
+                Err(e) : return Err(sprintf("cannot read %s's manifest: %v", &dir, io_text(&e))),
+            };
+            Vec<String> files = Vec::new();
+            for (usize i = 0; i < HashMap::len(&m.cfile); i += 1)
+            {
+                Vec::push(&mut files, String::clone(HashMap::key_at(&m.cfile, i)));
+            }
+            Vec::sort(&mut files);
+            Vec<String> objs = ensure_objects(&m, &dir, store, &files, &argv, facts)?;
+            n += Vec::len(&objs);
+        }
+    }
+    Ok(n)
+}

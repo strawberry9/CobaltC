@@ -1,0 +1,392 @@
+// Update 220 (reports B18, C01, C02, C03, K01): one pass over the program's
+// bodies, after it is resolved and before it is checked, that gives every
+// later pass the same simple shapes of places and names.
+//
+// 1. Parentheses around a place are taken away: an assignment's target, a
+//    borrow's operand, a slice's base and the base of a field, an index or
+//    a `*` (`(x) = e`, `&mut (v)`, `(*r).f`). A parenthesis groups and means
+//    nothing more, so every scan that looks for a place by its shape sees
+//    the place itself.
+// 2. A local binding that shadows one still in scope (a `let`, a
+//    destructuring's name, a `match` arm's binder, a closure's parameter)
+//    gets a name of its own that source cannot spell, `NAME$sN`, and so do
+//    its uses: the checker's flow facts, keyed by name, then hold both
+//    bindings at once. Diagnostics show the source name (`source_name`).
+//    The bodies of `std` keep their names.
+
+import std;
+import ast;
+import items;
+
+// The source name of a name this pass made: `x$s3` is `x`.
+export fn source_name(StringView n) : StringView
+{
+    match (StringView::rfind(n, "$s"))
+    {
+        Some(k) :
+        {
+            slice<u8, shared> bs = StringView::as_bytes(n);
+            usize len = slice_len(bs);
+            if (k == 0 || k + 2 >= len)
+            {
+                return n;
+            }
+            for (usize j = k + 2; j < len; j += 1)
+            {
+                if (bs[j] < b'0' || bs[j] > b'9')
+                {
+                    return n;
+                }
+            }
+            &n[0..k]
+        },
+        None    : n,
+    }
+}
+
+// A diagnostic's text with each name this pass made shown as written.
+export fn source_names_in(StringView text) : String
+{
+    if (Option::is_none(&StringView::find(text, "$s")))
+    {
+        return String::copy(text);
+    }
+    String out = String::new();
+    slice<u8, shared> bs = StringView::as_bytes(text);
+    usize n = slice_len(bs);
+    usize i = 0;
+    while (i < n)
+    {
+        if (bs[i] == b'$' && i > 0 && ident_byte(bs[i - 1]) && i + 2 < n && bs[i + 1] == b's' && bs[i + 2] >= b'0' && bs[i + 2] <= b'9')
+        {
+            usize j = i + 2;
+            while (j < n && bs[j] >= b'0' && bs[j] <= b'9')
+            {
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        usize j = i;
+        while (j < n && bs[j] != b'$')
+        {
+            j += 1;
+        }
+        if (j == i)
+        {
+            j = i + 1;
+        }
+        String::append(&mut out, &text[i..j]);
+        i = j;
+    }
+    out
+}
+
+fn ident_byte(u8 c) : bool
+{
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+}
+
+struct Names
+{
+    // Innermost scope last: each source name declared in it, to the name
+    // it has in the checked program.
+    Vec<HashMap<String, String>> scopes;
+    usize next;
+    bool rename;
+}
+
+export fn normalize(ref<Items, exclusive> it)
+{
+    Vec<String> keys = Vec::new();
+    for (usize i = 0; i < HashMap::len(&it.fns); i += 1)
+    {
+        Vec::push(&mut keys, String::clone(HashMap::key_at(&it.fns, i)));
+    }
+    Vec::sort(&mut keys);
+    foreach (k in &keys)
+    {
+        ref<FnDecl, exclusive> f = Option::expect(HashMap::get_mut(&mut it.fns, k), "a function");
+        Names ns = Names { .scopes = Vec::new(), .next = 0, .rename = !StringView::starts_with(k, "std::") };
+        HashMap<String, String> top = HashMap::new();
+        foreach (p in &f.params)
+        {
+            HashMap::insert(&mut top, String::clone(&p.name), String::clone(&p.name));
+        }
+        Vec::push(&mut ns.scopes, top);
+        n_block(&mut ns, &mut f.body);
+    }
+}
+
+fn visible(ref<Names, shared> ns, ref<String, shared> n) : Option<String>
+{
+    usize k = Vec::len(&ns.scopes);
+    while (k > 0)
+    {
+        k -= 1;
+        match (HashMap::get(&ns.scopes[k], n))
+        {
+            Some(m) : return Some(String::clone(m)),
+            None    : {},
+        }
+    }
+    None
+}
+
+// `n` declared in the innermost scope: its name in the checked program.
+fn declare(ref<Names, exclusive> ns, ref<String, shared> n) : String
+{
+    String m = if (ns.rename && !StringView::starts_with(n, "$") && n != "_" && Option::is_some(&visible(ns, n)))
+    {
+        ns.next += 1;
+        sprintf("%s$s%v", n, ns.next)
+    }
+    else
+    {
+        String::clone(n)
+    };
+    usize last = Vec::len(&ns.scopes) - 1;
+    HashMap::insert(&mut ns.scopes[last], String::clone(n), String::clone(&m));
+    m
+}
+
+fn push_scope(ref<Names, exclusive> ns)
+{
+    Vec::push(&mut ns.scopes, HashMap::new());
+}
+
+fn pop_scope(ref<Names, exclusive> ns)
+{
+    _ = Vec::pop(&mut ns.scopes);
+}
+
+fn n_block(ref<Names, exclusive> ns, ref<Block, exclusive> b)
+{
+    push_scope(ns);
+    for (usize i = 0; i < Vec::len(&b.stmts); i += 1)
+    {
+        match (&mut b.stmts[i])
+        {
+            Stmt::SLet(l)         :
+            {
+                ref<LetStmt, exclusive> ls = Box::get_mut(l);
+                match (&mut ls.init)
+                {
+                    Some(e) : n_expr(ns, e),
+                    None    : {},
+                }
+                ls.name = declare(ns, &ls.name);
+            },
+            Stmt::SDestructure(d) :
+            {
+                ref<DestructureStmt, exclusive> ds = Box::get_mut(d);
+                n_expr(ns, &mut ds.init);
+                // `fields` are the bindings (`names` the fields they take).
+                for (usize k = 0; k < Vec::len(&ds.fields); k += 1)
+                {
+                    String m = declare(ns, &ds.fields[k]);
+                    ds.fields[k] = m;
+                }
+            },
+            Stmt::SExpr(e)        : n_expr(ns, Box::get_mut(e)),
+            Stmt::SBlockLike(e)   : n_expr(ns, Box::get_mut(e)),
+        }
+    }
+    match (&mut b.tail)
+    {
+        Some(t) : n_expr(ns, Box::get_mut(t)),
+        None    : {},
+    }
+    pop_scope(ns);
+}
+
+// Parentheses around the place `e` taken away.
+fn unparen(ref<Expr, exclusive> e)
+{
+    while (true)
+    {
+        bool paren = match (&e.kind)
+        {
+            ExprKind::EParen(_) : true,
+            _                   : false,
+        };
+        if (!paren)
+        {
+            return;
+        }
+        Expr inner = match (replace(&mut e.kind, ExprKind::EUnit))
+        {
+            ExprKind::EParen(x) : Box::into_inner(x),
+            _                   : return,
+        };
+        *e = inner;
+    }
+}
+
+fn n_expr(ref<Names, exclusive> ns, ref<Expr, exclusive> e)
+{
+    match (&mut e.kind)
+    {
+        ExprKind::EPath(b)        :
+        {
+            ref<PathExpr, exclusive> pb = Box::get_mut(b);
+            if (Vec::len(&pb.segs) == 1 && Vec::len(&pb.targs) == 0)
+            {
+                match (visible(ns, &pb.segs[0]))
+                {
+                    Some(m) : pb.segs[0] = m,
+                    None    : {},
+                }
+            }
+        },
+        ExprKind::EStructLit(b)   :
+        {
+            ref<StructLitExpr, exclusive> s = Box::get_mut(b);
+            for (usize i = 0; i < Vec::len(&s.fields); i += 1)
+            {
+                n_expr(ns, &mut s.fields[i].value);
+            }
+        },
+        ExprKind::EArrayLit(es)   :
+        {
+            for (usize i = 0; i < Vec::len(es); i += 1)
+            {
+                n_expr(ns, &mut es[i]);
+            }
+        },
+        ExprKind::EArrayRepeat(b) : n_expr(ns, &mut Box::get_mut(b).value),
+        ExprKind::EUnary(b)       : n_expr(ns, &mut Box::get_mut(b).e),
+        ExprKind::EBorrow(b)      :
+        {
+            unparen(&mut Box::get_mut(b).e);
+            n_expr(ns, &mut Box::get_mut(b).e);
+        },
+        ExprKind::ESliceOf(b)     :
+        {
+            ref<SliceExpr, exclusive> s = Box::get_mut(b);
+            unparen(&mut s.base);
+            n_expr(ns, &mut s.base);
+            n_expr(ns, &mut s.lo);
+            n_expr(ns, &mut s.hi);
+        },
+        ExprKind::EDeref(x)       :
+        {
+            unparen(Box::get_mut(x));
+            n_expr(ns, Box::get_mut(x));
+        },
+        ExprKind::EField(b)       :
+        {
+            unparen(&mut Box::get_mut(b).e);
+            n_expr(ns, &mut Box::get_mut(b).e);
+        },
+        ExprKind::EIndex(b)       :
+        {
+            unparen(&mut Box::get_mut(b).a);
+            n_expr(ns, &mut Box::get_mut(b).a);
+            n_expr(ns, &mut Box::get_mut(b).b);
+        },
+        ExprKind::EAssign(b)      :
+        {
+            unparen(&mut Box::get_mut(b).a);
+            n_expr(ns, &mut Box::get_mut(b).a);
+            n_expr(ns, &mut Box::get_mut(b).b);
+        },
+        ExprKind::EPropagate(x)   : n_expr(ns, Box::get_mut(x)),
+        ExprKind::EParen(x)       : n_expr(ns, Box::get_mut(x)),
+        ExprKind::EBinary(b)      :
+        {
+            n_expr(ns, &mut Box::get_mut(b).a);
+            n_expr(ns, &mut Box::get_mut(b).b);
+        },
+        ExprKind::ECall(b)        :
+        {
+            ref<CallExpr, exclusive> c = Box::get_mut(b);
+            n_expr(ns, &mut c.callee);
+            for (usize i = 0; i < Vec::len(&c.args); i += 1)
+            {
+                n_expr(ns, &mut c.args[i]);
+            }
+        },
+        ExprKind::EBlock(bl)      : n_block(ns, bl),
+        ExprKind::EUnsafe(bl)     : n_block(ns, bl),
+        ExprKind::EIf(b)          :
+        {
+            ref<IfExpr, exclusive> x = Box::get_mut(b);
+            n_expr(ns, &mut x.cond);
+            n_block(ns, &mut x.then_);
+            match (&mut x.else_)
+            {
+                Some(el) : n_expr(ns, el),
+                None     : {},
+            }
+        },
+        ExprKind::EWhile(b)       :
+        {
+            ref<WhileExpr, exclusive> w = Box::get_mut(b);
+            n_expr(ns, &mut w.cond);
+            n_block(ns, &mut w.body);
+            match (&mut w.step)
+            {
+                Some(s) : n_expr(ns, s),
+                None    : {},
+            }
+        },
+        ExprKind::EMatch(b)       :
+        {
+            ref<MatchExpr, exclusive> m = Box::get_mut(b);
+            n_expr(ns, &mut m.scrut);
+            for (usize i = 0; i < Vec::len(&m.arms); i += 1)
+            {
+                ref<Arm, exclusive> a = &mut m.arms[i];
+                match (&mut a.lit)
+                {
+                    Some(l) : n_expr(ns, Box::get_mut(l)),
+                    None    : {},
+                }
+                push_scope(ns);
+                match (&a.binder)
+                {
+                    Some(bn) :
+                    {
+                        String nm = declare(ns, bn);
+                        a.binder = Some(nm);
+                    },
+                    None     : {},
+                }
+                n_expr(ns, Box::get_mut(&mut a.body));
+                pop_scope(ns);
+            }
+        },
+        ExprKind::EReturn(r)      :
+        {
+            match (r)
+            {
+                Some(x) : n_expr(ns, Box::get_mut(x)),
+                None    : {},
+            }
+        },
+        ExprKind::EClosure(b)     :
+        {
+            ref<ClosureExpr, exclusive> c = Box::get_mut(b);
+            for (usize i = 0; i < Vec::len(&c.captures); i += 1)
+            {
+                match (visible(ns, &c.captures[i]))
+                {
+                    Some(m) : c.captures[i] = m,
+                    None    : {},
+                }
+            }
+            // The body sees its captures (by the names they now have) and
+            // its parameters, which may shadow a binding outside.
+            push_scope(ns);
+            for (usize i = 0; i < Vec::len(&c.params); i += 1)
+            {
+                String m = declare(ns, &c.params[i].name);
+                c.params[i].name = m;
+            }
+            n_block(ns, &mut c.body);
+            pop_scope(ns);
+        },
+        _                         : {},
+    }
+}
