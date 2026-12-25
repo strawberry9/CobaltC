@@ -1,0 +1,136 @@
+# Update 219 (report 001's race, D-0257): a library's second C thread arrives
+# while the first is inside the library. The first C thread to call in (here
+# `busy`) is the library's main thread; before Update 219 it ran with the
+# runtime's locking off, and a second thread's first call turned locking on
+# under it (a data race in the runtime's own state, which ThreadSanitizer
+# reports and which could corrupt it: built with every check kept and run
+# under ThreadSanitizer, the Update 218 runtime reported it in 4 runs of 5,
+# in `rebuild_heap_pages` against the first thread's page map). Now locking
+# is on from the library's start. `busy` allocates, makes closures and
+# formats until the C side says the second thread has made all its calls
+# (`others_done`), and tells the C side it has started (`entered`) before
+# the second thread calls, so the two always overlap. Under each C compiler,
+# in the default build and with every check kept; the sums are one thread's.
+file lib.cb
+import std;
+
+unsafe extern fn entered();
+
+unsafe extern fn others_done() : u32;
+
+extern fn tally(u64 k) : u64
+{
+    Vec<u64> v = Vec::new();
+    Vec::push(&mut v, k);
+    Vec::push(&mut v, k + 1);
+    String s = sprintf("%v", k);
+    u64 add = k % 3;
+    auto f = move [add](u64 x) : u64 { x + add };
+    f(v[0]) + v[1] + widen<u64>(StringView::len(&s)) - add
+}
+
+fn others_running() : bool
+{
+    u32 d = unsafe
+    {
+        others_done()
+    };
+    d == 0
+}
+
+extern fn busy() : u64
+{
+    unsafe
+    {
+        entered();
+    }
+    u64 rounds = 0;
+    u64 n = 0;
+    while (rounds < 50 || others_running())
+    {
+        Vec<String> words = Vec::new();
+        foreach (i in 0..2000)
+        {
+            u64 add = widen<u64>(i) % 2;
+            auto f = move [add](u64 x) : u64 { x + add };
+            Vec::push(&mut words, sprintf("w%v", f(widen<u64>(i)) - add));
+        }
+        foreach (w in &words)
+        {
+            n += widen<u64>(StringView::len(w));
+        }
+        rounds += 1;
+    }
+    n / rounds
+}
+end
+file main.c
+#include <stdio.h>
+#include <stdint.h>
+#include <pthread.h>
+#include <sched.h>
+#include "lib.h"
+
+static volatile int in_busy;
+static volatile int done;
+
+void entered(void)
+{
+    __atomic_store_n(&in_busy, 1, __ATOMIC_RELEASE);
+}
+
+uint32_t others_done(void)
+{
+    return (uint32_t)__atomic_load_n(&done, __ATOMIC_ACQUIRE);
+}
+
+static void *first(void *arg)
+{
+    (void)arg;
+    return (void *)(uintptr_t)busy();
+}
+
+static void *second(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&in_busy, __ATOMIC_ACQUIRE))
+    {
+        sched_yield();
+    }
+    uint64_t s = 0;
+    for (uint64_t k = 0; k < 2000; k++)
+    {
+        s += tally(k);
+    }
+    __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+    return (void *)(uintptr_t)s;
+}
+
+int main(void)
+{
+    pthread_t a, b;
+    pthread_create(&a, NULL, first, NULL);
+    pthread_create(&b, NULL, second, NULL);
+    void *ra, *rb;
+    pthread_join(a, &ra);
+    pthread_join(b, &rb);
+    printf("busy %llu tally %llu\n", (unsigned long long)(uintptr_t)ra, (unsigned long long)(uintptr_t)rb);
+    cobalt_shutdown();
+    return 0;
+}
+end
+run $COBC --cc $CC --lib -o $DIR/liblib.a $DIR/lib.cb
+status 0
+set LIBS lib.h "(-L): "
+run $CC -O2 -w -o main.bin main.c -L. $LIBS
+status 0
+run ./main.bin
+status 0
+stdout-is busy 8890 tally 4006890\n
+run $COBC --all-checks --cc $CC --lib -o $DIR/liblib.a $DIR/lib.cb
+status 0
+run $CC -O2 -w -o main.bin main.c -L. $LIBS
+status 0
+run ./main.bin
+status 0
+stdout-is busy 8890 tally 4006890\n

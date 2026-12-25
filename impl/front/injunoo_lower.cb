@@ -1,0 +1,5638 @@
+// Injunoo (stage 1): the lowering of one checked body instance to the
+// Injunoo form (`injunoo_form`), construct by construct, with the types the
+// checker recorded (`InjRec`). The lowering fixes the order of evaluation
+// once: a place's indices before the value written to it, arguments left to
+// right into temporaries, an exclusive borrow argument made at the call
+// (after the later arguments, which only read its place or are refused at
+// it). A construct it does not model sets `not_modelled` (decision 11).
+
+import std;
+import ast;
+import items;
+import injunoo_form;
+
+struct LoopCtx
+{
+    Vec<usize> breaks;
+    Vec<usize> conts;
+    usize depth;
+}
+
+struct Lw
+{
+    // Decision 74: the simple statement being lowered, and the count.
+    usize stmt;
+    usize stmt_n;
+    IBody out;
+    HashMap<String, usize> ids;
+    Vec<Vec<usize>> scopes;
+    Vec<usize> open;
+    Vec<LoopCtx> loops;
+    Vec<usize> returns;
+    HashMap<String, u64> syms;
+    Vec<usize> borrowed_temps;
+    usize ntemps;
+    // The closure literals' capture modes, by the local a closure is bound to.
+    HashSet<String> closure_writers;
+    // A closure body's borrowed captures: named, they are what the capture
+    // refers to (`*c`).
+    HashSet<usize> auto_deref;
+    // The closure bodies met, each a body of its own.
+    Vec<IBody> subs;
+    // The facts that hold where points are now emitted, and their set's
+    // index (NONE: not yet recorded).
+    Vec<u64> facts;
+    usize fact_set;
+    // How deep points are now emitted inside calls' argument expressions.
+    usize arg_depth;
+    // Decision 117: the proposed ends still to be placed (`EndCtx`), and
+    // the bindings through which something named may hold what it holds: a
+    // borrow rooted at the binding, or a copy of it, was kept past its
+    // temporary (`roots_note`). Per temporary, the bindings it holds such a
+    // borrow of; and the temporaries that refer to a value which can hold
+    // no reference.
+    EndCtx ends;
+    HashSet<usize> kept_roots;
+    HashMap<usize, Vec<usize>> temp_roots;
+    HashSet<usize> plain_temps;
+}
+
+// Decision 117: what the lowering of one function (its closures' bodies
+// too) keeps of the ends proposed for it: the proposals by where they
+// stand (one table for each `CA_` kind, by key), the chains of each block,
+// which proposals a point stands for, the statements of each chain a point
+// stands for, the chains whose binding a borrow was rooted at when their
+// first statement was passed (which may end after a later one), and the
+// chains of the block being lowered with the statement now lowered.
+struct EndCtx
+{
+    bool on;
+    Vec<HashMap<usize, Vec<usize>>> at;
+    HashMap<usize, Vec<usize>> blocks;
+    Vec<bool> placed;
+    Vec<Vec<usize>> chain_keys;
+    HashSet<usize> tails;
+    Vec<usize> next_chains;
+    usize next_idx;
+}
+
+fn end_ctx_new() : EndCtx
+{
+    EndCtx { .on = false, .at = Vec::new(), .blocks = HashMap::new(), .placed = Vec::new(), .chain_keys = Vec::new(), .tails = HashSet::new(), .next_chains = Vec::new(), .next_idx = 0 }
+}
+
+fn end_ctx_of(ref<InjRec, shared> rec) : EndCtx
+{
+    EndCtx x = end_ctx_new();
+    if (Vec::len(&rec.cands) == 0 && Vec::len(&rec.chains) == 0)
+    {
+        return x;
+    }
+    x.on = true;
+    for (usize k = 0; k < 6; k += 1)
+    {
+        Vec::push(&mut x.at, HashMap::new());
+    }
+    for (usize c = 0; c < Vec::len(&rec.cands); c += 1)
+    {
+        usize a = widen<usize>(rec.cands[c].at);
+        Vec::push(HashMap::entry(&mut x.at[a], rec.cands[c].key, Vec::new()), c);
+        Vec::push(&mut x.placed, false);
+    }
+    for (usize c = 0; c < Vec::len(&rec.chains); c += 1)
+    {
+        if (rec.chains[c].from != NONE)
+        {
+            Vec::push(HashMap::entry(&mut x.blocks, rec.chains[c].block, Vec::new()), c);
+        }
+        Vec::push(&mut x.chain_keys, Vec::new());
+    }
+    x
+}
+
+// A block's key, as the checker's `block_key`.
+fn inj_block_key(ref<Block, shared> blk) : usize
+{
+    for (usize i = 0; i < Vec::len(&blk.stmts); i += 1)
+    {
+        usize id = match (&blk.stmts[i])
+        {
+            Stmt::SLet(l) : match (&Box::get(l).init)
+            {
+                Some(e) : e.id,
+                None    : 0,
+            },
+            Stmt::SDestructure(d) : Box::get(d).init.id,
+            Stmt::SExpr(e)        : Box::get(e).id,
+            Stmt::SBlockLike(e)   : Box::get(e).id,
+        };
+        if (id != 0)
+        {
+            return id;
+        }
+    }
+    match (&blk.tail)
+    {
+        Some(e) : Box::get(e).id,
+        None    : 0,
+    }
+}
+
+// Decision 117: a point for the proposed end `c` (of mark `mark`): the
+// place of the binding it names (or of a field path of one, `s.r`). False
+// where no point can stand for it (the binding is not in scope, the path
+// goes through a reference, the place is not reached).
+fn cand_point(ref<Lw, exclusive> lw, ICand c, usize mark) : bool
+{
+    if (Vec::len(&lw.open) == 0)
+    {
+        return false;
+    }
+    Vec<StringView> parts = StringView::split(&c.name, ".");
+    if (Vec::len(&parts) == 0)
+    {
+        return false;
+    }
+    usize id = local_of(lw, parts[0]);
+    if (id == NONE || (Vec::len(&parts) > 1 && lw.out.locals[id].is_ref))
+    {
+        return false;
+    }
+    usize p = place_of(lw, id);
+    for (usize k = 1; k < Vec::len(&parts); k += 1)
+    {
+        String f = String::copy(parts[k]);
+        u64 fs = sym(lw, &f);
+        p = ext(lw, p, PJ_FIELD, fs, 0);
+    }
+    usize ci = Vec::len(&lw.out.cands);
+    if (c.line == 0 && Vec::len(&lw.out.points) > 0)
+    {
+        c.line = lw.out.points[Vec::len(&lw.out.points) - 1].line;
+    }
+    Point q = pt(K_CAND, NONE, NONE, c.line, 0);
+    q.call = ci;
+    usize at = emit(lw, q);
+    ICand x = c;
+    x.local = id;
+    x.place = p;
+    x.point = at;
+    x.mark = mark;
+    Vec::push(&mut lw.out.cands, x);
+    Vec::push(&mut lw.out.marks[mark], ci);
+    true
+}
+
+fn cand_mark(ref<Lw, exclusive> lw) : usize
+{
+    Vec::push(&mut lw.out.marks, Vec::new());
+    Vec::len(&lw.out.marks) - 1
+}
+
+fn icand_of(ref<InjCand, shared> c, usize src, bool tail) : ICand
+{
+    ICand {
+            .at = c.at,
+            .key = c.key,
+            .table = c.table,
+            .rule = c.rule,
+            .name = String::clone(&c.name),
+            .chain = c.chain,
+            .line = c.line,
+            .local = NONE,
+            .place = NONE,
+            .point = NONE,
+            .mark = NONE,
+            .tail = tail,
+            .ends = false,
+            .src = src,
+            .supp = c.supp,
+    }
+}
+
+// Decision 117: the ends proposed at `key` in the way `at` (not those after
+// a statement, `cands_after`), one mark for all of them.
+fn cands_at(ref<Lw, exclusive> lw, ref<InjRec, shared> rec, u8 at, usize key)
+{
+    if (!lw.ends.on)
+    {
+        return;
+    }
+    Vec<usize> cs = match (HashMap::get(&lw.ends.at[widen<usize>(at)], key))
+    {
+        Some(v) : clone(v),
+        None    : return,
+    };
+    usize mark = cand_mark(lw);
+    foreach (c in &cs)
+    {
+        if (lw.ends.placed[*c])
+        {
+            continue;
+        }
+        if (cand_point(lw, icand_of(&rec.cands[*c], *c, false), mark))
+        {
+            lw.ends.placed[*c] = true;
+        }
+    }
+}
+
+// Decision 117: the ends proposed after the statement of key `key`,
+// statement `idx` of the block whose chains are `chains`: each chain whose
+// last mention it is, and each whose binding may still be held through
+// since an earlier one (one mark); the releases (one mark); the quiet
+// holders (one mark).
+fn cands_after(ref<Lw, exclusive> lw, ref<InjRec, shared> rec, usize key, ref<Vec<usize>, shared> chains, usize idx)
+{
+    if (!lw.ends.on)
+    {
+        return;
+    }
+    if (Vec::len(chains) > 0)
+    {
+        usize mark = cand_mark(lw);
+        foreach (c in chains)
+        {
+            ref<InjChain, shared> ch = &rec.chains[*c];
+            if (ch.from > idx || (ch.from < idx && !HashSet::contains(&lw.ends.tails, *c)))
+            {
+                continue;
+            }
+            ICand x = ICand {
+                    .at = CA_AFTER,
+                    .key = key,
+                    .table = ch.table,
+                    .rule = CR_END,
+                    .name = String::clone(&ch.name),
+                    .chain = *c,
+                    .line = ch.line,
+                    .local = NONE,
+                    .place = NONE,
+                    .point = NONE,
+                    .mark = NONE,
+                    .tail = ch.from < idx,
+                    .ends = false,
+                    .src = NONE,
+                    .supp = ch.supp,
+            };
+            if (ch.from == idx)
+            {
+                // A borrow rooted at the binding was kept: it may be held
+                // through after this statement.
+                usize id = local_of(lw, &ch.name);
+                if (id != NONE && HashSet::contains(&lw.kept_roots, id))
+                {
+                    HashSet::insert(&mut lw.ends.tails, *c);
+                }
+            }
+            if (cand_point(lw, x, mark))
+            {
+                Vec::push(&mut lw.ends.chain_keys[*c], key);
+            }
+        }
+    }
+    Vec<usize> cs = match (HashMap::get(&lw.ends.at[widen<usize>(CA_AFTER)], key))
+    {
+        Some(v) : clone(v),
+        None    : return,
+    };
+    for (usize pass = 0; pass < 2; pass += 1)
+    {
+        usize mark = NONE;
+        foreach (c in &cs)
+        {
+            bool release = rec.cands[*c].table == ET_RELEASES;
+            if (lw.ends.placed[*c] || release != (pass == 0))
+            {
+                continue;
+            }
+            if (mark == NONE)
+            {
+                mark = cand_mark(lw);
+            }
+            if (cand_point(lw, icand_of(&rec.cands[*c], *c, false), mark))
+            {
+                lw.ends.placed[*c] = true;
+            }
+        }
+    }
+}
+
+// ---- types ----
+
+fn named_of(ref<Type, shared> t) : Option<ref<NamedTy, shared>> from t
+{
+    match (t)
+    {
+        Type::TNamed(nb) : Some(Box::get(nb)),
+        _                : None,
+    }
+}
+
+fn is_marker_name(ref<NamedTy, shared> n) : bool
+{
+    Vec::len(&n.args) == 0 && StringView::starts_with(&n.name, "$")
+}
+
+// Whether a value of `t` may hold a loan (a reference, a slice, a view, a
+// `fn` value or closure, a guard, a handle, in any part); a type parameter
+// still opaque may.
+export fn ty_holds(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    ty_holds_d(it, t, 0)
+}
+
+fn ty_holds_d(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 12)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TRef(_)     : true,
+        Type::TSlice(_)   : true,
+        Type::TFn(_)      : true,
+        Type::TClosure(_) : true,
+        Type::THandle(_)  : true,
+        Type::TGuard(_)   : true,
+        Type::TArray(b)   : ty_holds_d(it, &Box::get(b).inner, depth + 1),
+        Type::TMutex(b)   : ty_holds_d(it, Box::get(b), depth + 1),
+        Type::TNamed(b)   :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (is_marker_name(n))
+            {
+                return true;
+            }
+            match (HashMap::get(&it.hold_info, &n.name))
+            {
+                Some(r) :
+                {
+                    if (!r.exact || Vec::len(&n.args) != r.arity)
+                    {
+                        return true;
+                    }
+                    if (r.own)
+                    {
+                        return true;
+                    }
+                    for (usize k = 0; k < Vec::len(&r.params); k += 1)
+                    {
+                        if (r.params[k] < Vec::len(&n.args) && ty_holds_d(it, &n.args[r.params[k]], depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                },
+                None    :
+                {
+                    for (usize k = 0; k < Vec::len(&n.args); k += 1)
+                    {
+                        if (ty_holds_d(it, &n.args[k], depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                },
+            }
+        },
+        _                 : false,
+    }
+}
+
+// Whether a value of `t` is copied (not a resource); a reference is.
+export fn ty_copy(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    !ty_resource_d(it, t, 0)
+}
+
+fn ty_resource_d(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 12)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::THandle(_) : true,
+        Type::TMutex(_)  : true,
+        Type::TGuard(_)  : true,
+        Type::TArray(b)  : ty_resource_d(it, &Box::get(b).inner, depth + 1),
+        Type::TNamed(b)  :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (is_marker_name(n))
+            {
+                return true;
+            }
+            match (HashMap::get(&it.res_info, &n.name))
+            {
+                Some(r) :
+                {
+                    if (!r.exact || Vec::len(&n.args) != r.arity)
+                    {
+                        return true;
+                    }
+                    if (r.own)
+                    {
+                        return true;
+                    }
+                    for (usize k = 0; k < Vec::len(&r.params); k += 1)
+                    {
+                        if (r.params[k] < Vec::len(&n.args) && ty_resource_d(it, &n.args[r.params[k]], depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                },
+                None    : false,
+            }
+        },
+        _                : false,
+    }
+}
+
+// 0: not a reference; 1: a shared one (a reference, a slice, a view);
+// 2: an exclusive one (a guard reaches its mutex's value exclusively).
+export fn ty_ref(ref<Type, shared> t) : u32
+{
+    match (t)
+    {
+        Type::TRef(b)   : if (Box::get(b).mode == Mode::Exclusive) { 2 } else { 1 },
+        Type::TSlice(b) : if (Box::get(b).mode == Mode::Exclusive) { 2 } else { 1 },
+        Type::TGuard(_) : 2,
+        Type::TNamed(b) : if (Box::get(b).name == "std::StringView" && Vec::len(&Box::get(b).args) == 0) { 1 } else { 0 },
+        _               : 0,
+    }
+}
+
+// Whether what a reference of type `t` refers to may hold a loan.
+fn ty_deep(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    match (t)
+    {
+        Type::TRef(b)   : ty_holds(it, &Box::get(b).inner),
+        Type::TSlice(b) : ty_holds(it, &Box::get(b).inner),
+        Type::TGuard(b) : ty_holds(it, Box::get(b)),
+        _               : false,
+    }
+}
+
+fn subst_ty(ref<Type, shared> t, ref<Vec<String>, shared> ps, ref<Vec<Type>, shared> args) : Type
+{
+    match (t)
+    {
+        Type::TNamed(nb) :
+        {
+            ref<NamedTy, shared> n = Box::get(nb);
+            if (Vec::len(&n.args) == 0)
+            {
+                for (usize k = 0; k < Vec::len(ps) && k < Vec::len(args); k += 1)
+                {
+                    if (n.name == ps[k])
+                    {
+                        return clone(&args[k]);
+                    }
+                }
+                return clone(t);
+            }
+            Vec<Type> xs = Vec::new();
+            foreach (a in &n.args)
+            {
+                Vec::push(&mut xs, subst_ty(a, ps, args));
+            }
+            Type::TNamed(Box::new(NamedTy { .name = String::clone(&n.name), .args = xs }))
+        },
+        Type::TRef(b)    : Type::TRef(Box::new(ModedTy { .inner = subst_ty(&Box::get(b).inner, ps, args), .mode = Box::get(b).mode })),
+        Type::TSlice(b)  : Type::TSlice(Box::new(ModedTy { .inner = subst_ty(&Box::get(b).inner, ps, args), .mode = Box::get(b).mode })),
+        Type::TArray(b)  : Type::TArray(Box::new(SizedTy { .inner = subst_ty(&Box::get(b).inner, ps, args), .n = Box::get(b).n })),
+        _                : clone(t),
+    }
+}
+
+fn sym(ref<Lw, exclusive> lw, StringView s) : u64
+{
+    match (HashMap::get(&lw.syms, s))
+    {
+        Some(v) : return *v,
+        None    : {},
+    }
+    u64 v = widen<u64>(Vec::len(&lw.out.syms));
+    HashMap::insert(&mut lw.syms, String::copy(s), v);
+    Vec::push(&mut lw.out.syms, String::copy(s));
+    v
+}
+
+// The slots of a value of `t` at `path`: one per field path that holds
+// loans, to the depth of a program's own structs (three levels); any other
+// value that holds loans is one slot.
+fn add_slots(
+    ref<Lw, exclusive> lw,
+    ref<Items, shared> it,
+    ref<Type, shared> t,
+    Vec<u64> path,
+    usize depth,
+    ref<Vec<Vec<u64>>, exclusive> out,
+)
+{
+    if (!ty_holds(it, t))
+    {
+        return;
+    }
+    if (depth < 3)
+    {
+        match (named_of(t))
+        {
+            Some(n) :
+            {
+                if (!StringView::starts_with(&n.name, "std::"))
+                {
+                    match (HashMap::get(&it.structs, &n.name))
+                    {
+                        Some(sd) :
+                        {
+                            usize before = Vec::len(out);
+                            for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                            {
+                                Type ft = subst_ty(&sd.fields[k].ty, &sd.type_params, &n.args);
+                                if (ty_holds(it, &ft))
+                                {
+                                    Vec<u64> p = clone(&path);
+                                    Vec::push(&mut p, sym(lw, &sd.fields[k].name));
+                                    add_slots(lw, it, &ft, p, depth + 1, out);
+                                }
+                            }
+                            if (Vec::len(out) > before)
+                            {
+                                return;
+                            }
+                        },
+                        None     : {},
+                    }
+                }
+            },
+            None    : {},
+        }
+    }
+    Vec::push(out, path);
+}
+
+// Decision 101: the cells of what a parameter of type `t` refers to (the
+// fields of a struct of the program's that may hold a reference, into
+// `names`): 0 none, 1 those fields, 2 one cell for all of it. `byref`: `t`
+// is the referent itself (a closure's capture by reference).
+fn sv_param_cells(ref<Items, shared> it, Option<ref<Type, shared>> ot, bool byref, ref<Vec<String>, exclusive> names) : u32
+{
+    ref<Type, shared> t = match (ot)
+    {
+        Some(x) : x,
+        None    : return 2,
+    };
+    if (byref)
+    {
+        return sv_referent_cells(it, t, names);
+    }
+    match (t)
+    {
+        Type::TRef(b)   : sv_referent_cells(it, &Box::get(b).inner, names),
+        Type::TSlice(b) : if (ty_holds(it, &Box::get(b).inner)) { 2 } else { 0 },
+        Type::TGuard(b) : if (ty_holds(it, Box::get(b))) { 2 } else { 0 },
+        _               : 0,
+    }
+}
+
+fn sv_referent_cells(ref<Items, shared> it, ref<Type, shared> t, ref<Vec<String>, exclusive> names) : u32
+{
+    if (!ty_holds(it, t))
+    {
+        return 0;
+    }
+    match (named_of(t))
+    {
+        Some(n) :
+        {
+            if (StringView::starts_with(&n.name, "std::"))
+            {
+                return 2;
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        Type ft = subst_ty(&sd.fields[k].ty, &sd.type_params, &n.args);
+                        if (ty_holds(it, &ft))
+                        {
+                            Vec::push(names, String::clone(&sd.fields[k].name));
+                        }
+                    }
+                    if (Vec::len(names) == 0) { 2 } else { 1 }
+                },
+                None     : 2,
+            }
+        },
+        None    : 2,
+    }
+}
+
+// ---- locals, places, points ----
+
+fn new_local(
+    ref<Lw, exclusive> lw,
+    ref<Items, shared> it,
+    StringView name,
+    Option<ref<Type, shared>> t,
+    bool param,
+    bool temp,
+    usize line,
+    usize col,
+) : usize
+{
+    usize id = Vec::len(&lw.out.locals);
+    bool numbers = false;
+    bool is_ref = false;
+    bool is_view = false;
+    bool excl = false;
+    bool copy = true;
+    bool holds = true;
+    bool drop_uses = true;
+    bool drop_own = false;
+    bool is_guard = false;
+    bool end_holds = false;
+    bool excl_inside = true;
+    u32 carrier = 0;
+    bool shared_owner = false;
+    Vec<Vec<u64>> paths = Vec::new();
+    match (t)
+    {
+        Some(ty) :
+        {
+            carrier = ty_carrier(it, ty);
+            shared_owner = ty_shared_owner(it, ty, 0);
+            // Decision 95: a container of exclusive references whose end
+            // frees memory alone (`Vec<slice<u64, exclusive>>`) holds them
+            // while it is live, as one of shared references does; its end
+            // is no use of them. (Decision 47 held them to the block's
+            // end.)
+            drop_uses = ty_drop_reads(it, ty, false, 0);
+            drop_own = drop_uses && ty_drop_reads(it, ty, true, 0);
+            end_holds = !drop_uses && ty_has_fn(it, ty, 0);
+            excl_inside = ty_excl_inside(it, ty, 0);
+            u32 r = ty_ref(ty);
+            match (ty)
+            {
+                Type::TRef(_) : _ = HashSet::insert(&mut lw.out.plain_refs, id),
+                _             : is_view = r > 0,
+            }
+            is_guard = match (ty)
+            {
+                Type::TGuard(_) : true,
+                _               : false,
+            };
+            is_ref = r > 0;
+            excl = r == 2;
+            copy = ty_copy(it, ty);
+            holds = ty_holds(it, ty);
+            lw.out.passes_refs = lw.out.passes_refs || (holds && (ty_locks(it, ty) || ty_owns_lock(it, ty, 0)));
+            numbers = match (ty)
+            {
+                Type::TArray(b) : match (&Box::get(b).inner)
+                {
+                    Type::TInt(_) : true,
+                    _             : false,
+                },
+                _ : false,
+            };
+            add_slots(lw, it, ty, Vec::new(), 0, &mut paths);
+        },
+        None     :
+        {
+            lw.out.untyped += 1;
+            Vec::push(&mut paths, Vec::new());
+        },
+    }
+    usize slot0 = Vec::len(&lw.out.slots);
+    usize n = Vec::len(&paths);
+    while (true)
+    {
+        match (Vec::pop(&mut paths))
+        {
+            Some(p) : Vec::push(&mut lw.out.slots, Slot { .local = id, .path = p, .deref = false }),
+            None    : break,
+        }
+    }
+    Vec::push(
+        &mut lw.out.locals,
+        Local {
+                .name = String::copy(name),
+                .is_ref = is_ref,
+                .is_view = is_view,
+                .excl = excl,
+                .copy = copy,
+                .holds = holds,
+                .slot0 = slot0,
+                .nslots = n,
+                .param = param,
+                .temp = temp,
+                .stable = false,
+                .writes = 0,
+                .looped = Vec::len(&lw.loops) > 0,
+                .drop_uses = drop_uses,
+                .drop_own = drop_own,
+                .is_guard = is_guard,
+                .end_holds = end_holds,
+                .excl_inside = excl_inside,
+                .carrier = carrier,
+                .shared_owner = shared_owner,
+                .numbers = numbers,
+                .num_ptr = false,
+                .num_from = NONE,
+                .line = line,
+                .col = col,
+        },
+    );
+    id
+}
+
+// Whether a value of `t` holds an exclusive reference (or a guard).
+fn ty_excl_inside(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 6)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TRef(b)     : Box::get(b).mode == Mode::Exclusive,
+        Type::TSlice(b)   : Box::get(b).mode == Mode::Exclusive,
+        Type::TGuard(_)   : true,
+        Type::TFn(_)      : false,
+        Type::TClosure(_) : true,
+        Type::TArray(b)   : ty_excl_inside(it, &Box::get(b).inner, depth + 1),
+        Type::TNamed(b)   :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (is_marker_name(n))
+            {
+                return true;
+            }
+            if (!ty_holds(it, t))
+            {
+                return false;
+            }
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_excl_inside(it, &n.args[k], depth + 1))
+                {
+                    return true;
+                }
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        if (ty_excl_inside(it, &sd.fields[k].ty, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                if (ty_excl_inside(it, py, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _                 : false,
+    }
+}
+
+// Decision 94: a value of `t` holds an exclusive reference to something that
+// may itself hold a loan (so a callee given the value could store one
+// through it). `ty_excl_inside` with that test on each reference: an
+// `Option<ref<Vec<i64>, exclusive>>` holds one, and nothing can be stored
+// in what it refers to.
+fn ty_excl_deep(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 6)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TRef(b)     : Box::get(b).mode == Mode::Exclusive && ty_holds(it, &Box::get(b).inner),
+        Type::TSlice(b)   : Box::get(b).mode == Mode::Exclusive && ty_holds(it, &Box::get(b).inner),
+        Type::TGuard(_)   : true,
+        Type::TFn(_)      : false,
+        Type::TClosure(_) : true,
+        Type::TArray(b)   : ty_excl_deep(it, &Box::get(b).inner, depth + 1),
+        Type::TNamed(b)   :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (is_marker_name(n))
+            {
+                return true;
+            }
+            if (!ty_holds(it, t))
+            {
+                return false;
+            }
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_excl_deep(it, &n.args[k], depth + 1))
+                {
+                    return true;
+                }
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        if (ty_excl_deep(it, &sd.fields[k].ty, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                if (ty_excl_deep(it, py, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _                 : false,
+    }
+}
+
+// Whether a value of `t` holds references, and only shared ones: what is
+// read out of it through a reference is a copy that needs neither. (Out of
+// an exclusive reference it holds, it would be a reborrow, which lasts no
+// longer than the reference it was reached through.)
+fn ty_holds_shared(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    ty_holds(it, t) && !ty_gives_excl(it, t)
+}
+
+// Whether a result of type `t` may be, or hold, an exclusive reference.
+fn ty_gives_excl(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    ty_ref(t) == 2 || (ty_ref(t) == 0 && (ty_excl_inside(it, t, 0) || ty_has_fn(it, t, 0)))
+}
+
+// Whether copying a value of `t` may run a `clone` written in the program
+// for a type that holds references: such a copy may hold views of the
+// value it was made from (`H { .v = &h.name }`).
+fn clone_may_view(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    Vec<String> seen = Vec::new();
+    clone_may_view_d(it, t, &mut seen)
+}
+
+fn clone_may_view_d(ref<Items, shared> it, ref<Type, shared> t, ref<Vec<String>, exclusive> seen) : bool
+{
+    match (t)
+    {
+        Type::TRef(b)   : clone_may_view_d(it, &Box::get(b).inner, seen),
+        Type::TSlice(b) : clone_may_view_d(it, &Box::get(b).inner, seen),
+        Type::TArray(b) : clone_may_view_d(it, &Box::get(b).inner, seen),
+        Type::TNamed(b) :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (is_marker_name(n))
+            {
+                return false;
+            }
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (clone_may_view_d(it, &n.args[k], seen))
+                {
+                    return true;
+                }
+            }
+            if (StringView::starts_with(&n.name, "std::") || Vec::contains(&*seen, &n.name) || !ty_holds(it, t))
+            {
+                return false;
+            }
+            Vec::push(seen, String::clone(&n.name));
+            match (HashMap::get(&it.fns, &sprintf("%s::clone", &n.name)))
+            {
+                Some(f) :
+                {
+                    if (!f.derived)
+                    {
+                        return true;
+                    }
+                },
+                None    : {},
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        if (clone_may_view_d(it, &sd.fields[k].ty, seen))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(pt) :
+                            {
+                                if (clone_may_view_d(it, pt, seen))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _               : false,
+    }
+}
+
+// `clone(&x)`, `x` of a type with a `clone` of its own: a call of that
+// function. (Of a container of such values: a call that may give back all
+// its argument holds.)
+fn clone_callee(ref<Items, shared> it, ref<Type, shared> t, ref<CallInfo, exclusive> ci)
+{
+    ref<Type, shared> v = match (t)
+    {
+        Type::TRef(b) : &Box::get(b).inner,
+        _             : t,
+    };
+    match (v)
+    {
+        Type::TNamed(b) :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            String f = sprintf("%s::clone", &n.name);
+            if (HashMap::contains(&it.fns, &f))
+            {
+                ci.how = CALL_FN;
+                ci.key = if (Vec::len(&n.args) == 0) { String::clone(&f) } else { body_key(&f, &n.args) };
+                ci.fname = f;
+            }
+        },
+        _               : {},
+    }
+}
+
+// Whether a value of `t` may hold a closure (a `fn` value, in any part):
+// its captures live as long as it does (spec/15, D-0018; decision 67).
+fn ty_has_fn(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 6)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TFn(_)      : true,
+        Type::TClosure(_) : true,
+        Type::TArray(b)   : ty_has_fn(it, &Box::get(b).inner, depth + 1),
+        Type::TNamed(b)   :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (!ty_holds(it, t))
+            {
+                return false;
+            }
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_has_fn(it, &n.args[k], depth + 1))
+                {
+                    return true;
+                }
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        if (ty_has_fn(it, &sd.fields[k].ty, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(pt) :
+                            {
+                                if (ty_has_fn(it, pt, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                    false
+                },
+                None     : false,
+            }
+        },
+        _                 : false,
+    }
+}
+
+// Whether ending a value of `t` runs a destructor that may reach through a
+// reference it holds: a guard (unlocks its mutex), a type of the program's
+// with a `drop` function and references in it, or anything holding one.
+// A type parameter still opaque may be one, unless `known` asks for what
+// the type itself shows.
+fn ty_drop_reads(ref<Items, shared> it, ref<Type, shared> t, bool known, usize depth) : bool
+{
+    if (depth > 6)
+    {
+        return !known;
+    }
+    match (t)
+    {
+        Type::TGuard(_)  : true,
+        Type::THandle(_) : true,
+        Type::TArray(b)  : ty_drop_reads(it, &Box::get(b).inner, known, depth + 1),
+        Type::TMutex(b)  : ty_drop_reads(it, Box::get(b), known, depth + 1),
+        Type::TNamed(b)  :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (is_marker_name(n))
+            {
+                return !known;
+            }
+            if (!ty_holds(it, t))
+            {
+                return false;
+            }
+            if (!StringView::starts_with(&n.name, "std::") && HashMap::contains(&it.fns, &sprintf("%s::drop", &n.name)))
+            {
+                return true;
+            }
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_drop_reads(it, &n.args[k], known, depth + 1))
+                {
+                    return true;
+                }
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        if (ty_drop_reads(it, &sd.fields[k].ty, known, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(pt) :
+                            {
+                                if (ty_drop_reads(it, pt, known, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                    false
+                },
+                None     : false,
+            }
+        },
+        _                : false,
+    }
+}
+
+fn new_temp(ref<Lw, exclusive> lw, ref<Items, shared> it, Option<ref<Type, shared>> t, usize line, usize col) : usize
+{
+    lw.ntemps += 1;
+    String name = sprintf("$t%v", lw.ntemps);
+    new_local(lw, it, &name, t, false, true, line, col)
+}
+
+fn declare(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<String, shared> name, usize line, usize col) : usize
+{
+    usize id = new_local(lw, it, name, HashMap::get(&rec.locals, name), false, false, line, col);
+    bind(lw, name, id);
+    id
+}
+
+fn bind(ref<Lw, exclusive> lw, ref<String, shared> name, usize id)
+{
+    HashMap::insert(&mut lw.ids, String::clone(name), id);
+    usize d = Vec::len(&lw.scopes);
+    if (d > 0)
+    {
+        Vec::push(&mut lw.scopes[d - 1], id);
+    }
+}
+
+fn local_of(ref<Lw, shared> lw, StringView name) : usize
+{
+    match (HashMap::get(&lw.ids, name))
+    {
+        Some(v) : *v,
+        None    : NONE,
+    }
+}
+
+fn place_of(ref<Lw, exclusive> lw, usize root) : usize
+{
+    usize id = Vec::len(&lw.out.places);
+    Vec::push(&mut lw.out.places, Place { .root = root, .proj = Vec::new(), .holds = root >= Vec::len(&lw.out.locals) || lw.out.locals[root].holds });
+    id
+}
+
+fn ext(ref<Lw, exclusive> lw, usize p, u32 kind, u64 a, u64 b) : usize
+{
+    Vec<Proj> pr = clone(&lw.out.places[p].proj);
+    Vec::push(&mut pr, Proj { .kind = kind, .a = a, .b = b });
+    usize root = lw.out.places[p].root;
+    bool holds = kind == PJ_DEREF || lw.out.places[p].holds;
+    usize id = Vec::len(&lw.out.places);
+    Vec::push(&mut lw.out.places, Place { .root = root, .proj = pr, .holds = holds });
+    id
+}
+
+// `*p` when `p` is a reference (`r` from `ty_ref`); the projection's `a` is
+// 1 through a shared reference (a move of the reference leaves what it
+// refers to alone), else 0.
+fn deref_if_ref(ref<Lw, exclusive> lw, usize p, u32 r) : usize
+{
+    if (r == 0)
+    {
+        return p;
+    }
+    ext(lw, p, PJ_DEREF, if (r == 1) { 1 } else { 0 }, 0)
+}
+
+// The place `e` (lowered as `p`) gives its parts: through it, where it is a
+// reference, and what the object there may hold (`Place::holds`).
+fn base_of(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, usize p, ref<Expr, shared> e) : usize
+{
+    u32 r = is_ref_expr(rec, e);
+    usize b = deref_if_ref(lw, p, r);
+    match (ty_of(rec, e))
+    {
+        Some(t) :
+        {
+            if (r != 0 && ty_ref(t) != 0)
+            {
+                lw.out.places[b].holds = ty_deep(it, t);
+            }
+        },
+        None    : {},
+    }
+    b
+}
+
+fn pt(u32 kind, usize dst, usize src, usize line, usize col) : Point
+{
+    Point {
+            .kind = kind,
+            .dst = dst,
+            .src = src,
+            .excl = false,
+            .weak = false,
+            .args = Vec::new(),
+            .call = NONE,
+            .succ = Vec::new(),
+            .line = line,
+            .col = col,
+            .why = 0,
+            .facts = NONE,
+            .nested = false,
+            .argform = false,
+            .partner = NONE,
+            .measure = false,
+            .finds = false,
+            .cap = 0xFFFFFFFFFFFFFFFF,
+            .stmt = NONE,
+    }
+}
+
+// Whether a value of local `d` may keep a reference.
+fn may_keep(ref<Local, shared> d) : bool
+{
+    d.holds || d.is_ref || d.carrier != 0 || d.shared_owner
+}
+
+// Point `p` puts in place `dst` what the bindings `roots` are borrowed or
+// copied for: a temporary holds it, or it is kept.
+fn roots_put(ref<Lw, exclusive> lw, usize dst, ref<Vec<usize>, shared> roots)
+{
+    if (dst == NONE || Vec::len(roots) == 0)
+    {
+        return;
+    }
+    usize d = lw.out.places[dst].root;
+    bool thru = false;
+    foreach (x in &lw.out.places[dst].proj)
+    {
+        thru = thru || x.kind == PJ_DEREF;
+    }
+    if (!thru && !may_keep(&lw.out.locals[d]))
+    {
+        return;
+    }
+    bool temp = lw.out.locals[d].temp && !thru;
+    foreach (r in roots)
+    {
+        if (!temp)
+        {
+            HashSet::insert(&mut lw.kept_roots, *r);
+            continue;
+        }
+        ref<Vec<usize>, exclusive> had = HashMap::entry(&mut lw.temp_roots, d, Vec::new());
+        if (!Vec::contains(had, *r))
+        {
+            Vec::push(had, *r);
+        }
+    }
+}
+
+// The bindings a value read from local `r` is borrowed or copied from: the
+// binding itself (`own`), or what a temporary holds.
+fn roots_of(ref<Lw, shared> lw, usize r, bool own) : Vec<usize>
+{
+    if (!lw.out.locals[r].temp)
+    {
+        Vec<usize> out = Vec::new();
+        if (own)
+        {
+            Vec::push(&mut out, r);
+        }
+        return out;
+    }
+    match (HashMap::get(&lw.temp_roots, r))
+    {
+        Some(v) : clone(v),
+        None    : Vec::new(),
+    }
+}
+
+// Decision 117: which bindings something named may be held through once
+// the statement that last mentions them is done. A borrow of a binding, or
+// a copy of a reference binding, that only a temporary holds ends with the
+// statement; one a call may keep (in its result, or in what another
+// argument refers to), or that is given to a named value, may go on.
+fn roots_note(ref<Lw, exclusive> lw, ref<Point, shared> p)
+{
+    if ((p.kind == K_BORROW || p.kind == K_COPY || p.kind == K_MOVE) && p.src != NONE)
+    {
+        usize r = lw.out.places[p.src].root;
+        bool own = p.kind == K_BORROW || (p.kind == K_COPY && lw.out.locals[r].is_ref);
+        Vec<usize> roots = roots_of(&*lw, r, own);
+        roots_put(lw, p.dst, &roots);
+        if (p.kind == K_BORROW && p.dst != NONE && !may_keep(&lw.out.locals[r]))
+        {
+            HashSet::insert(&mut lw.plain_temps, lw.out.places[p.dst].root);
+        }
+        return;
+    }
+    if (p.kind != K_CALL)
+    {
+        return;
+    }
+    Vec<usize> all = Vec::new();
+    usize keepers = 0;
+    foreach (a in &p.args)
+    {
+        if (*a == NONE)
+        {
+            continue;
+        }
+        usize r = lw.out.places[*a].root;
+        if (may_keep(&lw.out.locals[r]) && !HashSet::contains(&lw.plain_temps, r))
+        {
+            keepers += 1;
+        }
+        Vec<usize> roots = roots_of(&*lw, r, lw.out.locals[r].is_ref);
+        foreach (x in &roots)
+        {
+            if (!Vec::contains(&all, *x))
+            {
+                Vec::push(&mut all, *x);
+            }
+        }
+    }
+    roots_put(lw, p.dst, &all);
+    // (A function of `std` on views of text stores none of them.)
+    bool stores = p.call >= Vec::len(&lw.out.calls) || !StringView::starts_with(&lw.out.calls[p.call].fname, "std::StringView::");
+    if (stores && keepers > 1)
+    {
+        foreach (x in &all)
+        {
+            HashSet::insert(&mut lw.kept_roots, *x);
+        }
+    }
+}
+
+fn emit(ref<Lw, exclusive> lw, Point p) : usize
+{
+    usize id = Vec::len(&lw.out.points);
+    for (usize k = 0; k < Vec::len(&lw.open); k += 1)
+    {
+        usize o = lw.open[k];
+        Vec::push(&mut lw.out.points[o].succ, id);
+    }
+    if (p.kind == K_BORROW && p.src != NONE)
+    {
+        usize r = lw.out.places[p.src].root;
+        if (lw.out.locals[r].temp)
+        {
+            Vec::push(&mut lw.borrowed_temps, r);
+        }
+    }
+    if (lw.ends.on)
+    {
+        roots_note(lw, &p);
+    }
+    if (Vec::len(&lw.facts) > 0)
+    {
+        if (lw.fact_set == NONE)
+        {
+            lw.fact_set = Vec::len(&lw.out.fact_sets);
+            Vec::push(&mut lw.out.fact_sets, clone(&lw.facts));
+        }
+        p.facts = lw.fact_set;
+    }
+    p.nested = lw.arg_depth > 0;
+    p.stmt = lw.stmt;
+    Vec::push(&mut lw.out.points, p);
+    Vec::clear(&mut lw.open);
+    Vec::push(&mut lw.open, id);
+    id
+}
+
+fn nop(ref<Lw, exclusive> lw, usize line, usize col) : usize
+{
+    emit(lw, pt(K_NOP, NONE, NONE, line, col))
+}
+
+fn link_all(ref<Lw, exclusive> lw, ref<Vec<usize>, shared> from, usize to)
+{
+    for (usize k = 0; k < Vec::len(from); k += 1)
+    {
+        usize o = from[k];
+        Vec::push(&mut lw.out.points[o].succ, to);
+    }
+}
+
+fn union_into(ref<Vec<usize>, exclusive> a, ref<Vec<usize>, shared> b)
+{
+    for (usize k = 0; k < Vec::len(b); k += 1)
+    {
+        if (!Vec::contains(a, b[k]))
+        {
+            Vec::push(a, b[k]);
+        }
+    }
+}
+
+fn not_modelled(ref<Lw, exclusive> lw, StringView what)
+{
+    if (Option::is_none(&lw.out.not_modelled))
+    {
+        lw.out.not_modelled = Some(String::copy(what));
+    }
+}
+
+fn enter_scope(ref<Lw, exclusive> lw)
+{
+    Vec::push(&mut lw.scopes, Vec::new());
+}
+
+// The ends of the locals of scopes `from` and deeper, last declared first.
+fn emit_ends(ref<Lw, exclusive> lw, usize from, usize line, usize col)
+{
+    usize d = Vec::len(&lw.scopes);
+    while (d > from)
+    {
+        d -= 1;
+        usize n = Vec::len(&lw.scopes[d]);
+        while (n > 0)
+        {
+            n -= 1;
+            usize l = lw.scopes[d][n];
+            usize p = place_of(lw, l);
+            emit(lw, pt(K_END, p, NONE, line, col));
+        }
+    }
+}
+
+fn exit_scope(ref<Lw, exclusive> lw, usize line, usize col)
+{
+    usize d = Vec::len(&lw.scopes);
+    if (Vec::len(&lw.open) > 0)
+    {
+        emit_ends(lw, d - 1, line, col);
+    }
+    Vec::pop(&mut lw.scopes);
+}
+
+// The temporaries borrowed since `mark` end (a statement's or a condition's
+// end); those borrowed before belong to an enclosing statement.
+fn end_borrowed_temps(ref<Lw, exclusive> lw, usize mark, usize line, usize col)
+{
+    while (Vec::len(&lw.borrowed_temps) > mark)
+    {
+        match (Vec::pop(&mut lw.borrowed_temps))
+        {
+            Some(t) :
+            {
+                if (Vec::len(&lw.open) > 0)
+                {
+                    usize p = place_of(lw, t);
+                    Point e = pt(K_END, p, NONE, line, col);
+                    e.why = 2;
+                    emit(lw, e);
+                }
+            },
+            None    : break,
+        }
+    }
+}
+
+// ---- expressions ----
+
+fn strip(ref<Expr, shared> e) : ref<Expr, shared> from e
+{
+    match (&e.kind)
+    {
+        ExprKind::EParen(x) : strip(Box::get(x)),
+        _                   : e,
+    }
+}
+
+fn ty_of(ref<InjRec, shared> rec, ref<Expr, shared> e) : Option<ref<Type, shared>> from rec
+{
+    ref<Expr, shared> x = strip(e);
+    match (HashMap::get(&rec.types, x.id))
+    {
+        Some(t) : return Some(t),
+        None    : {},
+    }
+    // A name the walk did not type as an expression (the hidden bindings
+    // of `foreach`): its declared type.
+    match (&x.kind)
+    {
+        ExprKind::EPath(pb) :
+        {
+            if (Vec::len(&Box::get(pb).segs) == 1)
+            {
+                return HashMap::get(&rec.locals, &Box::get(pb).segs[0]);
+            }
+        },
+        _                   : {},
+    }
+    None
+}
+
+fn is_ref_expr(ref<InjRec, shared> rec, ref<Expr, shared> e) : u32
+{
+    match (ty_of(rec, e))
+    {
+        Some(t) : ty_ref(t),
+        None    : 0,
+    }
+}
+
+// The place an expression denotes, its indices read; NONE when it is no
+// place.
+// Decision 77: `t` is a `Vec` (or a reference to one) whose element type is
+// surely zero-sized.
+fn zst_elems(ref<Items, shared> it, Option<ref<Type, shared>> t) : bool
+{
+    match (t)
+    {
+        Some(x) : match (x)
+        {
+            Type::TRef(r)   : zst_elems(it, Some(&Box::get(r).inner)),
+            Type::TNamed(b) : Box::get(b).name == "std::Vec" && Vec::len(&Box::get(b).args) == 1 && zst(it, &Box::get(b).args[0], 0),
+            _               : false,
+        },
+        None : false,
+    }
+}
+
+fn zst(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 8)
+    {
+        return false;
+    }
+    match (t)
+    {
+        Type::TVoid     : true,
+        Type::TArray(b) : Box::get(b).n == 0 || zst(it, &Box::get(b).inner, depth + 1),
+        Type::TNamed(b) : match (HashMap::get(&it.structs, &Box::get(b).name))
+        {
+            Some(sd) :
+            {
+                if (Option::is_some(&sd.bits) || Vec::len(&sd.type_params) > 0)
+                {
+                    return false;
+                }
+                for (usize i = 0; i < Vec::len(&sd.fields); i += 1)
+                {
+                    if (!zst(it, &sd.fields[i].ty, depth + 1))
+                    {
+                        return false;
+                    }
+                }
+                true
+            },
+            None     : false,
+        },
+        _               : false,
+    }
+}
+
+fn lower_place(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e0) : usize
+{
+    ref<Expr, shared> e = strip(e0);
+    match (&e.kind)
+    {
+        ExprKind::EPath(pb)  :
+        {
+            ref<PathExpr, shared> p = Box::get(pb);
+            if (Vec::len(&p.segs) == 1)
+            {
+                usize l = local_of(lw, &p.segs[0]);
+                if (l != NONE)
+                {
+                    usize pl = place_of(lw, l);
+                    if (HashSet::contains(&lw.auto_deref, l))
+                    {
+                        return ext(lw, pl, PJ_DEREF, if (lw.out.locals[l].excl) { 0 } else { 1 }, 0);
+                    }
+                    return pl;
+                }
+            }
+            NONE
+        },
+        ExprKind::EField(fb) :
+        {
+            ref<FieldExpr, shared> f = Box::get(fb);
+            usize b = place_or_temp(lw, it, rec, &f.e);
+            b = base_of(lw, it, rec, b, &f.e);
+            u64 s = sym(lw, &f.name);
+            ext(lw, b, PJ_FIELD, s, 0)
+        },
+        ExprKind::EIndex(pb) :
+        {
+            ref<PairExpr, shared> pr = Box::get(pb);
+            usize b = place_or_temp(lw, it, rec, &pr.a);
+            b = base_of(lw, it, rec, b, &pr.a);
+            u64 bd = bound(lw, it, rec, &pr.b);
+            // Decision 77: every element of a `Vec` of a zero-sized type is
+            // one place (they share an address, D-0217).
+            if (zst_elems(it, ty_of(rec, &pr.a)))
+            {
+                bd = bound_of(BK_LIT, 0);
+            }
+            // (1: of a `Vec`, whose elements the run tells apart but not
+            // their parts, `[Index-Vec]`.)
+            bool vec = is_vec_ty(ty_of(rec, &pr.a));
+            usize el = ext(lw, b, PJ_ELEM, bd, if (vec) { 1 } else { 0 });
+            // (A `Vec`'s elements are in memory of their own.)
+            if (vec && !vec_holds(it, ty_of(rec, &pr.a)))
+            {
+                lw.out.places[el].holds = false;
+            }
+            el
+        },
+        ExprKind::EDeref(x)  :
+        {
+            usize b = place_or_temp(lw, it, rec, Box::get(x));
+            // (Decision 109: `b` 1 marks the `*` of a raw pointer.)
+            bool raw = match (ty_of(rec, Box::get(x)))
+            {
+                Some(xt) : match (xt)
+                {
+                    Type::TRawptr(_) : true,
+                    _                : false,
+                },
+                None : false,
+            };
+            if (is_ref_expr(rec, Box::get(x)) != 0)
+            {
+                return base_of(lw, it, rec, b, Box::get(x));
+            }
+            ext(lw, b, PJ_DEREF, 0, if (raw) { 1 } else { 0 })
+        },
+        // `reclaim<T>(p)` (trusted code): the object at `p`, a place.
+        ExprKind::ECall(cb)  :
+        {
+            ref<CallExpr, shared> c = Box::get(cb);
+            if (!is_reclaim(&c.callee) || Vec::len(&c.args) != 1)
+            {
+                return NONE;
+            }
+            usize b = place_or_temp(lw, it, rec, &c.args[0]);
+            // Decision 99: an object of raw storage, named as a place.
+            lw.out.raw_refs = true;
+            ext(lw, b, PJ_DEREF, 0, 1)
+        },
+        _                    : NONE,
+    }
+}
+
+// Whether an element of the `Vec` (or of the one a reference of type `t`
+// refers to) may hold a loan.
+fn vec_holds(ref<Items, shared> it, Option<ref<Type, shared>> t) : bool
+{
+    match (t)
+    {
+        Some(v) : if (ty_ref(v) != 0) { ty_deep(it, v) } else { ty_holds(it, v) },
+        None    : true,
+    }
+}
+
+fn is_reclaim(ref<Expr, shared> callee) : bool
+{
+    match (&strip(callee).kind)
+    {
+        ExprKind::EPath(pb) :
+        {
+            usize n = Vec::len(&Box::get(pb).segs);
+            n > 0 && Box::get(pb).segs[n - 1] == "reclaim"
+        },
+        _                   : false,
+    }
+}
+
+// Decision 131: whether `e` is an address in a local array of numbers:
+// `rawptr_of(&mut a)`, the same through `reinterpret_ptr`, an offset from one,
+// or a pointer declared with one (which is given; else NONE).
+fn number_address(ref<Lw, shared> lw, ref<Expr, shared> e) : Option<usize>
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(pb)   :
+        {
+            ref<PathExpr, shared> p = Box::get(pb);
+            if (Vec::len(&p.segs) != 1)
+            {
+                return None;
+            }
+            usize l = local_of(lw, &p.segs[0]);
+            if (l != NONE && lw.out.locals[l].num_ptr)
+            {
+                return Some(l);
+            }
+            None
+        },
+        ExprKind::EBinary(bb) : number_address(lw, &Box::get(bb).a),
+        ExprKind::ECall(cb)   :
+        {
+            ref<CallExpr, shared> c = Box::get(cb);
+            StringView name = match (&strip(&c.callee).kind)
+            {
+                ExprKind::EPath(pb) :
+                {
+                    usize n = Vec::len(&Box::get(pb).segs);
+                    if (n == 0)
+                    {
+                        return None;
+                    }
+                    &Box::get(pb).segs[n - 1]
+                },
+                _                   : return None,
+            };
+            if (Vec::len(&c.args) != 1)
+            {
+                return None;
+            }
+            if (name == "reinterpret_ptr")
+            {
+                return number_address(lw, &c.args[0]);
+            }
+            if (name != "rawptr_of")
+            {
+                return None;
+            }
+            ref<Expr, shared> of = match (&strip(&c.args[0]).kind)
+            {
+                ExprKind::EBorrow(bb) : strip(&Box::get(bb).e),
+                _                     : return None,
+            };
+            match (&of.kind)
+            {
+                ExprKind::EPath(pb) :
+                {
+                    if (Vec::len(&Box::get(pb).segs) != 1)
+                    {
+                        return None;
+                    }
+                    usize l = local_of(lw, &Box::get(pb).segs[0]);
+                    if (l != NONE && lw.out.locals[l].numbers && !lw.out.locals[l].param)
+                    {
+                        return Some(NONE);
+                    }
+                    None
+                },
+                _                   : None,
+            }
+        },
+        _                     : None,
+    }
+}
+
+fn place_or_temp(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e) : usize
+{
+    usize p = lower_place(lw, it, rec, e);
+    if (p != NONE)
+    {
+        return p;
+    }
+    usize t = new_temp(lw, it, ty_of(rec, e), e.line, e.col);
+    usize tp = place_of(lw, t);
+    lower_into(lw, it, rec, e, tp);
+    place_of(lw, t)
+}
+
+// An index or a range's end: a literal, a local (read here), `$`, or any
+// other expression (evaluated here).
+fn bound(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e0) : u64
+{
+    ref<Expr, shared> e = strip(e0);
+    match (&e.kind)
+    {
+        ExprKind::EInt(lb)  : return bound_of(BK_LIT, narrow_wrapping<u64>(Box::get(lb).v)),
+        ExprKind::EDollar   : return bound_of(BK_END, 0),
+        ExprKind::EPath(pb) :
+        {
+            ref<PathExpr, shared> p = Box::get(pb);
+            if (Vec::len(&p.segs) == 1)
+            {
+                usize l = local_of(lw, &p.segs[0]);
+                if (l != NONE)
+                {
+                    usize pl = place_of(lw, l);
+                    emit(lw, pt(K_READ, NONE, pl, e.line, e.col));
+                    return bound_of(BK_NAME, widen<u64>(l));
+                }
+            }
+        },
+        _                   : {},
+    }
+    lower_into(lw, it, rec, e, NONE);
+    bound_of(BK_ANY, 0)
+}
+
+// An operand of an operator: a place is read where it is (`a == b` of two
+// `String`s compares them, it moves neither); any other is evaluated.
+// Decision 79: `e` read as an operand; where it is a place whose value is
+// not copied, a shared borrow of it in a temporary (returned), to be read
+// where the operator runs.
+fn hold_operand(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e) : usize
+{
+    bool place = match (&strip(e).kind)
+    {
+        ExprKind::EPath(_)  : true,
+        ExprKind::EField(_) : true,
+        ExprKind::EIndex(_) : true,
+        ExprKind::EDeref(_) : true,
+        _                   : false,
+    };
+    bool copied = match (ty_of(rec, strip(e)))
+    {
+        Some(t) : ty_copy(it, t),
+        None    : true,
+    };
+    if (place && !copied)
+    {
+        usize p = lower_place(lw, it, rec, strip(e));
+        if (p != NONE)
+        {
+            usize t = new_temp(lw, it, None, e.line, e.col);
+            usize tp = place_of(lw, t);
+            emit(lw, pt(K_BORROW, tp, p, e.line, e.col));
+            return tp;
+        }
+    }
+    read_operand(lw, it, rec, e);
+    NONE
+}
+
+fn read_operand(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e)
+{
+    bool place = match (&strip(e).kind)
+    {
+        ExprKind::EPath(_)  : true,
+        ExprKind::EField(_) : true,
+        ExprKind::EIndex(_) : true,
+        ExprKind::EDeref(_) : true,
+        _                   : false,
+    };
+    if (place)
+    {
+        usize p = lower_place(lw, it, rec, strip(e));
+        if (p != NONE)
+        {
+            emit(lw, pt(K_READ, NONE, p, e.line, e.col));
+            return;
+        }
+    }
+    lower_into(lw, it, rec, e, NONE);
+}
+
+// A value read out of place `p` (the value of expression `e`) into `dst`
+// (NONE: the value is used and dropped): a copy, a move, or for an
+// exclusive reference a reborrow of what it refers to.
+fn consume(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, usize p, ref<Expr, shared> e, usize dst)
+{
+    u32 r = 0;
+    bool copy = true;
+    bool holds = true;
+    match (ty_of(rec, e))
+    {
+        Some(t) :
+        {
+            r = ty_ref(t);
+            copy = ty_copy(it, t);
+            holds = ty_holds(it, t);
+            // Decision 70: a copy of a value that holds an exclusive
+            // reference (a struct with one, an `Option` of one) is a
+            // reborrow as the copy of the reference itself is: the copy
+            // holds what the value's references refer to, exclusively,
+            // while it lives.
+            if (r == 0 && copy && ty_excl_inside(it, t, 0))
+            {
+                r = 2;
+            }
+        },
+        None    : lw.out.untyped += 1,
+    }
+    consume_as(lw, p, r, copy, holds, dst, e.line, e.col);
+}
+
+fn consume_as(ref<Lw, exclusive> lw, usize p, u32 r, bool copy, bool holds, usize dst, usize line, usize col)
+{
+    if (dst == NONE)
+    {
+        if (!copy)
+        {
+            emit(lw, pt(K_MOVE, NONE, p, line, col));
+        }
+        else
+        {
+            emit(lw, pt(K_READ, NONE, p, line, col));
+        }
+        return;
+    }
+    if (r == 2 && copy)
+    {
+        // `[Excl-Copy-Twice]`: a copy of an exclusive reference is a
+        // reborrow of what it refers to, while the copy lives.
+        usize d = ext(lw, p, PJ_DEREF, 0, 0);
+        Point b = pt(K_BORROW, dst, d, line, col);
+        b.excl = true;
+        emit(lw, b);
+        return;
+    }
+    if (!holds)
+    {
+        if (!copy)
+        {
+            emit(lw, pt(K_MOVE, dst, p, line, col));
+        }
+        else
+        {
+            emit(lw, pt(K_COPY, dst, p, line, col));
+        }
+        return;
+    }
+    emit(lw, pt(if (copy) { K_COPY } else { K_MOVE }, dst, p, line, col));
+}
+
+fn write_value(ref<Lw, exclusive> lw, usize dst, usize line, usize col)
+{
+    if (dst != NONE)
+    {
+        emit(lw, pt(K_WRITE, dst, NONE, line, col));
+    }
+}
+
+// The value of `e` in a fresh temporary when it may hold loans (its place),
+// else evaluated (NONE).
+fn operand(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e) : usize
+{
+    bool holds = match (ty_of(rec, e))
+    {
+        Some(t) : ty_holds(it, t),
+        None    : true,
+    };
+    if (!holds)
+    {
+        lower_into(lw, it, rec, e, NONE);
+        return NONE;
+    }
+    usize t = new_temp(lw, it, ty_of(rec, e), e.line, e.col);
+    usize tp = place_of(lw, t);
+    lower_into(lw, it, rec, e, tp);
+    place_of(lw, t)
+}
+
+// The hidden calls of a `foreach` that read its holder: every one but the
+// two that make it.
+fn is_each_step(ref<CallInfo, shared> ci) : bool
+{
+    ci.how == CALL_INTRINSIC && StringView::starts_with(&ci.fname, "$each_") && ci.fname != "$each_drain" && ci.fname != "$each_lazy"
+}
+
+// Whether the expression's value is one that is moved, not copied.
+fn is_owned_expr(ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e) : bool
+{
+    match (ty_of(rec, e))
+    {
+        Some(t) : !ty_copy(it, t),
+        None    : false,
+    }
+}
+
+// A call of a `std` function that only measures its first argument.
+fn is_measure(ref<CallInfo, shared> ci) : bool
+{
+    StringView f = &ci.fname;
+    StringView k = &ci.key;
+    array<str, 9> names = ["std::Vec::len", "std::Vec::is_empty", "std::Vec::capacity", "std::String::len", "std::String::is_empty", "std::HashMap::len", "std::HashMap::is_empty", "std::HashSet::len", "std::HashSet::is_empty"];
+    foreach (m in &names)
+    {
+        if (f == *m || k == *m || StringView::starts_with(k, &sprintf("%s<", *m)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Decision 120: a function of `std` that runs no code of the program's,
+// writes through no pointer its arguments hold, and gives back no new raw
+// address: raw pointers in what it is given are values to it.
+fn is_raw_blind(ref<CallInfo, shared> ci) : bool
+{
+    if (ci.how != CALL_FN || !StringView::starts_with(&ci.fname, "std::"))
+    {
+        return false;
+    }
+    if (is_measure(ci) || StringView::starts_with(&ci.fname, "std::AtomicPtr::"))
+    {
+        return true;
+    }
+    array<str, 15> names = ["std::is_null", "std::Box::new", "std::Box::get", "std::Box::get_mut", "std::Vec::new", "std::Vec::with_capacity", "std::Vec::reserve", "std::Vec::push", "std::Vec::pop", "std::Vec::swap", "std::Option::is_some", "std::Option::is_none", "std::Option::unwrap", "std::Option::expect", "std::Result::unwrap"];
+    foreach (m in &names)
+    {
+        if (ci.fname == *m)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// A call of `std`'s `swap`.
+fn is_std_swap(ref<CallInfo, shared> ci) : bool
+{
+    ci.fname == "swap" || ci.fname == "std::swap" || ci.key == "std::swap" || StringView::starts_with(&ci.key, "std::swap<") || StringView::starts_with(&ci.fname, "std::swap<")
+}
+
+// A `Vec`, or a reference to one.
+fn is_vec_ty(Option<ref<Type, shared>> t) : bool
+{
+    match (t)
+    {
+        Some(x) : match (x)
+        {
+            Type::TNamed(n) : Box::get(n).name == "std::Vec",
+            Type::TRef(r) : match (&Box::get(r).inner)
+            {
+                Type::TNamed(n) : Box::get(n).name == "std::Vec",
+                _               : false,
+            },
+            _               : false,
+        },
+        None : false,
+    }
+}
+
+// A path that names a `static` (no local of that name in scope).
+fn is_static_path(ref<Lw, shared> lw, ref<Items, shared> it, ref<Expr, shared> e) : bool
+{
+    // A literal (a folded `const` among them): static data, a view of it
+    // refers to nothing that ends.
+    if (strip(e).lit)
+    {
+        return true;
+    }
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(pb) :
+        {
+            ref<PathExpr, shared> pe = Box::get(pb);
+            if (Vec::len(&pe.segs) == 1 && local_of(lw, &pe.segs[0]) != NONE)
+            {
+                return false;
+            }
+            String full = String::new();
+            for (usize i = 0; i < Vec::len(&pe.segs); i += 1)
+            {
+                if (i > 0)
+                {
+                    String::append(&mut full, "::");
+                }
+                String::append(&mut full, &pe.segs[i]);
+            }
+            if (HashMap::contains(&it.statics, &full))
+            {
+                return true;
+            }
+            // A `const`: its value is static data.
+            match (HashMap::get(&it.fns, &full))
+            {
+                Some(f) : f.is_const,
+                None    : false,
+            }
+        },
+        // A use of a `const` that is not folded (an array, a struct) is a
+        // call of it with no arguments: static data too.
+        ExprKind::ECall(cb) :
+        {
+            ref<CallExpr, shared> c = Box::get(cb);
+            Vec::len(&c.args) == 0 && match (&strip(&c.callee).kind)
+            {
+                ExprKind::EPath(pb) : match (HashMap::get(&it.fns, &String::join(&Box::get(pb).segs, "::")))
+                {
+                    Some(f) : f.is_const,
+                    None    : false,
+                },
+                _ : false,
+            }
+        },
+        _                   : false,
+    }
+}
+
+fn lower_into(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e, usize dst)
+{
+    lower_into_in(lw, it, rec, e, dst);
+    cands_at(lw, rec, CA_VALUE, e.id);
+}
+
+// Decision 75: each named binding (or field path of one, `s.r`) holds
+// nothing from here.
+// A statement's key, as the checker's `stmt_key`.
+fn inj_stmt_key(ref<Stmt, shared> s) : usize
+{
+    match (s)
+    {
+        Stmt::SLet(l) : match (&Box::get(l).init)
+        {
+            Some(e) : e.id,
+            None    : max_value<usize>() - ((Box::get(l).line << 20) | Box::get(l).col),
+        },
+        Stmt::SDestructure(d) : Box::get(d).init.id,
+        Stmt::SExpr(e)        : Box::get(e).id,
+        Stmt::SBlockLike(e)   : Box::get(e).id,
+    }
+}
+
+fn lower_into_in(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e, usize dst)
+{
+    if (Vec::len(&lw.open) == 0)
+    {
+        // Unreachable: nothing to lower.
+        return;
+    }
+    usize line = e.line;
+    usize col = e.col;
+    match (&e.kind)
+    {
+        ExprKind::EParen(x)        : lower_into(lw, it, rec, Box::get(x), dst),
+        ExprKind::EInt(_)          : write_value(lw, dst, line, col),
+        ExprKind::EFloat(_)        : write_value(lw, dst, line, col),
+        ExprKind::EStr(_)          : write_value(lw, dst, line, col),
+        ExprKind::EBool(_)         : write_value(lw, dst, line, col),
+        ExprKind::EUnit            : write_value(lw, dst, line, col),
+        ExprKind::EDollar          : write_value(lw, dst, line, col),
+        ExprKind::EPath(_)         :
+        {
+            usize p = lower_place(lw, it, rec, e);
+            if (p == NONE)
+            {
+                // An item: a constant, a static, a function.
+                write_value(lw, dst, line, col);
+            }
+            else
+            {
+                consume(lw, it, rec, p, e, dst);
+            }
+        },
+        ExprKind::EField(_)        :
+        {
+            usize p = lower_place(lw, it, rec, e);
+            consume(lw, it, rec, p, e, dst);
+        },
+        ExprKind::EIndex(_)        :
+        {
+            usize p = lower_place(lw, it, rec, e);
+            consume(lw, it, rec, p, e, dst);
+        },
+        ExprKind::EDeref(_)        :
+        {
+            usize p = lower_place(lw, it, rec, e);
+            consume(lw, it, rec, p, e, dst);
+        },
+        ExprKind::EBorrow(bb)      :
+        {
+            ref<BorrowExpr, shared> b = Box::get(bb);
+            if (b.mode == Mode::Shared && is_static_path(lw, it, &b.e))
+            {
+                // Static data lives for the whole run: no loan.
+                write_value(lw, dst, line, col);
+                return;
+            }
+            usize p = place_or_temp(lw, it, rec, &b.e);
+            Point x = pt(K_BORROW, dst, p, line, col);
+            x.excl = b.mode == Mode::Exclusive;
+            emit(lw, x);
+            note_fn_borrow(lw, rec, e);
+        },
+        ExprKind::ESliceOf(sb)     :
+        {
+            ref<SliceExpr, shared> s = Box::get(sb);
+            usize p = range_place(lw, it, rec, s);
+            Point x = pt(K_BORROW, dst, p, line, col);
+            x.excl = s.mode == Mode::Exclusive;
+            emit(lw, x);
+        },
+        ExprKind::EUnary(ub)       :
+        {
+            lower_into(lw, it, rec, &Box::get(ub).e, NONE);
+            write_value(lw, dst, line, col);
+        },
+        ExprKind::EBinary(bb)      :
+        {
+            ref<BinaryExpr, shared> b = Box::get(bb);
+            if (b.op == BinOp::And || b.op == BinOp::Or)
+            {
+                // The second operand is evaluated on one path only.
+                lower_into(lw, it, rec, &b.a, NONE);
+                Vec<usize> skip = clone(&lw.open);
+                lower_into(lw, it, rec, &b.b, NONE);
+                union_into(&mut lw.open, &skip);
+                if (Vec::len(&lw.open) > 1)
+                {
+                    nop(lw, line, col);
+                }
+            }
+            else
+            {
+                // Decision 79: an operand that is a place of a type not
+                // copied (text compared) is read where the operator runs,
+                // after the other operand: it is borrowed till then.
+                usize held = hold_operand(lw, it, rec, &b.a);
+                read_operand(lw, it, rec, &b.b);
+                if (held != NONE)
+                {
+                    emit(lw, pt(K_READ, NONE, held, line, col));
+                }
+            }
+            write_value(lw, dst, line, col);
+        },
+        ExprKind::ECall(cb)        : lower_call(lw, it, rec, e, Box::get(cb), dst),
+        ExprKind::EAssign(pb)      :
+        {
+            lower_assign(lw, it, rec, Box::get(pb), line, col);
+            write_value(lw, dst, line, col);
+        },
+        ExprKind::EPropagate(x)    : lower_propagate(lw, it, rec, e, Box::get(x), dst),
+        ExprKind::EBlock(b)        : lower_block(lw, it, rec, b, dst),
+        ExprKind::EUnsafe(b)       :
+        {
+            lw.out.has_unsafe = true;
+            lower_block(lw, it, rec, b, dst);
+        },
+        ExprKind::EIf(ib)          : lower_if(lw, it, rec, Box::get(ib), dst, line, col),
+        ExprKind::EWhile(wb)       :
+        {
+            lower_while(lw, it, rec, Box::get(wb), line, col);
+            write_value(lw, dst, line, col);
+        },
+        ExprKind::EMatch(mb)       : lower_match(lw, it, rec, Box::get(mb), dst, line, col),
+        ExprKind::EReturn(x)       :
+        {
+            match (x)
+            {
+                Some(v) :
+                {
+                    usize rp = NONE;
+                    if (lw.out.ret != NONE)
+                    {
+                        rp = place_of(lw, lw.out.ret);
+                    }
+                    lower_into(lw, it, rec, Box::get(v), rp);
+                },
+                None    : {},
+            }
+            leave_to_exit(lw, line, col);
+        },
+        ExprKind::EBreak           : leave_loop(lw, true, line, col),
+        ExprKind::EContinue        : leave_loop(lw, false, line, col),
+        ExprKind::EClosure(cb)     : lower_closure(lw, it, rec, Box::get(cb), dst, line, col),
+        ExprKind::EStructLit(sb)   :
+        {
+            ref<StructLitExpr, shared> s = Box::get(sb);
+            Vec<usize> vals = Vec::new();
+            for (usize k = 0; k < Vec::len(&s.fields); k += 1)
+            {
+                Vec::push(&mut vals, operand(lw, it, rec, &s.fields[k].value));
+            }
+            write_value(lw, dst, line, col);
+            if (dst != NONE)
+            {
+                for (usize k = 0; k < Vec::len(&s.fields); k += 1)
+                {
+                    if (vals[k] != NONE)
+                    {
+                        u64 f = sym(lw, &s.fields[k].name);
+                        usize d = ext(lw, dst, PJ_FIELD, f, 0);
+                        emit(lw, pt(K_MOVE, d, vals[k], line, col));
+                    }
+                }
+            }
+        },
+        ExprKind::EArrayLit(es)    :
+        {
+            Vec<usize> vals = Vec::new();
+            for (usize k = 0; k < Vec::len(es); k += 1)
+            {
+                Vec::push(&mut vals, operand(lw, it, rec, &es[k]));
+            }
+            write_value(lw, dst, line, col);
+            if (dst != NONE)
+            {
+                for (usize k = 0; k < Vec::len(es); k += 1)
+                {
+                    if (vals[k] != NONE)
+                    {
+                        // (An addition: no element is there to replace.)
+                        usize d = ext(lw, dst, PJ_ELEM, bound_of(BK_LIT, widen<u64>(k)), 0);
+                        Point x = pt(K_MOVE, d, vals[k], line, col);
+                        x.weak = true;
+                        emit(lw, x);
+                    }
+                }
+            }
+        },
+        ExprKind::EArrayRepeat(rb) :
+        {
+            usize v = operand(lw, it, rec, &Box::get(rb).value);
+            write_value(lw, dst, line, col);
+            if (dst != NONE && v != NONE)
+            {
+                Point x = pt(K_COPY, dst, v, line, col);
+                x.weak = true;
+                emit(lw, x);
+            }
+        },
+    }
+}
+
+fn range_place(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<SliceExpr, shared> s) : usize
+{
+    usize b = place_or_temp(lw, it, rec, &s.base);
+    b = base_of(lw, it, rec, b, &s.base);
+    u64 lo = bound(lw, it, rec, &s.lo);
+    u64 hi = bound(lw, it, rec, &s.hi);
+    ext(lw, b, PJ_RANGE, lo, hi)
+}
+
+fn lower_assign(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<PairExpr, shared> pr, usize line, usize col)
+{
+    ref<Expr, shared> a = strip(&pr.a);
+    bool discard = match (&a.kind)
+    {
+        ExprKind::EPath(pb) : Vec::len(&Box::get(pb).segs) == 1 && Box::get(pb).segs[0] == "_",
+        _                   : false,
+    };
+    if (discard)
+    {
+        lower_into(lw, it, rec, &pr.b, NONE);
+        return;
+    }
+    // Decision 53: a place found through a call (`Box::get_mut(&mut o).f =
+    // e`, `*Vec::index_exclusive(&mut v, i) = e`) whose right side writes
+    // none of the locals it names: the right side only reads them, which
+    // spec/14 §6 accepts (only an exclusive borrow in `e` that reaches the
+    // container is the run's); it is evaluated first, into a temporary.
+    Vec<String> names = Vec::new();
+    if (place_has_call(a) && place_names(a, &mut names))
+    {
+        bool writes = false;
+        foreach (nm in &names)
+        {
+            if (expr_writes(&pr.b, nm))
+            {
+                writes = true;
+            }
+        }
+        if (!writes)
+        {
+            usize t = operand(lw, it, rec, &pr.b);
+            usize q = lower_place(lw, it, rec, a);
+            if (q == NONE)
+            {
+                not_modelled(lw, "assignment to a non-place");
+                return;
+            }
+            if (t != NONE)
+            {
+                emit(lw, pt(K_MOVE, q, t, line, col));
+            }
+            else
+            {
+                write_value(lw, q, line, col);
+            }
+            return;
+        }
+    }
+    usize p = lower_place(lw, it, rec, a);
+    if (p == NONE)
+    {
+        not_modelled(lw, "assignment to a non-place");
+        lower_into(lw, it, rec, &pr.b, NONE);
+        return;
+    }
+    // Decision 122: the element's address is found before the value is
+    // evaluated (D-0007), and what the value does to the `Vec` may move it.
+    usize kept = if (runs_code(&pr.b)) { find_elem(lw, it, p, a.line, a.col) } else { NONE };
+    // Decision 82: the value of a `match`, `if` or block is whole before
+    // the place is written, its binders ended (`t = match (&t) { Some(n) :
+    // f(n), … }` writes `t` after `n` is gone).
+    bool blocky = match (&strip(&pr.b).kind)
+    {
+        ExprKind::EMatch(_)       : true,
+        ExprKind::EIf(_)          : true,
+        ExprKind::EBlock(_)       : true,
+        ExprKind::EUnsafe(_)      : true,
+        // Decision 88: a call's value too (and a literal's, which may hold
+        // calls): what the call stores is stored before the place is
+        // written (`s = note(&s, &mut seen)` writes `s` while `seen` holds
+        // the view the call gave it).
+        ExprKind::ECall(_)        : true,
+        ExprKind::EPropagate(_)   : true,
+        ExprKind::EStructLit(_)   : true,
+        ExprKind::EArrayLit(_)    : true,
+        ExprKind::EArrayRepeat(_) : true,
+        _                         : false,
+    };
+    // Decision 117: a value after which an end is proposed (`v[0] = *it +
+    // 1;`, report 114) is whole before the place is written too.
+    bool ends_after_value = lw.ends.on && (HashMap::contains(&lw.ends.at[widen<usize>(CA_VALUE)], pr.b.id) || HashMap::contains(&lw.ends.at[widen<usize>(CA_VALUE)], strip(&pr.b).id));
+    if (blocky || ends_after_value)
+    {
+        usize t = operand(lw, it, rec, &pr.b);
+        cands_at(lw, rec, CA_VALUE, pr.b.id);
+        cands_at(lw, rec, CA_VALUE, strip(&pr.b).id);
+        if (kept != NONE)
+        {
+            emit(lw, pt(K_READ, NONE, kept, line, col));
+        }
+        if (t != NONE)
+        {
+            emit(lw, pt(K_MOVE, p, t, line, col));
+        }
+        else
+        {
+            write_value(lw, p, line, col);
+        }
+        return;
+    }
+    usize from = Vec::len(&lw.out.points);
+    lower_into(lw, it, rec, &pr.b, p);
+    if (kept != NONE)
+    {
+        emit(lw, pt(K_READ, NONE, kept, line, col));
+    }
+    // The write itself is reported at the assignment, not at its value.
+    for (usize k = from; k < Vec::len(&lw.out.points); k += 1)
+    {
+        ref<Point, exclusive> x = &mut lw.out.points[k];
+        if (x.dst == p && (x.kind == K_WRITE || x.kind == K_COPY || x.kind == K_MOVE))
+        {
+            x.line = line;
+            x.col = col;
+        }
+    }
+}
+
+// The borrow of decision 122 for the assigned place `p`: of its first `Vec`
+// an element of which it goes through; its holder's place, or NONE.
+fn find_elem(ref<Lw, exclusive> lw, ref<Items, shared> it, usize p, usize line, usize col) : usize
+{
+    usize at = NONE;
+    Place c = Place { .root = lw.out.places[p].root, .proj = Vec::new(), .holds = true };
+    for (usize i = 0; i < Vec::len(&lw.out.places[p].proj); i += 1)
+    {
+        if (lw.out.places[p].proj[i].kind == PJ_ELEM && lw.out.places[p].proj[i].b == 1)
+        {
+            at = i;
+            break;
+        }
+        Vec::push(&mut c.proj, Proj { .kind = lw.out.places[p].proj[i].kind, .a = lw.out.places[p].proj[i].a, .b = lw.out.places[p].proj[i].b });
+    }
+    if (at == NONE)
+    {
+        return NONE;
+    }
+    usize src = Vec::len(&lw.out.places);
+    Vec::push(&mut lw.out.places, c);
+    Type rt = Type::TRef(Box::new(ModedTy { .inner = Type::TInt(IntTy::U8), .mode = Mode::Shared }));
+    usize t = new_temp(lw, it, Some(&rt), line, col);
+    usize tp = place_of(lw, t);
+    Point x = pt(K_BORROW, tp, src, line, col);
+    x.finds = true;
+    emit(lw, x);
+    tp
+}
+
+// Whether evaluating `e` runs code that may reach a place of the frame: a
+// call, an assignment, a block.
+fn runs_code(ref<Expr, shared> e) : bool
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(_)    : false,
+        ExprKind::EInt(_)     : false,
+        ExprKind::EFloat(_)   : false,
+        ExprKind::EStr(_)     : false,
+        ExprKind::EBool(_)    : false,
+        ExprKind::EUnit       : false,
+        ExprKind::EDollar     : false,
+        ExprKind::EUnary(ub)  : runs_code(&Box::get(ub).e),
+        ExprKind::EBorrow(bb) : runs_code(&Box::get(bb).e),
+        ExprKind::EField(fb)  : runs_code(&Box::get(fb).e),
+        ExprKind::EIndex(pb)  : runs_code(&Box::get(pb).a) || runs_code(&Box::get(pb).b),
+        ExprKind::EDeref(x)   : runs_code(Box::get(x)),
+        ExprKind::EBinary(bb) : runs_code(&Box::get(bb).a) || runs_code(&Box::get(bb).b),
+        _                     : true,
+    }
+}
+
+fn place_has_call(ref<Expr, shared> e) : bool
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::ECall(_)   : true,
+        ExprKind::EField(fb) : place_has_call(&Box::get(fb).e),
+        ExprKind::EIndex(pb) : place_has_call(&Box::get(pb).a),
+        ExprKind::EDeref(x)  : place_has_call(Box::get(x)),
+        _                    : false,
+    }
+}
+
+// The locals a place expression names (false: a form not walked here).
+fn place_names(ref<Expr, shared> e, ref<Vec<String>, exclusive> out) : bool
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(pb)   :
+        {
+            if (Vec::len(&Box::get(pb).segs) == 1)
+            {
+                Vec::push(out, String::clone(&Box::get(pb).segs[0]));
+            }
+            true
+        },
+        ExprKind::EInt(_)     : true,
+        // An index computed from the names (`Vec::len(&v) - 1`).
+        ExprKind::EBinary(bb) : place_names(&Box::get(bb).a, out) && place_names(&Box::get(bb).b, out),
+        ExprKind::EField(fb)  : place_names(&Box::get(fb).e, out),
+        ExprKind::EIndex(pb)  : place_names(&Box::get(pb).a, out) && place_names(&Box::get(pb).b, out),
+        ExprKind::EDeref(x)   : place_names(Box::get(x), out),
+        ExprKind::EBorrow(bb) : place_names(&Box::get(bb).e, out),
+        ExprKind::ECall(cb)   :
+        {
+            ref<CallExpr, shared> c = Box::get(cb);
+            match (&strip(&c.callee).kind)
+            {
+                ExprKind::EPath(_) : {},
+                _                  : return false,
+            }
+            foreach (x in &c.args)
+            {
+                if (!place_names(x, out))
+                {
+                    return false;
+                }
+            }
+            true
+        },
+        _                     : false,
+    }
+}
+
+fn lower_propagate(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e, ref<Expr, shared> x, usize dst)
+{
+    usize t = operand(lw, it, rec, x);
+    Vec<usize> ok = clone(&lw.open);
+    // The error path: the error is the body's result.
+    if (lw.out.ret != NONE && t != NONE)
+    {
+        usize rp = place_of(lw, lw.out.ret);
+        Point m = pt(K_COPY, rp, t, e.line, e.col);
+        m.weak = true;
+        emit(lw, m);
+    }
+    leave_to_exit(lw, e.line, e.col);
+    lw.open = ok;
+    if (dst != NONE)
+    {
+        if (t != NONE)
+        {
+            emit(lw, pt(K_MOVE, dst, t, e.line, e.col));
+        }
+        else
+        {
+            write_value(lw, dst, e.line, e.col);
+        }
+    }
+}
+
+fn leave_to_exit(ref<Lw, exclusive> lw, usize line, usize col)
+{
+    if (Vec::len(&lw.open) == 0)
+    {
+        return;
+    }
+    // The temporaries borrowed by the statements being left end too (kept
+    // pending for the path that goes on, as after `?`).
+    usize n = Vec::len(&lw.borrowed_temps);
+    while (n > 0)
+    {
+        n -= 1;
+        usize p = place_of(lw, lw.borrowed_temps[n]);
+        Point e = pt(K_END, p, NONE, line, col);
+        e.why = 2;
+        emit(lw, e);
+    }
+    // The body's own scope (0) holds the parameters, ended at the exit.
+    emit_ends(lw, 1, line, col);
+    Vec<usize> o = replace(&mut lw.open, Vec::new());
+    union_into(&mut lw.returns, &o);
+}
+
+fn leave_loop(ref<Lw, exclusive> lw, bool brk, usize line, usize col)
+{
+    usize n = Vec::len(&lw.loops);
+    if (n == 0 || Vec::len(&lw.open) == 0)
+    {
+        lw.open = Vec::new();
+        return;
+    }
+    usize depth = lw.loops[n - 1].depth;
+    emit_ends(lw, depth, line, col);
+    Vec<usize> o = replace(&mut lw.open, Vec::new());
+    if (brk)
+    {
+        union_into(&mut lw.loops[n - 1].breaks, &o);
+    }
+    else
+    {
+        union_into(&mut lw.loops[n - 1].conts, &o);
+    }
+}
+
+fn lower_block(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Block, shared> b, usize dst)
+{
+    enter_scope(lw);
+    // Decision 117: the chains of this block.
+    Vec<usize> chains = Vec::new();
+    if (lw.ends.on)
+    {
+        match (HashMap::get(&lw.ends.blocks, inj_block_key(b)))
+        {
+            Some(v) : chains = clone(v),
+            None    : {},
+        }
+    }
+    for (usize k = 0; k < Vec::len(&b.stmts); k += 1)
+    {
+        if (Vec::len(&chains) > 0)
+        {
+            lw.ends.next_chains = clone(&chains);
+            lw.ends.next_idx = k;
+        }
+        lower_stmt(lw, it, rec, &b.stmts[k]);
+    }
+    Vec::clear(&mut lw.ends.next_chains);
+    match (&b.tail)
+    {
+        Some(t) :
+        {
+            usize mark = Vec::len(&lw.borrowed_temps);
+            lower_into(lw, it, rec, Box::get(t), dst);
+            end_borrowed_temps(lw, mark, b.end_line, b.end_col);
+        },
+        None    : {},
+    }
+    exit_scope(lw, b.end_line, b.end_col);
+}
+
+fn lower_stmt(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Stmt, shared> s)
+{
+    if (Vec::len(&lw.open) == 0)
+    {
+        return;
+    }
+    usize mark = Vec::len(&lw.borrowed_temps);
+    usize stmt_was = lw.stmt;
+    match (s)
+    {
+        Stmt::SBlockLike(_) : lw.stmt = NONE,
+        _                   :
+        {
+            lw.stmt = lw.stmt_n;
+            lw.stmt_n += 1;
+        },
+    }
+    usize key = if (lw.ends.on) { inj_stmt_key(s) } else { 0 };
+    // Decision 117: the chains of this statement's block (a nested block
+    // takes its own).
+    Vec<usize> chains = replace(&mut lw.ends.next_chains, Vec::new());
+    usize idx = lw.ends.next_idx;
+    cands_at(lw, rec, CA_BEFORE, key);
+    lower_stmt_in(lw, it, rec, s, mark);
+    cands_after(lw, rec, key, &chains, idx);
+    lw.stmt = stmt_was;
+}
+
+fn lower_stmt_in(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Stmt, shared> s, usize mark)
+{
+    match (s)
+    {
+        Stmt::SLet(lb)         :
+        {
+            ref<LetStmt, shared> l = Box::get(lb);
+            usize id = new_local(lw, it, &l.name, HashMap::get(&rec.locals, &l.name), false, false, l.line, l.col);
+            match (&l.init)
+            {
+                Some(init) :
+                {
+                    usize p = place_of(lw, id);
+                    lower_into(lw, it, rec, init, p);
+                    match (number_address(lw, init))
+                    {
+                        Some(from) :
+                        {
+                            lw.out.locals[id].num_ptr = true;
+                            lw.out.locals[id].num_from = from;
+                        },
+                        None       : {},
+                    }
+                },
+                None       : {},
+            }
+            bind(lw, &l.name, id);
+            // (The hidden reference of `p op= e`: what its place was reached
+            // through, a guard say, lives to the end of the whole statement,
+            // which ends it.)
+            if (!StringView::starts_with(&l.name, "__compound"))
+            {
+                end_borrowed_temps(lw, mark, l.line, l.col);
+            }
+        },
+        Stmt::SDestructure(db) :
+        {
+            ref<DestructureStmt, shared> d = Box::get(db);
+            usize p = place_or_temp(lw, it, rec, &d.init);
+            u32 r = is_ref_expr(rec, &d.init);
+            p = deref_if_ref(lw, p, r);
+            for (usize k = 0; k < Vec::len(&d.names) && k < Vec::len(&d.fields); k += 1)
+            {
+                // (The parser's `names` are the struct's field names and its
+                // `fields` the binders, `field: binder`.)
+                usize id = declare(lw, it, rec, &d.fields[k], d.line, d.col);
+                u64 f = sym(lw, &d.names[k]);
+                usize fp = ext(lw, p, PJ_FIELD, f, 0);
+                usize dp = place_of(lw, id);
+                bind_part(lw, it, rec, &d.fields[k], r > 0, fp, dp, d.line, d.col);
+            }
+            end_borrowed_temps(lw, mark, d.line, d.col);
+        },
+        Stmt::SExpr(x)         :
+        {
+            lower_into(lw, it, rec, Box::get(x), NONE);
+            end_borrowed_temps(lw, mark, Box::get(x).line, Box::get(x).col);
+        },
+        Stmt::SBlockLike(x)    :
+        {
+            lower_into(lw, it, rec, Box::get(x), NONE);
+            end_borrowed_temps(lw, mark, Box::get(x).line, Box::get(x).col);
+        },
+    }
+}
+
+// A binder `name` given part `fp` of a scrutinee: through a reference, a
+// borrow of the part in the binder's mode; else the part's value.
+fn bind_part(
+    ref<Lw, exclusive> lw,
+    ref<Items, shared> it,
+    ref<InjRec, shared> rec,
+    ref<String, shared> name,
+    bool by_ref,
+    usize fp,
+    usize dp,
+    usize line,
+    usize col,
+)
+{
+    u32 r = 0;
+    bool copy = true;
+    bool holds = true;
+    match (HashMap::get(&rec.locals, name))
+    {
+        Some(t) :
+        {
+            r = ty_ref(t);
+            copy = ty_copy(it, t);
+            holds = ty_holds(it, t);
+        },
+        None    : lw.out.untyped += 1,
+    }
+    if (by_ref && r > 0)
+    {
+        Point b = pt(K_BORROW, dp, fp, line, col);
+        b.excl = r == 2;
+        emit(lw, b);
+        return;
+    }
+    consume_as(lw, fp, r, copy, holds, dp, line, col);
+}
+
+fn lower_if(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<IfExpr, shared> i, usize dst, usize line, usize col)
+{
+    usize mark = Vec::len(&lw.borrowed_temps);
+    lower_into(lw, it, rec, &i.cond, NONE);
+    end_borrowed_temps(lw, mark, line, col);
+    Vec<usize> save = clone(&lw.open);
+    // Two names known different on a branch (`i != j`, `i == j`).
+    usize nf = Vec::len(&lw.facts);
+    cond_facts(lw, &i.cond, true);
+    cands_at(lw, rec, CA_THEN, i.cond.id);
+    lower_block(lw, it, rec, &i.then_, dst);
+    set_facts(lw, nf);
+    Vec<usize> after_then = replace(&mut lw.open, save);
+    cond_facts(lw, &i.cond, false);
+    match (&i.else_)
+    {
+        Some(x) :
+        {
+            cands_at(lw, rec, CA_ELSE, i.cond.id);
+            lower_into(lw, it, rec, x, dst);
+        },
+        None    : {},
+    }
+    set_facts(lw, nf);
+    union_into(&mut lw.open, &after_then);
+    if (Vec::len(&lw.open) > 1)
+    {
+        nop(lw, line, col);
+    }
+}
+
+// The pairs of names `c` being `holds` makes different: `a != b` true,
+// `a == b` false, and each side of a true `&&` or a false `||`.
+fn cond_facts(ref<Lw, exclusive> lw, ref<Expr, shared> c, bool holds)
+{
+    match (&strip(c).kind)
+    {
+        ExprKind::EBinary(bb) :
+        {
+            ref<BinaryExpr, shared> x = Box::get(bb);
+            if ((x.op == BinOp::Ne && holds) || (x.op == BinOp::Eq && !holds))
+            {
+                usize a = name_local(lw, &x.a);
+                usize b = name_local(lw, &x.b);
+                if (a != NONE && b != NONE && a != b)
+                {
+                    u64 lo = widen<u64>(if (a < b) { a } else { b });
+                    u64 hi = widen<u64>(if (a < b) { b } else { a });
+                    Vec::push(&mut lw.facts, (lo << 32) | hi);
+                    lw.fact_set = NONE;
+                }
+            }
+            else if ((x.op == BinOp::And && holds) || (x.op == BinOp::Or && !holds))
+            {
+                cond_facts(lw, &x.a, holds);
+                cond_facts(lw, &x.b, holds);
+            }
+        },
+        ExprKind::EUnary(ub)  :
+        {
+            if (Box::get(ub).op == UnOp::Not)
+            {
+                cond_facts(lw, &Box::get(ub).e, !holds);
+            }
+        },
+        _                     : {},
+    }
+}
+
+fn set_facts(ref<Lw, exclusive> lw, usize n)
+{
+    if (Vec::len(&lw.facts) != n)
+    {
+        Vec::truncate(&mut lw.facts, n);
+        lw.fact_set = NONE;
+    }
+}
+
+fn name_local(ref<Lw, shared> lw, ref<Expr, shared> e) : usize
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(pb) :
+        {
+            if (Vec::len(&Box::get(pb).segs) == 1)
+            {
+                return local_of(lw, &Box::get(pb).segs[0]);
+            }
+            NONE
+        },
+        _                   : NONE,
+    }
+}
+
+fn is_true(ref<Expr, shared> e) : bool
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EBool(b) : *b,
+        _                  : false,
+    }
+}
+
+fn lower_while(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<WhileExpr, shared> w, usize line, usize col)
+{
+    usize head = nop(lw, line, col);
+    usize mark = Vec::len(&lw.borrowed_temps);
+    lower_into(lw, it, rec, &w.cond, NONE);
+    end_borrowed_temps(lw, mark, line, col);
+    Vec<usize> exits = Vec::new();
+    if (!is_true(&w.cond))
+    {
+        exits = clone(&lw.open);
+    }
+    Vec::push(&mut lw.loops, LoopCtx { .breaks = Vec::new(), .conts = Vec::new(), .depth = Vec::len(&lw.scopes) });
+    lower_block(lw, it, rec, &w.body, NONE);
+    LoopCtx ctx = Option::expect(Vec::pop(&mut lw.loops), "a loop");
+    union_into(&mut lw.open, &ctx.conts);
+    match (&w.step)
+    {
+        Some(s) :
+        {
+            if (Vec::len(&lw.open) > 0)
+            {
+                nop(lw, line, col);
+                lower_into(lw, it, rec, s, NONE);
+                end_borrowed_temps(lw, mark, line, col);
+            }
+        },
+        None    : {},
+    }
+    Vec<usize> back = replace(&mut lw.open, Vec::new());
+    link_all(lw, &back, head);
+    union_into(&mut exits, &ctx.breaks);
+    lw.open = exits;
+    if (Vec::len(&lw.open) > 1)
+    {
+        nop(lw, line, col);
+    }
+}
+
+fn lower_match(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<MatchExpr, shared> m, usize dst, usize line, usize col)
+{
+    usize sp = lower_place(lw, it, rec, &m.scrut);
+    if (sp == NONE)
+    {
+        usize t = new_temp(lw, it, ty_of(rec, &m.scrut), line, col);
+        usize tp = place_of(lw, t);
+        lower_into(lw, it, rec, &m.scrut, tp);
+        sp = place_of(lw, t);
+    }
+    else
+    {
+        emit(lw, pt(K_READ, NONE, sp, line, col));
+        // Decision 75: a scrutinee read as a place ends what the run ends
+        // once its value is read too (an enum no arm binds from).
+        cands_at(lw, rec, CA_VALUE, strip(&m.scrut).id);
+        cands_at(lw, rec, CA_VALUE, m.scrut.id);
+    }
+    u32 sr = is_ref_expr(rec, &m.scrut);
+    bool by_ref = sr > 0;
+    usize base = deref_if_ref(lw, sp, sr);
+    Vec<usize> save = clone(&lw.open);
+    Vec<usize> after = Vec::new();
+    for (usize k = 0; k < Vec::len(&m.arms); k += 1)
+    {
+        ref<Arm, shared> a = &m.arms[k];
+        usize al = Box::get(&a.body).line;
+        usize ac = Box::get(&a.body).col;
+        lw.open = clone(&save);
+        enter_scope(lw);
+        match (&a.binder)
+        {
+            Some(bn) :
+            {
+                usize part = base;
+                match (&a.variant)
+                {
+                    Some(v) :
+                    {
+                        u64 s = sym(lw, v);
+                        part = ext(lw, part, PJ_PAYLOAD, s, 0);
+                    },
+                    None    : {},
+                }
+                for (usize j = 0; j < Vec::len(&a.nested); j += 1)
+                {
+                    u64 s = sym(lw, &a.nested[j]);
+                    part = ext(lw, part, PJ_PAYLOAD, s, 0);
+                }
+                usize id = declare(lw, it, rec, bn, al, ac);
+                usize dp = place_of(lw, id);
+                bind_part(lw, it, rec, bn, by_ref, part, dp, al, ac);
+            },
+            None     : {},
+        }
+        usize mark = Vec::len(&lw.borrowed_temps);
+        cands_at(lw, rec, CA_ARM, Box::get(&a.body).id);
+        lower_into(lw, it, rec, Box::get(&a.body), dst);
+        end_borrowed_temps(lw, mark, al, ac);
+        exit_scope(lw, al, ac);
+        Vec<usize> o = replace(&mut lw.open, Vec::new());
+        union_into(&mut after, &o);
+    }
+    lw.open = after;
+    if (Vec::len(&lw.open) > 1)
+    {
+        nop(lw, line, col);
+    }
+}
+
+// Whether a closure body writes `name` (assigns it or a part of it, or
+// takes it exclusively): its capture is then an exclusive borrow.
+// Whether `e` writes a place rooted at `name`: assigns into it, or (with
+// `borrows`) borrows it exclusively.
+fn expr_writes(ref<Expr, shared> e, StringView name) : bool
+{
+    expr_writes_m(e, name, true)
+}
+
+fn block_writes(ref<Block, shared> b, StringView name) : bool
+{
+    block_writes_m(b, name, true)
+}
+
+fn block_writes_m(ref<Block, shared> b, StringView name, bool borrows) : bool
+{
+    for (usize k = 0; k < Vec::len(&b.stmts); k += 1)
+    {
+        bool w = match (&b.stmts[k])
+        {
+            Stmt::SLet(lb) : match (&Box::get(lb).init)
+            {
+                Some(x) : expr_writes_m(x, name, borrows),
+                None    : false,
+            },
+            Stmt::SDestructure(db) : expr_writes_m(&Box::get(db).init, name, borrows),
+            Stmt::SExpr(x)         : expr_writes_m(Box::get(x), name, borrows),
+            Stmt::SBlockLike(x)    : expr_writes_m(Box::get(x), name, borrows),
+        };
+        if (w)
+        {
+            return true;
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : expr_writes_m(Box::get(t), name, borrows),
+        None    : false,
+    }
+}
+
+// Storage that no call can move: a local whose type is not a reference, a
+// field of fields of a local (through a reference too), or what a
+// reference local refers to.
+fn fixed_path(ref<InjRec, shared> rec, ref<Expr, shared> e) : bool
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(pb)  :
+        {
+            ref<PathExpr, shared> pe = Box::get(pb);
+            Vec::len(&pe.segs) == 1 && match (HashMap::get(&rec.locals, &pe.segs[0]))
+            {
+                Some(t) : ty_ref(t) == 0,
+                None    : false,
+            }
+        },
+        ExprKind::EField(fb) : field_chain(rec, &Box::get(fb).e),
+        ExprKind::EDeref(x)  : is_local_path(rec, Box::get(x)),
+        _                    : false,
+    }
+}
+
+fn field_chain(ref<InjRec, shared> rec, ref<Expr, shared> e) : bool
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EField(fb) : field_chain(rec, &Box::get(fb).e),
+        _                    : is_local_path(rec, e),
+    }
+}
+
+fn is_local_path(ref<InjRec, shared> rec, ref<Expr, shared> e) : bool
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(pb) : Vec::len(&Box::get(pb).segs) == 1 && HashMap::contains(&rec.locals, &Box::get(pb).segs[0]),
+        _                   : false,
+    }
+}
+
+fn root_name(ref<Expr, shared> e) : Option<ref<String, shared>> from e
+{
+    match (&e.kind)
+    {
+        ExprKind::EParen(x)  : root_name(Box::get(x)),
+        ExprKind::EPath(pb)  : if (Vec::len(&Box::get(pb).segs) == 1) { Some(&Box::get(pb).segs[0]) } else { None },
+        ExprKind::EField(fb) : root_name(&Box::get(fb).e),
+        ExprKind::EIndex(pb) : root_name(&Box::get(pb).a),
+        ExprKind::EDeref(x)  : root_name(Box::get(x)),
+        _                    : None,
+    }
+}
+
+fn rooted_at(ref<Expr, shared> e, StringView name) : bool
+{
+    match (root_name(e))
+    {
+        Some(n) : *n == name,
+        None    : false,
+    }
+}
+
+fn expr_writes_m(ref<Expr, shared> e, StringView name, bool borrows) : bool
+{
+    match (&e.kind)
+    {
+        ExprKind::EParen(x)        : expr_writes_m(Box::get(x), name, borrows),
+        ExprKind::EAssign(pb)      : rooted_at(&Box::get(pb).a, name) || expr_writes_m(&Box::get(pb).a, name, borrows) || expr_writes_m(&Box::get(pb).b, name, borrows),
+        ExprKind::EBorrow(bb)      : (borrows && Box::get(bb).mode == Mode::Exclusive && rooted_at(&Box::get(bb).e, name)) || expr_writes_m(&Box::get(bb).e, name, borrows),
+        ExprKind::ESliceOf(sb)     : (borrows && Box::get(sb).mode == Mode::Exclusive && rooted_at(&Box::get(sb).base, name)) || expr_writes_m(&Box::get(sb).base, name, borrows) || expr_writes_m(&Box::get(sb).lo, name, borrows) || expr_writes_m(&Box::get(sb).hi, name, borrows),
+        ExprKind::EUnary(ub)       : expr_writes_m(&Box::get(ub).e, name, borrows),
+        ExprKind::EBinary(bb)      : expr_writes_m(&Box::get(bb).a, name, borrows) || expr_writes_m(&Box::get(bb).b, name, borrows),
+        ExprKind::EDeref(x)        : expr_writes_m(Box::get(x), name, borrows),
+        ExprKind::EField(fb)       : expr_writes_m(&Box::get(fb).e, name, borrows),
+        ExprKind::EIndex(pb)       : expr_writes_m(&Box::get(pb).a, name, borrows) || expr_writes_m(&Box::get(pb).b, name, borrows),
+        ExprKind::ECall(cb)        :
+        {
+            ref<CallExpr, shared> c = Box::get(cb);
+            if (expr_writes_m(&c.callee, name, borrows))
+            {
+                return true;
+            }
+            for (usize k = 0; k < Vec::len(&c.args); k += 1)
+            {
+                if (expr_writes_m(&c.args[k], name, borrows))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EPropagate(x)    : expr_writes_m(Box::get(x), name, borrows),
+        ExprKind::EBlock(b)        : block_writes_m(b, name, borrows),
+        ExprKind::EUnsafe(b)       : block_writes_m(b, name, borrows),
+        ExprKind::EIf(ib)          :
+        {
+            ref<IfExpr, shared> i = Box::get(ib);
+            expr_writes_m(&i.cond, name, borrows) || block_writes_m(&i.then_, name, borrows) || match (&i.else_)
+            {
+                Some(x) : expr_writes_m(x, name, borrows),
+                None    : false,
+            }
+        },
+        ExprKind::EWhile(wb)       :
+        {
+            ref<WhileExpr, shared> w = Box::get(wb);
+            expr_writes_m(&w.cond, name, borrows) || block_writes_m(&w.body, name, borrows) || match (&w.step)
+            {
+                Some(x) : expr_writes_m(x, name, borrows),
+                None    : false,
+            }
+        },
+        ExprKind::EMatch(mb)       :
+        {
+            ref<MatchExpr, shared> m = Box::get(mb);
+            if (expr_writes_m(&m.scrut, name, borrows))
+            {
+                return true;
+            }
+            for (usize k = 0; k < Vec::len(&m.arms); k += 1)
+            {
+                if (expr_writes_m(Box::get(&m.arms[k].body), name, borrows))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EReturn(x) : match (x)
+        {
+            Some(v) : expr_writes_m(Box::get(v), name, borrows),
+            None    : false,
+        },
+        ExprKind::EClosure(cb)     : block_writes_m(&Box::get(cb).body, name, borrows),
+        ExprKind::EStructLit(sb)   :
+        {
+            ref<StructLitExpr, shared> s = Box::get(sb);
+            for (usize k = 0; k < Vec::len(&s.fields); k += 1)
+            {
+                if (expr_writes_m(&s.fields[k].value, name, borrows))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EArrayLit(es)    :
+        {
+            for (usize k = 0; k < Vec::len(es); k += 1)
+            {
+                if (expr_writes_m(&es[k], name, borrows))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EArrayRepeat(rb) : expr_writes_m(&Box::get(rb).value, name, borrows),
+        _                          : false,
+    }
+}
+
+// Whether a closure body uses, as a value, something rooted at `name`
+// that holds an exclusive reference (decision 80): the value is a twin of
+// that reference, and what is done with it is not seen here. A body that
+// only reads through `name`, or lends parts of it shared, does not.
+fn block_twins(ref<Items, shared> it, ref<InjRec, shared> rec, ref<Block, shared> b, StringView name) : bool
+{
+    for (usize k = 0; k < Vec::len(&b.stmts); k += 1)
+    {
+        bool w = match (&b.stmts[k])
+        {
+            Stmt::SLet(lb) : match (&Box::get(lb).init)
+            {
+                Some(x) : expr_twins(it, rec, x, name, false),
+                None    : false,
+            },
+            Stmt::SDestructure(db) : expr_twins(it, rec, &Box::get(db).init, name, false),
+            Stmt::SExpr(x)         : expr_twins(it, rec, Box::get(x), name, false),
+            Stmt::SBlockLike(x)    : expr_twins(it, rec, Box::get(x), name, false),
+        };
+        if (w)
+        {
+            return true;
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : expr_twins(it, rec, Box::get(t), name, false),
+        None    : false,
+    }
+}
+
+// `place`: `e` is the base of a projection, a borrow or an assignment, so
+// its own value is not taken.
+fn expr_twins(ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e, StringView name, bool place) : bool
+{
+    if (!place && rooted_at(e, name))
+    {
+        bool twin = match (ty_of(rec, e))
+        {
+            Some(t) : ty_ref(t) == 2 || ty_excl_inside(it, t, 0),
+            None    : true,
+        };
+        if (twin)
+        {
+            return true;
+        }
+    }
+    match (&e.kind)
+    {
+        ExprKind::EParen(x)        : expr_twins(it, rec, Box::get(x), name, place),
+        ExprKind::EAssign(pb)      : expr_twins(it, rec, &Box::get(pb).a, name, true) || expr_twins(it, rec, &Box::get(pb).b, name, false),
+        ExprKind::EBorrow(bb)      : expr_twins(it, rec, &Box::get(bb).e, name, true),
+        ExprKind::ESliceOf(sb)     : expr_twins(it, rec, &Box::get(sb).base, name, true) || expr_twins(it, rec, &Box::get(sb).lo, name, false) || expr_twins(it, rec, &Box::get(sb).hi, name, false),
+        ExprKind::EUnary(ub)       : expr_twins(it, rec, &Box::get(ub).e, name, false),
+        ExprKind::EBinary(bb)      : expr_twins(it, rec, &Box::get(bb).a, name, false) || expr_twins(it, rec, &Box::get(bb).b, name, false),
+        ExprKind::EDeref(x)        : expr_twins(it, rec, Box::get(x), name, true),
+        ExprKind::EField(fb)       : expr_twins(it, rec, &Box::get(fb).e, name, true),
+        ExprKind::EIndex(pb)       : expr_twins(it, rec, &Box::get(pb).a, name, true) || expr_twins(it, rec, &Box::get(pb).b, name, false),
+        ExprKind::ECall(cb)        :
+        {
+            ref<CallExpr, shared> c = Box::get(cb);
+            if (expr_twins(it, rec, &c.callee, name, false))
+            {
+                return true;
+            }
+            for (usize k = 0; k < Vec::len(&c.args); k += 1)
+            {
+                if (expr_twins(it, rec, &c.args[k], name, false))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EPropagate(x)    : expr_twins(it, rec, Box::get(x), name, false),
+        ExprKind::EBlock(b)        : block_twins(it, rec, b, name),
+        ExprKind::EUnsafe(b)       : block_twins(it, rec, b, name),
+        ExprKind::EIf(ib)          :
+        {
+            ref<IfExpr, shared> i = Box::get(ib);
+            expr_twins(it, rec, &i.cond, name, false) || block_twins(it, rec, &i.then_, name) || match (&i.else_)
+            {
+                Some(x) : expr_twins(it, rec, x, name, false),
+                None    : false,
+            }
+        },
+        ExprKind::EWhile(wb)       :
+        {
+            ref<WhileExpr, shared> w = Box::get(wb);
+            expr_twins(it, rec, &w.cond, name, false) || block_twins(it, rec, &w.body, name) || match (&w.step)
+            {
+                Some(x) : expr_twins(it, rec, x, name, false),
+                None    : false,
+            }
+        },
+        ExprKind::EMatch(mb)       :
+        {
+            ref<MatchExpr, shared> m = Box::get(mb);
+            // (A scrutinee's parts may be bound by the arms: its value is
+            // taken.)
+            if (expr_twins(it, rec, &m.scrut, name, false))
+            {
+                return true;
+            }
+            for (usize k = 0; k < Vec::len(&m.arms); k += 1)
+            {
+                if (expr_twins(it, rec, Box::get(&m.arms[k].body), name, false))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EReturn(x) : match (x)
+        {
+            Some(v) : expr_twins(it, rec, Box::get(v), name, false),
+            None    : false,
+        },
+        ExprKind::EClosure(cb)     : block_twins(it, rec, &Box::get(cb).body, name),
+        ExprKind::EStructLit(sb)   :
+        {
+            ref<StructLitExpr, shared> s = Box::get(sb);
+            for (usize k = 0; k < Vec::len(&s.fields); k += 1)
+            {
+                if (expr_twins(it, rec, &s.fields[k].value, name, false))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EArrayLit(es)    :
+        {
+            for (usize k = 0; k < Vec::len(es); k += 1)
+            {
+                if (expr_twins(it, rec, &es[k], name, false))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        ExprKind::EArrayRepeat(rb) : expr_twins(it, rec, &Box::get(rb).value, name, false),
+        _                          : false,
+    }
+}
+
+// A closure (decision 2): a value holding the borrows of its captures (an
+// exclusive one for a capture its body writes), or for `move` their values.
+fn lower_closure(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<ClosureExpr, shared> c, usize dst, usize line, usize col)
+{
+    Vec<String> reads = Vec::new();
+    String key = lower_closure_body(lw, it, rec, c, line, col, &mut reads);
+    usize hold = dst;
+    if (hold == NONE)
+    {
+        usize t = new_temp(lw, it, None, line, col);
+        hold = place_of(lw, t);
+    }
+    // What the closure may store into its captures when called, made here
+    // (decision 2: its body's summary, applied where it is made).
+    CallInfo eff = CallInfo {
+            .how = CALL_FN,
+            .fname = String::clone(&lw.out.fname),
+            .key = key,
+            .excl_args = Vec::new(),
+            .holds_args = Vec::new(),
+            .deep_args = Vec::new(),
+            .thru_args = Vec::new(),
+            .ret_thru_ok = false,
+            .store_thru_ok = Vec::new(),
+            .store_flat = Vec::new(),
+            .direct = Vec::new(),
+            .reads = Vec::new(),
+            .gkey = String::new(),
+            .opaque_param = Vec::new(),
+            .ret_holds = false,
+            .ret_excl = false,
+            .self_args = Vec::new(),
+            .raw_args = false,
+            .raw_ret = false,
+            .to_numbers = false,
+            .num_from = NONE,
+    };
+    Vec<usize> eargs = Vec::new();
+    write_value(lw, hold, line, col);
+    for (usize k = 0; k < Vec::len(&c.captures); k += 1)
+    {
+        usize l = local_of(lw, &c.captures[k]);
+        if (l == NONE)
+        {
+            continue;
+        }
+        usize p = place_of(lw, l);
+        bool w = !c.is_move && block_writes(&c.body, &c.captures[k]);
+        Vec::push(&mut eargs, p);
+        Vec::push(&mut eff.reads, String::clone(&reads[k]));
+        Vec::push(&mut eff.excl_args, w || (c.is_move && lw.out.locals[l].excl_inside) || capture_locks(it, HashMap::get(&rec.locals, &c.captures[k]), c.is_move));
+        // A borrowed capture is a reference in the closure: it holds the
+        // borrow whatever its place holds (decision 63).
+        Vec::push(&mut eff.holds_args, lw.out.locals[l].holds || !c.is_move);
+        Vec::push(&mut eff.deep_args, true);
+        Vec::push(&mut eff.thru_args, false);
+        Vec::push(&mut eff.store_thru_ok, false);
+        Vec::push(&mut eff.self_args, false);
+        Vec::push(&mut eff.direct, !c.is_move);
+        usize cp = NONE;
+        if (c.is_move)
+        {
+            bool copy = lw.out.locals[l].copy;
+            Point x = pt(if (copy) { K_COPY } else { K_MOVE }, hold, p, line, col);
+            x.weak = true;
+            if (copy)
+            {
+                x.cap = (widen<u64>(Vec::len(&lw.out.calls)) << 16) | widen<u64>(Vec::len(&eargs) - 1);
+            }
+            cp = emit(lw, x);
+            // Decision 104: a handle moved into the closure.
+            if (lw.out.locals[l].carrier == 1)
+            {
+                run_fact(lw, RF_HANDLE_CAPTURED, cp, l, NONE, line);
+            }
+        }
+        else
+        {
+            Point x = pt(K_BORROW, hold, p, line, col);
+            x.excl = w;
+            x.weak = true;
+            cp = emit(lw, x);
+        }
+        // Decision 70: a captured value that holds an exclusive reference
+        // is used through that reference by the closure's body; the
+        // closure holds what it refers to exclusively, as a copy of it
+        // does.
+        if (lw.out.locals[l].excl_inside && lw.out.locals[l].copy)
+        {
+            Point y = pt(K_BORROW, hold, ext(lw, p, PJ_DEREF, 0, 0), line, col);
+            // (Decision 80: shared where the body only reads through it.)
+            y.excl = block_writes(&c.body, &c.captures[k]) || block_twins(it, rec, &c.body, &c.captures[k]);
+            y.weak = true;
+            // (The capture's own borrow, held by the same closure, is no
+            // conflict with it.)
+            y.partner = cp;
+            emit(lw, y);
+        }
+    }
+    Vec::push(&mut eargs, hold);
+    Vec::push(&mut eff.excl_args, false);
+    // The closure cannot name itself: nothing stores it (what it holds of a
+    // borrowed capture is stored with that capture, decision 63).
+    Vec::push(&mut eff.holds_args, false);
+    Vec::push(&mut eff.deep_args, false);
+    Vec::push(&mut eff.thru_args, false);
+    Vec::push(&mut eff.store_thru_ok, false);
+    Vec::push(&mut eff.self_args, false);
+    Vec::push(&mut eff.direct, false);
+    usize cid = Vec::len(&lw.out.calls);
+    Vec::push(&mut lw.out.calls, eff);
+    Point e = pt(K_CALL, NONE, NONE, line, col);
+    e.args = eargs;
+    e.call = cid;
+    emit(lw, e);
+}
+
+fn new_lw(String key, String fname) : Lw
+{
+    Lw {
+            .stmt = NONE,
+            .stmt_n = 0,
+            .out = ibody_new(key, fname),
+            .ids = HashMap::new(),
+            .scopes = Vec::new(),
+            .open = Vec::new(),
+            .loops = Vec::new(),
+            .returns = Vec::new(),
+            .syms = HashMap::new(),
+            .borrowed_temps = Vec::new(),
+            .ntemps = 0,
+            .closure_writers = HashSet::new(),
+            .auto_deref = HashSet::new(),
+            .subs = Vec::new(),
+            .facts = Vec::new(),
+            .fact_set = NONE,
+            .arg_depth = 0,
+            .ends = end_ctx_new(),
+            .kept_roots = HashSet::new(),
+            .temp_roots = HashMap::new(),
+            .plain_temps = HashSet::new(),
+    }
+}
+
+// The first field of parameter `local`, or of what it refers to, that the
+// body names (empty: none).
+fn first_field(ref<IBody, shared> b, usize local) : String
+{
+    foreach (p in &b.places)
+    {
+        if (p.root != local)
+        {
+            continue;
+        }
+        foreach (j in &p.proj)
+        {
+            if (j.kind == PJ_FIELD)
+            {
+                return if (widen<usize>(j.a) < Vec::len(&b.syms)) { String::clone(&b.syms[widen<usize>(j.a)]) } else { String::new() };
+            }
+            if (j.kind != PJ_DEREF)
+            {
+                break;
+            }
+        }
+    }
+    String::new()
+}
+
+// A closure's body, a body of its own (decision 2): its parameters are its
+// captures (a borrowed capture a reference to the outer local, named for
+// what it refers to; a moved one its value) and its own parameters.
+fn lower_closure_body(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<ClosureExpr, shared> c, usize line, usize col, ref<Vec<String>, exclusive> reads) : String
+{
+    Lw sub = new_lw(sprintf("%s#closure@%v:%v", &lw.out.key, line, col), String::clone(&lw.out.fname));
+    sub.out.failed = lw.out.failed;
+    sub.out.line = line;
+    enter_scope(&mut sub);
+    for (usize k = 0; k < Vec::len(&c.captures); k += 1)
+    {
+        ref<String, shared> cn = &c.captures[k];
+        usize id = NONE;
+        usize ds = NONE;
+        if (c.is_move)
+        {
+            id = new_local(&mut sub, it, cn, HashMap::get(&rec.locals, cn), true, false, line, col);
+            match (HashMap::get(&rec.locals, cn))
+            {
+                Some(t) :
+                {
+                    // (Decision 103: a value that holds a shared reference
+                    // to data with a mutex in it has a slot for what is
+                    // stored through that reference, `ty_locks`.)
+                    // (Decision 112: and a value that holds an exclusive
+                    // reference to what may hold loans.)
+                    if ((ty_ref(t) == 2 && ty_deep(it, t)) || ty_locks(it, t) || (ty_ref(t) == 0 && ty_excl_deep(it, t, 0)))
+                    {
+                        ds = Vec::len(&sub.out.slots);
+                        Vec::push(&mut sub.out.slots, Slot { .local = id, .path = Vec::new(), .deref = true });
+                    }
+                    if (sub.out.locals[id].excl_inside && !(ty_ref(t) == 2 && ty_deep(it, t)) && !ty_lock_ref(it, t))
+                    {
+                        sub.out.opaque_stores = true;
+                    }
+                },
+                None    : sub.out.opaque_stores = true,
+            }
+        }
+        else
+        {
+            bool w = block_writes(&c.body, cn);
+            id = new_local(&mut sub, it, cn, None, true, false, line, col);
+            sub.out.untyped -= 1;
+            sub.out.locals[id].is_ref = true;
+            HashSet::insert(&mut sub.out.plain_refs, id);
+            sub.out.locals[id].excl = w;
+            sub.out.locals[id].copy = true;
+            HashSet::insert(&mut sub.auto_deref, id);
+            bool deep = match (HashMap::get(&rec.locals, cn))
+            {
+                Some(t) : ty_holds(it, t),
+                None    : true,
+            };
+            // (Decision 99: or stores through its lock, `capture_locks`.)
+            if ((w || capture_locks(it, HashMap::get(&rec.locals, cn), false)) && deep)
+            {
+                ds = Vec::len(&sub.out.slots);
+                Vec::push(&mut sub.out.slots, Slot { .local = id, .path = Vec::new(), .deref = true });
+            }
+        }
+        bind(&mut sub, cn, id);
+        Vec::push(&mut sub.out.params, id);
+        Vec::push(&mut sub.out.param_deref, ds);
+        Vec::push(&mut sub.out.param_shared, false);
+        // Decision 101: the cells of the capture's referent.
+        Vec<String> cells = Vec::new();
+        u32 cellk = sv_param_cells(it, HashMap::get(&rec.locals, cn), !c.is_move, &mut cells);
+        Vec::push(&mut sub.out.param_cellk, cellk);
+        Vec::push(&mut sub.out.param_cells, cells);
+    }
+    sub.out.ncaps = Vec::len(&c.captures);
+    for (usize k = 0; k < Vec::len(&c.params); k += 1)
+    {
+        ref<String, shared> pn = &c.params[k].name;
+        usize id = new_local(&mut sub, it, pn, HashMap::get(&rec.locals, pn), true, false, line, col);
+        bind(&mut sub, pn, id);
+        Vec::push(&mut sub.out.params, id);
+        Vec::push(&mut sub.out.param_deref, NONE);
+        Vec::push(&mut sub.out.param_shared, false);
+        Vec<String> cells = Vec::new();
+        u32 cellk = sv_param_cells(it, HashMap::get(&rec.locals, pn), false, &mut cells);
+        Vec::push(&mut sub.out.param_cellk, cellk);
+        Vec::push(&mut sub.out.param_cells, cells);
+    }
+    bool ret_holds = match (&c.ret)
+    {
+        Some(t) : ty_holds(it, t),
+        None : match (&c.body.tail)
+        {
+            Some(t) : match (ty_of(rec, Box::get(t)))
+            {
+                Some(tt) : ty_holds(it, tt),
+                None     : true,
+            },
+            None : false,
+        },
+    };
+    if (ret_holds)
+    {
+        sub.out.ret = new_local(&mut sub, it, "$ret", None, false, true, line, col);
+        sub.out.untyped -= 1;
+    }
+    nop(&mut sub, line, col);
+    usize rp = NONE;
+    if (sub.out.ret != NONE)
+    {
+        rp = place_of(&mut sub, sub.out.ret);
+    }
+    sub.ends = replace(&mut lw.ends, end_ctx_new());
+    Vec<usize> outer_chains = replace(&mut sub.ends.next_chains, Vec::new());
+    lower_block(&mut sub, it, rec, &c.body, rp);
+    sub.ends.next_chains = outer_chains;
+    lw.ends = replace(&mut sub.ends, end_ctx_new());
+    Vec<usize> fall = replace(&mut sub.open, Vec::new());
+    sub.open = replace(&mut sub.returns, Vec::new());
+    union_into(&mut sub.open, &fall);
+    nop(&mut sub, c.body.end_line, c.body.end_col);
+    exit_scope(&mut sub, c.body.end_line, c.body.end_col);
+    sub.out.exit = emit(&mut sub, pt(K_EXIT, NONE, NONE, c.body.end_line, c.body.end_col));
+    for (usize k = 0; k < Vec::len(&c.captures); k += 1)
+    {
+        Vec::push(reads, first_field(&sub.out, sub.out.params[k]));
+    }
+    Lw { out, subs, .. } = sub;
+    String key = String::clone(&out.key);
+    Vec::push(&mut lw.subs, out);
+    Vec::append(&mut lw.subs, subs);
+    key
+}
+
+fn lower_call(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> e, ref<CallExpr, shared> c, usize dst)
+{
+    usize line = e.line;
+    usize col = e.col;
+    ref<Expr, shared> callee = strip(&c.callee);
+    String name = String::new();
+    bool is_path = false;
+    match (&callee.kind)
+    {
+        ExprKind::EPath(pb) :
+        {
+            name = String::join(&Box::get(pb).segs, "::");
+            is_path = true;
+        },
+        _                   : {},
+    }
+    // `foreach`'s element: a borrow of an element of what the hidden
+    // binding refers to (`$each_at`, `$each_at_mut`).
+    if (is_path && (name == "$each_at" || name == "$each_at_mut") && Vec::len(&c.args) >= 2)
+    {
+        usize cp = lower_place(lw, it, rec, &c.args[0]);
+        if (cp != NONE)
+        {
+            cp = deref_if_ref(lw, cp, is_ref_expr(rec, &c.args[0]));
+            lower_into(lw, it, rec, &c.args[1], NONE);
+            usize ep = ext(lw, cp, PJ_ELEM, bound_of(BK_ANY, 0), 0);
+            Point b = pt(K_BORROW, dst, ep, line, col);
+            b.excl = name == "$each_at_mut";
+            emit(lw, b);
+            return;
+        }
+    }
+    // `clone(&x)`: a copy of `x`, holding what `x` holds.
+    bool own_clone = is_path && name == "clone" && Vec::len(&c.args) == 1 && match (ty_of(rec, &c.args[0]))
+    {
+        Some(t) : clone_may_view(it, t),
+        None    : false,
+    };
+    if (is_path && name == "clone" && Vec::len(&c.args) == 1 && !own_clone && !HashMap::contains(&it.fns, "clone"))
+    {
+        match (&strip(&c.args[0]).kind)
+        {
+            ExprKind::EBorrow(bb) :
+            {
+                usize p = lower_place(lw, it, rec, &Box::get(bb).e);
+                if (p != NONE)
+                {
+                    if (dst == NONE)
+                    {
+                        emit(lw, pt(K_READ, NONE, p, line, col));
+                    }
+                    else
+                    {
+                        emit(lw, pt(K_COPY, dst, p, line, col));
+                    }
+                    return;
+                }
+            },
+            _                     : {},
+        }
+    }
+    // A thread's handle holds what its arguments hold until it is joined
+    // (6.2): `spawn` is a call whose result holds every argument's loans, as
+    // the widest row gives; a guard holds the loan of its mutex (`lock`).
+    CallInfo ci = CallInfo {
+            .how = CALL_UNKNOWN,
+            .fname = String::new(),
+            .key = String::new(),
+            .excl_args = Vec::new(),
+            .holds_args = Vec::new(),
+            .deep_args = Vec::new(),
+            .thru_args = Vec::new(),
+            .ret_thru_ok = false,
+            .store_thru_ok = Vec::new(),
+            .store_flat = Vec::new(),
+            .direct = Vec::new(),
+            .reads = Vec::new(),
+            .gkey = String::new(),
+            .opaque_param = Vec::new(),
+            .ret_holds = false,
+            .ret_excl = false,
+            .self_args = Vec::new(),
+            .raw_args = false,
+            .raw_ret = false,
+            .to_numbers = false,
+            .num_from = NONE,
+    };
+    usize callee_place = NONE;
+    // Decision 78: the borrow of a `fn` value called where it stands, held
+    // by the call until it returns. It is made when the call is, after
+    // the arguments (`[Call-Callee-Read]`): an argument may give the place
+    // a new value first.
+    usize callee_hold = NONE;
+    usize callee_from = NONE;
+    bool callee_excl = false;
+    if (is_path)
+    {
+        match (HashMap::get(&rec.call_fns, callee.id))
+        {
+            Some(f) :
+            {
+                ci.how = CALL_FN;
+                ci.fname = String::clone(f);
+                ci.key = match (HashMap::get(&rec.calls, callee.id))
+                {
+                    Some(k) : String::clone(k),
+                    None    : String::clone(f),
+                };
+            },
+            None    :
+            {
+                usize l = NONE;
+                if (!StringView::contains(&name, "::"))
+                {
+                    l = local_of(lw, &name);
+                }
+                if (l != NONE)
+                {
+                    ci.how = CALL_VALUE;
+                    usize lp = place_of(lw, l);
+                    usize t = new_temp(lw, it, None, line, col);
+                    usize tp = place_of(lw, t);
+                    callee_excl = HashSet::contains(&lw.closure_writers, &name);
+                    callee_from = lp;
+                    callee_hold = tp;
+                    // The value itself is argument 0: what it holds (its
+                    // captures' loans) is where a call may store.
+                    callee_place = lp;
+                }
+                else if (HashMap::contains(&it.fns, &name))
+                {
+                    ci.how = CALL_FN;
+                    ci.fname = String::clone(&name);
+                    ci.key = String::clone(&name);
+                }
+                else if (HashMap::contains(&it.externs, &name))
+                {
+                    ci.how = CALL_UNKNOWN;
+                    ci.fname = String::clone(&name);
+                }
+                else if (is_variant_name(it, &name))
+                {
+                    ci.how = CALL_CTOR;
+                    ci.fname = String::clone(&name);
+                }
+                else
+                {
+                    ci.how = CALL_INTRINSIC;
+                    ci.fname = String::clone(&name);
+                    if (own_clone)
+                    {
+                        // The type's own `clone`, or the derived one that
+                        // calls it: its summary says what the copy views.
+                        match (ty_of(rec, &c.args[0]))
+                        {
+                            Some(t) : clone_callee(it, t, &mut ci),
+                            None    : {},
+                        }
+                    }
+                }
+            },
+        }
+    }
+    else
+    {
+        ci.how = CALL_VALUE;
+        usize p = lower_place(lw, it, rec, callee);
+        if (p == NONE)
+        {
+            callee_place = operand(lw, it, rec, callee);
+        }
+        else
+        {
+            usize t = new_temp(lw, it, None, line, col);
+            usize tp = place_of(lw, t);
+            // `[Call-Callee-Held]`: a callee found through an index, a
+            // `*` or a call is held from here, before the arguments; a
+            // field of a local is storage no argument can move, and is
+            // read when the call is made, as a plain name is.
+            if (fixed_path(rec, callee))
+            {
+                callee_from = p;
+            }
+            else
+            {
+                emit(lw, pt(K_BORROW, tp, p, line, col));
+            }
+            callee_place = p;
+            callee_hold = tp;
+        }
+    }
+    // The arguments, left to right; an exclusive borrow of a place is made
+    // after the later arguments, at the call (decision 9).
+    Vec<usize> args = Vec::new();
+    Vec<usize> deferred = Vec::new();
+    Vec<usize> deferred_place = Vec::new();
+    Vec<bool> deferred_shared = Vec::new();
+    for (usize k = 0; k < Vec::len(&c.args); k += 1)
+    {
+        ref<Expr, shared> a = strip(&c.args[k]);
+        bool done = false;
+        // An exclusive reference passed where the parameter is shared (or
+        // of either mode): a shared reborrow of what it refers to.
+        // (Not what a thread is lent: an exclusive reference lent to
+        // `spawn` is lent exclusively whatever the thread's function takes,
+        // D-0213; decision 72.)
+        if (name != "spawn" && (param_shared(it, &ci, &name, k) || value_param_shared(rec, callee, &ci, k)) && is_ref_expr(rec, a) == 2)
+        {
+            usize p = lower_place(lw, it, rec, a);
+            bool plain = match (&a.kind)
+            {
+                ExprKind::EPath(_) : true,
+                _                  : false,
+            };
+            if (p != NONE && plain && !later_writes(&c.args, k, a))
+            {
+                // `f(r, g(r))` with `f` taking `r` shared: the shared
+                // reborrow is made at the call, as an exclusive one is.
+                Vec::push(&mut deferred, k);
+                Vec::push(&mut deferred_place, ext(lw, p, PJ_DEREF, 0, 0));
+                Vec::push(&mut deferred_shared, true);
+                Vec::push(&mut args, NONE);
+                done = true;
+            }
+            else if (p != NONE)
+            {
+                usize t = new_temp(lw, it, ty_of(rec, a), a.line, a.col);
+                usize tp = place_of(lw, t);
+                Point sb = pt(K_BORROW, tp, ext(lw, p, PJ_DEREF, 0, 0), a.line, a.col);
+                sb.argform = true;
+                emit(lw, sb);
+                Vec::push(&mut args, place_of(lw, t));
+                done = true;
+            }
+        }
+        // `$each_len($d)`, `$each_take($d, ..)`: `foreach` over a collection
+        // taken by value reads its hidden holder at every pass and keeps it.
+        // The element taken holds what the holder holds.
+        if (!done && k == 0 && is_each_step(&ci) && is_owned_expr(it, rec, a))
+        {
+            usize p = lower_place(lw, it, rec, a);
+            if (p != NONE)
+            {
+                if (match (ty_of(rec, a)) { Some(t) : ty_holds(it, t), None : true })
+                {
+                    usize t = new_temp(lw, it, ty_of(rec, a), a.line, a.col);
+                    usize tp = place_of(lw, t);
+                    emit(lw, pt(K_COPY, tp, p, a.line, a.col));
+                    Vec::push(&mut args, tp);
+                }
+                else
+                {
+                    emit(lw, pt(K_READ, NONE, p, a.line, a.col));
+                    Vec::push(&mut args, NONE);
+                }
+                done = true;
+            }
+        }
+        match (&a.kind)
+        {
+            ExprKind::EBorrow(bb)  :
+            {
+                if (!done && Box::get(bb).mode == Mode::Exclusive && later_only_read(&c.args, k, &Box::get(bb).e))
+                {
+                    usize p = lower_place(lw, it, rec, &Box::get(bb).e);
+                    if (p != NONE)
+                    {
+                        Vec::push(&mut deferred, k);
+                        Vec::push(&mut deferred_place, p);
+                        Vec::push(&mut deferred_shared, false);
+                        Vec::push(&mut args, NONE);
+                        done = true;
+                    }
+                }
+                else if (!done && fixed_path(rec, &Box::get(bb).e) && later_no_assign(&c.args, k, &Box::get(bb).e))
+                {
+                    // Decision 51: `f(&mut r, g(&mut r))`, `r` a local (or
+                    // its field) not reached through a reference: what the
+                    // borrow reaches cannot move, so it meets the later
+                    // arguments' borrows at the call (spec/14 §6, D-0284).
+                    usize p = lower_place(lw, it, rec, &Box::get(bb).e);
+                    if (p != NONE)
+                    {
+                        Vec::push(&mut deferred, k);
+                        Vec::push(&mut deferred_place, p);
+                        Vec::push(&mut deferred_shared, Box::get(bb).mode == Mode::Shared);
+                        Vec::push(&mut args, NONE);
+                        done = true;
+                    }
+                }
+            },
+            // An exclusive reference passed on: a reborrow of what it
+            // refers to, made at the call as `&mut *r` would be.
+            ExprKind::EPath(_)     :
+            {
+                bool excl_ref = match (ty_of(rec, a))
+                {
+                    Some(t) : ty_ref(t) == 2 && ty_copy(it, t),
+                    None    : false,
+                };
+                if (!done && excl_ref && later_only_read(&c.args, k, a))
+                {
+                    usize p = lower_place(lw, it, rec, a);
+                    if (p != NONE)
+                    {
+                        Vec::push(&mut deferred, k);
+                        Vec::push(&mut deferred_place, ext(lw, p, PJ_DEREF, 0, 0));
+                        Vec::push(&mut deferred_shared, false);
+                        Vec::push(&mut args, NONE);
+                        done = true;
+                    }
+                }
+            },
+            ExprKind::ESliceOf(sb) :
+            {
+                ref<SliceExpr, shared> se = Box::get(sb);
+                if (!done && se.mode == Mode::Exclusive && later_only_read(&c.args, k, &se.base))
+                {
+                    usize p = range_place(lw, it, rec, se);
+                    if (p != NONE)
+                    {
+                        Vec::push(&mut deferred, k);
+                        Vec::push(&mut deferred_place, p);
+                        Vec::push(&mut deferred_shared, false);
+                        Vec::push(&mut args, NONE);
+                        done = true;
+                    }
+                }
+            },
+            _                      : {},
+        }
+        if (!done)
+        {
+            // A borrow argument is formed in place: what its operand
+            // evaluates first is inside the argument; the borrow is not.
+            usize n0 = Vec::len(&lw.out.points);
+            bool formed = match (&a.kind)
+            {
+                ExprKind::EBorrow(_)  : true,
+                ExprKind::ESliceOf(_) : true,
+                ExprKind::EPath(_)    : true,
+                _                     : false,
+            };
+            lw.arg_depth += 1;
+            Vec::push(&mut args, operand(lw, it, rec, a));
+            lw.arg_depth -= 1;
+            // Only the point that forms the argument (the last one, a
+            // borrow or a copy) is the argument's own; what its operand
+            // evaluated first (`&vm(x, ..)`'s call) stays inside it.
+            usize q = Vec::len(&lw.out.points);
+            if (formed && q > n0 && (lw.out.points[q - 1].kind == K_BORROW || lw.out.points[q - 1].kind == K_COPY))
+            {
+                lw.out.points[q - 1].argform = true;
+                lw.out.points[q - 1].nested = lw.arg_depth > 0;
+            }
+        }
+        match (ty_of(rec, a))
+        {
+            Some(t) :
+            {
+                // (Decision 99: a shared reference to data with a mutex in it
+                // is one a callee can store through, `ty_lock_ref`.)
+                // (Decision 103: or a value that holds one in a part.)
+                // (Decision 125: an exclusive reference given to a `fn`
+                // value whose type takes a shared one is lent shared.)
+                bool lent = value_param_shared(rec, callee, &ci, k);
+                Vec::push(&mut ci.excl_args, (ty_ref(t) == 2 && !lent) || (ty_ref(t) == 0 && ty_excl_inside(it, t, 0)) || ty_locks(it, t));
+                Vec::push(&mut ci.holds_args, ty_holds(it, t));
+                Vec::push(&mut ci.deep_args, ty_deep(it, t) || (ty_ref(t) == 0 && (ty_excl_deep(it, t, 0) || ty_locks(it, t))));
+                Vec::push(&mut ci.self_args, !lent && ty_self_holder(it, t));
+                ci.raw_args = ci.raw_args || ty_raw_reach(it, t, true);
+            },
+            None    :
+            {
+                lw.out.untyped += 1;
+                Vec::push(&mut ci.excl_args, false);
+                Vec::push(&mut ci.holds_args, true);
+                Vec::push(&mut ci.deep_args, true);
+                Vec::push(&mut ci.self_args, false);
+                ci.raw_args = true;
+            },
+        }
+    }
+    ci.raw_ret = match (ty_of(rec, e))
+    {
+        // (Not through a `fn` value: one that keeps an address is made
+        // in a body that takes the address, `raw_access_doubt`.)
+        Some(t) : ty_raw_reach(it, t, false),
+        None    : false,
+    };
+    if (ci.how == CALL_INTRINSIC && ci.fname == "copy_raw" && Vec::len(&c.args) > 0)
+    {
+        match (number_address(lw, &c.args[0]))
+        {
+            Some(l) :
+            {
+                ci.to_numbers = true;
+                ci.num_from = l;
+            },
+            None    : {},
+        }
+    }
+    if (is_raw_blind(&ci))
+    {
+        ci.raw_args = false;
+        ci.raw_ret = false;
+    }
+    for (usize j = 0; j < Vec::len(&deferred); j += 1)
+    {
+        usize k = deferred[j];
+        ref<Expr, shared> a = strip(&c.args[k]);
+        usize t = new_temp(lw, it, ty_of(rec, a), a.line, a.col);
+        usize tp = place_of(lw, t);
+        Point b = pt(K_BORROW, tp, deferred_place[j], a.line, a.col);
+        b.excl = !deferred_shared[j];
+        b.argform = true;
+        emit(lw, b);
+        args[k] = place_of(lw, t);
+    }
+    // `[Swap-Places]`: the two places of a `swap`, of one type, are one
+    // place or disjoint (spec/14 §6, D-0283): its two borrows do not meet.
+    // Decision 59: a measuring call's shared borrow argument is shallow.
+    if (ci.how == CALL_FN && is_measure(&ci) && Vec::len(&args) >= 1 && args[0] != NONE)
+    {
+        usize r0 = lw.out.places[args[0]].root;
+        usize q = Vec::len(&lw.out.points);
+        while (q > 0)
+        {
+            q -= 1;
+            ref<Point, shared> pq = &lw.out.points[q];
+            if (pq.kind == K_BORROW && !pq.excl && pq.dst != NONE && Vec::len(&lw.out.places[pq.dst].proj) == 0 && lw.out.places[pq.dst].root == r0)
+            {
+                lw.out.points[q].measure = true;
+                break;
+            }
+        }
+    }
+    if (ci.how == CALL_FN && is_std_swap(&ci) && Vec::len(&args) == 2 && args[0] != NONE && args[1] != NONE)
+    {
+        usize r0 = lw.out.places[args[0]].root;
+        usize r1 = lw.out.places[args[1]].root;
+        usize p0 = NONE;
+        usize p1 = NONE;
+        usize q = Vec::len(&lw.out.points);
+        while (q > 0 && (p0 == NONE || p1 == NONE))
+        {
+            q -= 1;
+            ref<Point, shared> pq = &lw.out.points[q];
+            if (pq.kind == K_BORROW && pq.excl && pq.dst != NONE && Vec::len(&lw.out.places[pq.dst].proj) == 0)
+            {
+                usize r = lw.out.places[pq.dst].root;
+                if (r == r0 && p0 == NONE)
+                {
+                    p0 = q;
+                }
+                else if (r == r1 && p1 == NONE)
+                {
+                    p1 = q;
+                }
+            }
+        }
+        if (p0 != NONE && p1 != NONE)
+        {
+            lw.out.points[p1].partner = p0;
+            lw.out.points[p0].partner = p1;
+        }
+    }
+    if (callee_place != NONE)
+    {
+        // The callee value: what the arguments hold may be stored into what
+        // it refers to (a closure's borrowed captures), as through an
+        // exclusive reference.
+        // Decision 56 (after 52): nothing is stored into it at the call.
+        // A closure that stores what an argument holds into a capture is
+        // left to the run where it is made (K7, the checker's rule too), and
+        // through a shared reference none may write a capture at all
+        // (spec/15 §6, `[Read-Fn-Through-Shared]`).
+        Vec::insert(&mut args, 0, callee_place);
+        Vec::insert(&mut ci.excl_args, 0, false);
+        Vec::insert(&mut ci.holds_args, 0, true);
+        Vec::insert(&mut ci.deep_args, 0, true);
+        Vec::insert(&mut ci.self_args, 0, false);
+    }
+    decl_thru(it, &mut ci, callee_place != NONE);
+    if (ci.how == CALL_FN)
+    {
+        match (HashMap::get(&it.fns, &ci.fname))
+        {
+            Some(f) :
+            {
+                Vec<Type> tps = Vec::new();
+                foreach (tp in &f.type_params)
+                {
+                    Vec::push(&mut tps, Type::TNamed(Box::new(NamedTy { .name = String::clone(tp), .args = Vec::new() })));
+                }
+                ci.gkey = body_key(&ci.fname, &tps);
+            },
+            None    : {},
+        }
+    }
+    ci.ret_holds = match (ty_of(rec, e))
+    {
+        Some(t) : ty_holds(it, t),
+        None    : true,
+    };
+    ci.ret_excl = match (ty_of(rec, e))
+    {
+        Some(t) : ty_gives_excl(it, t),
+        None    : true,
+    };
+    // A type's own `clone` may make views of the value it copies: the
+    // function given such a value copies it so (`Vec::clone`).
+    foreach (a in &c.args)
+    {
+        match (ty_of(rec, a))
+        {
+            Some(t) :
+            {
+                if (clone_may_view(it, t))
+                {
+                    ci.ret_thru_ok = false;
+                    ci.store_thru_ok = Vec::filled(Vec::len(&ci.store_thru_ok), false);
+                    ci.store_flat = Vec::filled(Vec::len(&ci.store_flat), false);
+                }
+            },
+            None    : {},
+        }
+    }
+    if (callee_hold != NONE && callee_from != NONE)
+    {
+        Point b = pt(K_BORROW, callee_hold, callee_from, line, col);
+        b.excl = callee_excl;
+        emit(lw, b);
+    }
+    usize cid = Vec::len(&lw.out.calls);
+    Vec::push(&mut lw.out.calls, ci);
+    Point p = pt(K_CALL, dst, NONE, line, col);
+    p.args = args;
+    p.call = cid;
+    // Decision 118: the call's site (`site_key`: where its callee stands).
+    p.cap = (widen<u64>(c.callee.line) << 24) | (widen<u64>(c.callee.col) & 0xFFFFFF);
+    usize kp = emit(lw, p);
+    note_call_run_facts(lw, it, rec, c, kp, callee_place != NONE);
+    if (callee_hold != NONE)
+    {
+        emit(lw, pt(K_READ, NONE, callee_hold, line, col));
+    }
+    // `drop(x)`: x ends here.
+    if (is_path && (name == "drop" || name == "std::drop") && Vec::len(&c.args) == 1)
+    {
+        match (root_name(&c.args[0]))
+        {
+            Some(n) :
+            {
+                usize l = local_of(lw, n);
+                if (l != NONE)
+                {
+                    Point x = pt(K_END, place_of(lw, l), NONE, line, col);
+                    x.why = 1;
+                    emit(lw, x);
+                }
+            },
+            None    : {},
+        }
+    }
+}
+
+// The arguments a result cannot be a copy of, by the callee's declared
+// types (decision 8's row, narrowed by types): the declared result holds no
+// reference of its own (type parameters aside), the parameter is one.
+// Decision 91: a mutex, a guard or a handle in any part of `t` (what one
+// holds is reached through a lock or a join, which decision 89's reading
+// of the declared type does not follow).
+fn ty_has_cell(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 6)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TMutex(_)  : true,
+        Type::TGuard(_)  : true,
+        Type::THandle(_) : true,
+        Type::TRef(b)    : ty_has_cell(it, &Box::get(b).inner, depth + 1),
+        Type::TSlice(b)  : ty_has_cell(it, &Box::get(b).inner, depth + 1),
+        Type::TArray(b)  : ty_has_cell(it, &Box::get(b).inner, depth + 1),
+        Type::TNamed(b)  :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_has_cell(it, &n.args[k], depth + 1))
+                {
+                    return true;
+                }
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        // (The field's type with the type's arguments in it:
+                        // a parameter's name is no type of the program's.)
+                        Type ft = subst_cells(&sd.fields[k].ty, &sd.type_params, &n.args);
+                        if (ty_has_cell(it, &ft, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                Type pt = subst_cells(py, &ed.type_params, &n.args);
+                                if (ty_has_cell(it, &pt, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _                : false,
+    }
+}
+
+// `subst_ty` that also reads inside a mutex, a guard and a handle (a
+// declared field `mutex<State<T>>` with `T` given).
+fn subst_cells(ref<Type, shared> t, ref<Vec<String>, shared> ps, ref<Vec<Type>, shared> args) : Type
+{
+    match (t)
+    {
+        Type::TNamed(nb) :
+        {
+            ref<NamedTy, shared> n = Box::get(nb);
+            if (Vec::len(&n.args) == 0)
+            {
+                for (usize k = 0; k < Vec::len(ps) && k < Vec::len(args); k += 1)
+                {
+                    if (n.name == ps[k])
+                    {
+                        return clone(&args[k]);
+                    }
+                }
+                return clone(t);
+            }
+            Vec<Type> xs = Vec::new();
+            foreach (a in &n.args)
+            {
+                Vec::push(&mut xs, subst_cells(a, ps, args));
+            }
+            Type::TNamed(Box::new(NamedTy { .name = String::clone(&n.name), .args = xs }))
+        },
+        Type::TRef(b)    : Type::TRef(Box::new(ModedTy { .inner = subst_cells(&Box::get(b).inner, ps, args), .mode = Box::get(b).mode })),
+        Type::TSlice(b)  : Type::TSlice(Box::new(ModedTy { .inner = subst_cells(&Box::get(b).inner, ps, args), .mode = Box::get(b).mode })),
+        Type::TArray(b)  : Type::TArray(Box::new(SizedTy { .inner = subst_cells(&Box::get(b).inner, ps, args), .n = Box::get(b).n })),
+        Type::TMutex(b)  : Type::TMutex(Box::new(subst_cells(Box::get(b), ps, args))),
+        Type::TGuard(b)  : Type::TGuard(Box::new(subst_cells(Box::get(b), ps, args))),
+        Type::THandle(b) : Type::THandle(Box::new(subst_cells(Box::get(b), ps, args))),
+        _                : clone(t),
+    }
+}
+
+// Decision 99: a value of `t` owns a mutex (in a field, an element, a type
+// argument: no reference on the way) whose value may hold a loan. What is
+// reached through a shared reference to such a value can be stored into:
+// the lock gives its holder the mutex's value exclusively.
+fn ty_owns_lock(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    Vec<String> seen = Vec::new();
+    ty_owns_lock_d(it, t, &mut seen, depth)
+}
+
+// (A type met before on the way adds nothing; a type that never repeats is
+// taken to be one.)
+fn ty_owns_lock_d(ref<Items, shared> it, ref<Type, shared> t, ref<Vec<String>, exclusive> seen, usize depth) : bool
+{
+    if (depth > 4 * TYPE_DEPTH)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TMutex(b) : ty_holds(it, Box::get(b)),
+        Type::TArray(b) : ty_owns_lock_d(it, &Box::get(b).inner, seen, depth + 1),
+        Type::TNamed(b) :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            String key = type_qualified(t);
+            if (Vec::contains(&*seen, &key))
+            {
+                return false;
+            }
+            Vec::push(seen, key);
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_owns_lock_d(it, &n.args[k], seen, depth + 1))
+                {
+                    return true;
+                }
+            }
+            if (!HashSet::contains(&it.lock_names, &n.name))
+            {
+                return false;
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        Type ft = subst_cells(&sd.fields[k].ty, &sd.type_params, &n.args);
+                        if (ty_owns_lock_d(it, &ft, seen, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                Type pt = subst_cells(py, &ed.type_params, &n.args);
+                                if (ty_owns_lock_d(it, &pt, seen, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _               : false,
+    }
+}
+
+// Decision 99: a shared reference (or slice) to a value that owns such a
+// mutex: a callee given it can store what its other arguments hold into
+// what it refers to, as through an exclusive reference.
+fn ty_lock_ref(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    match (t)
+    {
+        Type::TRef(b)   : Box::get(b).mode == Mode::Shared && ty_owns_lock(it, &Box::get(b).inner, 0),
+        Type::TSlice(b) : Box::get(b).mode == Mode::Shared && ty_owns_lock(it, &Box::get(b).inner, 0),
+        _               : false,
+    }
+}
+
+// Decision 103: a value of `t` reaches, by its own parts and the
+// references in them, a shared reference to data that owns a mutex whose
+// value may hold a loan (`W { ref<Channel<T>, shared> ch; }`, an `Option`
+// or a `Vec` of such references, a reference to such a struct; the
+// reference itself, `ty_lock_ref`): a callee given the value can store
+// what its other arguments hold through that reference. `seen`: the named
+// types read so far (a type that names itself is read once).
+fn ty_lock_reach(ref<Items, shared> it, ref<Type, shared> t, ref<Vec<String>, exclusive> seen, usize depth) : bool
+{
+    if (depth > 4 * TYPE_DEPTH)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TRef(b)    : (Box::get(b).mode == Mode::Shared && ty_owns_lock(it, &Box::get(b).inner, 0)) || ty_lock_reach(it, &Box::get(b).inner, seen, depth + 1),
+        Type::TSlice(b)  : (Box::get(b).mode == Mode::Shared && ty_owns_lock(it, &Box::get(b).inner, 0)) || ty_lock_reach(it, &Box::get(b).inner, seen, depth + 1),
+        Type::TArray(b)  : ty_lock_reach(it, &Box::get(b).inner, seen, depth + 1),
+        Type::TMutex(b)  : ty_lock_reach(it, Box::get(b), seen, depth + 1),
+        Type::TGuard(b)  : ty_lock_reach(it, Box::get(b), seen, depth + 1),
+        Type::THandle(b) : ty_lock_reach(it, Box::get(b), seen, depth + 1),
+        Type::TNamed(b)  :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (!ty_holds(it, t))
+            {
+                return false;
+            }
+            // Decision 108: a shared owner of data with such a mutex.
+            if (ty_shared_cell(it, n))
+            {
+                return true;
+            }
+            String key = type_qualified(t);
+            if (Vec::contains(&*seen, &key))
+            {
+                return false;
+            }
+            Vec::push(seen, key);
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_lock_reach(it, &n.args[k], seen, depth + 1))
+                {
+                    return true;
+                }
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        Type ft = subst_cells(&sd.fields[k].ty, &sd.type_params, &n.args);
+                        if (ty_lock_reach(it, &ft, seen, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                Type pt = subst_cells(py, &ed.type_params, &n.args);
+                                if (ty_lock_reach(it, &pt, seen, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _                : false,
+    }
+}
+
+// Decision 108: `Arc<T>`, `Rc<T>` or a weak reference of either, where
+// `T` owns a mutex whose value may hold a loan: every owner reaches the one
+// value, and the lock lets each store into it. A value that holds such an
+// owner is, to a callee given it, what a shared reference to the data is
+// (`ty_lock_reach`); to the body that holds it, a holder that shares what
+// it holds with the other owners (`Local.shared_owner`).
+fn ty_shared_cell(ref<Items, shared> it, ref<NamedTy, shared> n) : bool
+{
+    if (!(n.name == "std::Arc" || n.name == "std::Rc" || n.name == "std::Weak" || n.name == "std::ArcWeak") || Vec::len(&n.args) != 1)
+    {
+        return false;
+    }
+    ty_owns_lock(it, &n.args[0], 0)
+}
+
+// Decision 108: a value of `t` holds such an owner in a part of its own
+// (a field, an element, a type argument: no reference on the way).
+fn ty_shared_owner(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    Vec<String> seen = Vec::new();
+    ty_shared_owner_d(it, t, &mut seen, depth)
+}
+
+// (A type met before on the way adds nothing; a type that never repeats is
+// taken to be one.)
+fn ty_shared_owner_d(ref<Items, shared> it, ref<Type, shared> t, ref<Vec<String>, exclusive> seen, usize depth) : bool
+{
+    if (depth > 4 * TYPE_DEPTH)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TArray(b) : ty_shared_owner_d(it, &Box::get(b).inner, seen, depth + 1),
+        Type::TMutex(b) : ty_shared_owner_d(it, Box::get(b), seen, depth + 1),
+        Type::TNamed(b) :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            String key = type_qualified(t);
+            if (Vec::contains(&*seen, &key))
+            {
+                return false;
+            }
+            Vec::push(seen, key);
+            if (ty_shared_cell(it, n))
+            {
+                return true;
+            }
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_shared_owner_d(it, &n.args[k], seen, depth + 1))
+                {
+                    return true;
+                }
+            }
+            if (!HashSet::contains(&it.owner_names, &n.name))
+            {
+                return false;
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        Type ft = subst_cells(&sd.fields[k].ty, &sd.type_params, &n.args);
+                        if (ty_shared_owner_d(it, &ft, seen, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                Type pt = subst_cells(py, &ed.type_params, &n.args);
+                                if (ty_shared_owner_d(it, &pt, seen, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _               : false,
+    }
+}
+
+// Decision 103: a value of `t` is one a callee can store through with no
+// exclusive reference in sight (`ty_lock_reach`).
+fn ty_locks(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    Vec<String> seen = Vec::new();
+    ty_lock_reach(it, t, &mut seen, 0)
+}
+
+// Decision 99: a closure's capture of type `t` it can store through with
+// no write of the capture: a shared reference to data that owns a mutex
+// (moved in), or such data itself or a reference to it (borrowed).
+// Decision 103: or a value that holds such a reference in a part.
+fn capture_locks(ref<Items, shared> it, Option<ref<Type, shared>> t, bool moved) : bool
+{
+    match (t)
+    {
+        Some(ty) : ty_locks(it, ty) || (!moved && ty_owns_lock(it, ty, 0)),
+        None     : false,
+    }
+}
+
+// Decision 99: an exclusive reference to a value of one of the program's
+// own struct types, or to a `Vec`, an array or a slice of them, that may
+// hold loans: a callee could store in it references into its own parts.
+// Decision 110: or to any value that has one of the program's own structs
+// or enums that may hold loans in a part of its own, through any type's
+// arguments (`Option<Doc>`, `HashMap<K, Doc>`, `Box<Doc>`, an enum's
+// payload): a reference into the part is had from the container, and the
+// part's fields are apart from each other. A `std` container of plain
+// values and views alone is none: nothing is stored in it but through a
+// call given the whole of it, which the views of it then meet.
+fn ty_self_holder(ref<Items, shared> it, ref<Type, shared> t) : bool
+{
+    match (t)
+    {
+        Type::TRef(b)   : Box::get(b).mode == Mode::Exclusive && ty_holds(it, &Box::get(b).inner) && ty_own_part(it, &Box::get(b).inner, 0),
+        Type::TSlice(b) : Box::get(b).mode == Mode::Exclusive && ty_holds(it, &Box::get(b).inner) && ty_own_part(it, &Box::get(b).inner, 0),
+        Type::TGuard(b) : ty_holds(it, Box::get(b)) && ty_own_part(it, Box::get(b), 0),
+        _               : false,
+    }
+}
+
+// Decision 110: a value of `t` is, or has in a part of its own (no
+// reference on the way), a struct or an enum of the program's that may
+// hold loans.
+fn ty_own_part(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    if (depth > 6)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TArray(b) : ty_own_part(it, &Box::get(b).inner, depth + 1),
+        Type::TMutex(b) : ty_own_part(it, Box::get(b), depth + 1),
+        Type::TNamed(b) :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            if (!StringView::starts_with(&n.name, "std::") && (HashMap::contains(&it.structs, &n.name) || HashMap::contains(&it.enums, &n.name)) && ty_holds(it, t))
+            {
+                return true;
+            }
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_own_part(it, &n.args[k], depth + 1))
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        _               : false,
+    }
+}
+
+fn decl_thru(ref<Items, shared> it, ref<CallInfo, exclusive> ci, bool shifted)
+{
+    usize n = Vec::len(&ci.holds_args);
+    ci.thru_args = Vec::filled(n, false);
+    ci.store_thru_ok = Vec::filled(n, false);
+    ci.store_flat = Vec::filled(n, false);
+    ci.opaque_param = Vec::filled(n, false);
+    // `swap_places(a, b)`: each referent gets what the other's held.
+    if (ci.how == CALL_INTRINSIC && ci.fname == "swap_places")
+    {
+        ci.thru_args = Vec::filled(n, true);
+        ci.store_thru_ok = Vec::filled(n, true);
+        ci.ret_thru_ok = true;
+        return;
+    }
+    if (ci.how != CALL_FN)
+    {
+        return;
+    }
+    ref<FnDecl, shared> f = match (HashMap::get(&it.fns, &ci.fname))
+    {
+        Some(f) : f,
+        None    : return,
+    };
+    // A type parameter is opaque: what a value of it holds came in through
+    // an argument. One named as a program's type reads that type's facts,
+    // which can only say it holds more.
+    ci.ret_thru_ok = !ty_holds(it, &f.ret);
+    usize off = if (shifted) { 1 } else { 0 };
+    // A `fn` parameter could be given the opaque value and reach through it.
+    bool fn_params = false;
+    foreach (pd in &f.params)
+    {
+        match (&pd.ty)
+        {
+            Type::TFn(_)      : fn_params = true,
+            Type::TClosure(_) : fn_params = true,
+            _                 : {},
+        }
+    }
+    // A bounded type parameter's functions could reach through its value.
+    bool bounded = false;
+    foreach (tb in &f.type_bounds)
+    {
+        match (tb)
+        {
+            Some(_) : bounded = true,
+            None    : {},
+        }
+    }
+    // So could a `fn` value any parameter holds or refers to.
+    bool hooks = fn_params;
+    foreach (pd in &f.params)
+    {
+        hooks = hooks || match (&pd.ty)
+        {
+            Type::TRef(rb)   : ty_has_fn(it, &Box::get(rb).inner, 0),
+            Type::TSlice(sb) : ty_has_fn(it, &Box::get(sb).inner, 0),
+            _                : ty_has_fn(it, &pd.ty, 0),
+        };
+        hooks = hooks || ty_has_cell(it, &pd.ty, 0);
+    }
+    for (usize j = 0; j < Vec::len(&f.params) && j + off < n; j += 1)
+    {
+        ref<Type, shared> pty = &f.params[j].ty;
+        ci.thru_args[j + off] = ty_ref(pty) > 0;
+        ci.store_flat[j + off] = !hooks && !bounded && match (pty)
+        {
+            Type::TRef(rb)   : !ty_excl_inside(it, &Box::get(rb).inner, 0),
+            Type::TSlice(sb) : !ty_excl_inside(it, &Box::get(sb).inner, 0),
+            _                : false,
+        };
+        ci.opaque_param[j + off] = !fn_params && match (pty)
+        {
+            Type::TNamed(nb) : Vec::len(&Box::get(nb).args) == 0 && Vec::contains(&f.type_params, &Box::get(nb).name),
+            _                : false,
+        };
+        ci.store_thru_ok[j + off] = match (pty)
+        {
+            Type::TRef(rb) : !ty_holds(it, &Box::get(rb).inner),
+            _              : false,
+        };
+    }
+}
+
+// The intrinsics that write through a reference argument.
+fn writing_intrinsic(StringView n) : bool
+{
+    n == "simd_store" || n == "swap_places" || n == "append_native" || n == "text_write" || n == "lend_places"
+}
+
+// Whether parameter k of the callee takes a shared reference (or one of
+// either mode, as `slice_len`'s `slice<T, m>`).
+fn param_shared(ref<Items, shared> it, ref<CallInfo, shared> ci, ref<String, shared> name, usize k) : bool
+{
+    if (ci.how == CALL_INTRINSIC)
+    {
+        return !writing_intrinsic(name);
+    }
+    if (ci.how != CALL_FN)
+    {
+        return false;
+    }
+    match (HashMap::get(&it.fns, &ci.fname))
+    {
+        Some(f) : k < Vec::len(&f.params) && ty_ref(&f.params[k].ty) == 1,
+        None    : false,
+    }
+}
+
+// A call through a `fn` value whose type takes parameter k as a shared
+// reference.
+fn value_param_shared(ref<InjRec, shared> rec, ref<Expr, shared> callee, ref<CallInfo, shared> ci, usize k) : bool
+{
+    if (ci.how != CALL_VALUE)
+    {
+        return false;
+    }
+    match (ty_of(rec, callee))
+    {
+        Some(t) : match (t)
+        {
+            Type::TFn(fb) : k < Vec::len(&Box::get(fb).params) && ty_ref(&Box::get(fb).params[k]) == 1,
+            _             : false,
+        },
+        None : false,
+    }
+}
+
+// Whether an argument after k writes, or borrows exclusively, a place
+// rooted at `place`'s root.
+fn later_writes(ref<Vec<Expr>, shared> args, usize k, ref<Expr, shared> place) : bool
+{
+    ref<String, shared> root = match (root_name(place))
+    {
+        Some(r) : r,
+        None    : return true,
+    };
+    for (usize j = k + 1; j < Vec::len(args); j += 1)
+    {
+        if (expr_writes(&args[j], root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Decision 51: whether the later arguments leave the root of `place` where
+// it is: none assigns into it or passes it whole by value (they may borrow
+// it, exclusively too: what the earlier borrow reaches cannot move).
+fn later_no_assign(ref<Vec<Expr>, shared> args, usize k, ref<Expr, shared> place) : bool
+{
+    ref<String, shared> root = match (root_name(place))
+    {
+        Some(r) : r,
+        None    : return false,
+    };
+    for (usize j = k + 1; j < Vec::len(args); j += 1)
+    {
+        if (expr_writes_m(&args[j], root, false))
+        {
+            return false;
+        }
+        match (&strip(&args[j]).kind)
+        {
+            ExprKind::EPath(pb) :
+            {
+                if (Vec::len(&Box::get(pb).segs) == 1 && Box::get(pb).segs[0] == *root)
+                {
+                    return false;
+                }
+            },
+            _                   : {},
+        }
+    }
+    true
+}
+
+// Decision 9: an exclusive borrow argument is made at the call when the
+// later arguments only read its place (none writes it, borrows it
+// exclusively, or takes its whole value).
+fn later_only_read(ref<Vec<Expr>, shared> args, usize k, ref<Expr, shared> place) : bool
+{
+    ref<String, shared> root = match (root_name(place))
+    {
+        Some(r) : r,
+        None    : return false,
+    };
+    for (usize j = k + 1; j < Vec::len(args); j += 1)
+    {
+        if (expr_writes(&args[j], root))
+        {
+            return false;
+        }
+        match (&strip(&args[j]).kind)
+        {
+            ExprKind::EPath(pb) :
+            {
+                if (Vec::len(&Box::get(pb).segs) == 1 && Box::get(pb).segs[0] == *root)
+                {
+                    return false;
+                }
+            },
+            _                   : {},
+        }
+    }
+    true
+}
+
+fn is_variant_name(ref<Items, shared> it, ref<String, shared> name) : bool
+{
+    if (HashMap::contains(&it.enum_of_variant, name))
+    {
+        return true;
+    }
+    match (StringView::rfind(name, "::"))
+    {
+        Some(i) : HashMap::contains(&it.enum_of_variant, &name[i + 2..$]),
+        None    : false,
+    }
+}
+
+// ---- a body ----
+
+// Lowers the body of `f` (this instance: its parameters' and locals' types
+// are `rec`'s, its result type `ret`).
+export fn lower_body(ref<Items, shared> it, ref<FnDecl, shared> f, ref<InjRec, shared> rec, ref<Type, shared> ret) : Vec<IBody>
+{
+    Lw lw = new_lw(String::clone(&rec.key), String::clone(&rec.fname));
+    lw.out.failed = rec.failed;
+    lw.out.line = f.line;
+    enter_scope(&mut lw);
+    for (usize k = 0; k < Vec::len(&f.params); k += 1)
+    {
+        ref<String, shared> pn = &f.params[k].name;
+        usize id = new_local(&mut lw, it, pn, HashMap::get(&rec.locals, pn), true, false, f.line, 1);
+        bind(&mut lw, pn, id);
+        Vec::push(&mut lw.out.params, id);
+        // An exclusive reference parameter whose referent may hold loans:
+        // a slot for what is stored through it (`*p`).
+        usize ds = NONE;
+        bool shared = false;
+        match (HashMap::get(&rec.locals, pn))
+        {
+            Some(t) :
+            {
+                // (Decision 103: a value that holds a shared reference to
+                // data with a mutex in it has a slot for what is stored
+                // through that reference, `ty_locks`.)
+                // (Decision 112: and a value that holds an exclusive
+                // reference to what may hold loans: what the body stores
+                // through that reference is held there.)
+                if ((ty_ref(t) == 2 && ty_deep(it, t)) || ty_locks(it, t) || (ty_ref(t) == 0 && ty_excl_deep(it, t, 0)))
+                {
+                    ds = Vec::len(&lw.out.slots);
+                    Vec::push(&mut lw.out.slots, Slot { .local = id, .path = Vec::new(), .deref = true });
+                }
+                // (Decision 125: and a shared reference to what holds shared
+                // references only: what is read out of the referent is what
+                // that holds, no view of the referent itself.)
+                else if (match (t) { Type::TRef(rb) : ty_ref(t) == 1 && ty_holds_shared(it, &Box::get(rb).inner), Type::TSlice(sb) : ty_ref(t) == 1 && ty_holds_shared(it, &Box::get(sb).inner), _ : false })
+                {
+                    ds = Vec::len(&lw.out.slots);
+                    Vec::push(&mut lw.out.slots, Slot { .local = id, .path = Vec::new(), .deref = true });
+                    shared = true;
+                }
+                if (ty_ref(t) == 0 && lw.out.locals[id].excl_inside)
+                {
+                    lw.out.opaque_stores = true;
+                }
+            },
+            None    : lw.out.opaque_stores = true,
+        }
+        Vec::push(&mut lw.out.param_deref, ds);
+        Vec::push(&mut lw.out.param_shared, shared);
+        // Decision 101: the cells of the parameter's referent.
+        Vec<String> cells = Vec::new();
+        u32 cellk = sv_param_cells(it, HashMap::get(&rec.locals, pn), false, &mut cells);
+        Vec::push(&mut lw.out.param_cellk, cellk);
+        Vec::push(&mut lw.out.param_cells, cells);
+    }
+    if (ty_holds(it, ret))
+    {
+        lw.out.ret = new_local(&mut lw, it, "$ret", Some(ret), false, true, f.line, 1);
+    }
+    nop(&mut lw, f.line, 1);
+    usize rp = NONE;
+    if (lw.out.ret != NONE)
+    {
+        rp = place_of(&mut lw, lw.out.ret);
+    }
+    lw.ends = end_ctx_of(rec);
+    lower_block(&mut lw, it, rec, &f.body, rp);
+    Vec<usize> fall = replace(&mut lw.open, Vec::new());
+    lw.open = replace(&mut lw.returns, Vec::new());
+    union_into(&mut lw.open, &fall);
+    nop(&mut lw, f.body.end_line, f.body.end_col);
+    exit_scope(&mut lw, f.body.end_line, f.body.end_col);
+    lw.out.exit = emit(&mut lw, pt(K_EXIT, NONE, NONE, f.body.end_line, f.body.end_col));
+    Lw { out, subs, .. } = lw;
+    // Copies at their exact sizes: the forms are held until every body's
+    // summaries settle (peak memory, decision 66).
+    Vec<IBody> all = Vec::new();
+    Vec::reserve(&mut all, 1 + Vec::len(&subs));
+    Vec::push(&mut all, clone(&out));
+    foreach (x in &subs)
+    {
+        Vec::push(&mut all, clone(x));
+    }
+    all
+}
+
+// ---- Decisions 97 and 98: threads and `fn` values ----
+
+fn ty_is_fn(ref<Type, shared> t) : bool
+{
+    match (t)
+    {
+        Type::TFn(_)      : true,
+        Type::TClosure(_) : true,
+        _                 : false,
+    }
+}
+
+// Decision 97: whether a value of `t` holds a thread's handle in a part of
+// its own (not through a reference).
+fn ty_handle_inside(ref<Items, shared> it, ref<Type, shared> t, usize depth) : bool
+{
+    Vec<String> seen = Vec::new();
+    ty_handle_inside_d(it, t, &mut seen, depth)
+}
+
+// (A type met before on the way adds nothing; a type that never repeats is
+// taken to be one.)
+fn ty_handle_inside_d(ref<Items, shared> it, ref<Type, shared> t, ref<Vec<String>, exclusive> seen, usize depth) : bool
+{
+    if (depth > 4 * TYPE_DEPTH)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::THandle(_) : true,
+        Type::TArray(b)  : ty_handle_inside_d(it, &Box::get(b).inner, seen, depth + 1),
+        Type::TNamed(b)  :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            String key = type_qualified(t);
+            if (Vec::contains(&*seen, &key))
+            {
+                return false;
+            }
+            Vec::push(seen, key);
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_handle_inside_d(it, &n.args[k], seen, depth + 1))
+                {
+                    return true;
+                }
+            }
+            if (!HashSet::contains(&it.handle_names, &n.name))
+            {
+                return false;
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        if (ty_handle_inside_d(it, &sd.fields[k].ty, seen, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                if (ty_handle_inside_d(it, py, seen, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _                : false,
+    }
+}
+
+// Decision 109 (`CallInfo.raw_args`, `raw_ret`): whether a value of `t`
+// reaches a raw pointer: in a part, through a reference, or (with `fns`,
+// as it may) in what a `fn` value captured.
+fn ty_raw_reach(ref<Items, shared> it, ref<Type, shared> t, bool fns) : bool
+{
+    Vec<String> seen = Vec::new();
+    ty_raw_reach_d(it, t, fns, &mut seen, 0)
+}
+
+// (`seen`: the program's types already walked; a type that holds itself
+// adds nothing the second time.)
+fn ty_raw_reach_d(ref<Items, shared> it, ref<Type, shared> t, bool fns, ref<Vec<String>, exclusive> seen, usize depth) : bool
+{
+    if (depth > 4 * TYPE_DEPTH)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TRawptr(_)  : true,
+        Type::TFn(_)      : fns,
+        Type::TClosure(_) : fns,
+        Type::TRef(b)     : ty_raw_reach_d(it, &Box::get(b).inner, fns, seen, depth + 1),
+        Type::TArray(b)   : ty_raw_reach_d(it, &Box::get(b).inner, fns, seen, depth + 1),
+        Type::TSlice(b)   : ty_raw_reach_d(it, &Box::get(b).inner, fns, seen, depth + 1),
+        Type::TGuard(b)   : ty_raw_reach_d(it, Box::get(b), fns, seen, depth + 1),
+        Type::THandle(b)  : ty_raw_reach_d(it, Box::get(b), fns, seen, depth + 1),
+        Type::TMutex(b)   : ty_raw_reach_d(it, Box::get(b), fns, seen, depth + 1),
+        Type::TNamed(b)   :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_raw_reach_d(it, &n.args[k], fns, seen, depth + 1))
+                {
+                    return true;
+                }
+            }
+            if (StringView::starts_with(&n.name, "std::") || Vec::contains(seen, &n.name))
+            {
+                return false;
+            }
+            Vec::push(seen, String::clone(&n.name));
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        if (ty_raw_reach_d(it, &sd.fields[k].ty, fns, seen, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                if (ty_raw_reach_d(it, py, fns, seen, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _                 : false,
+    }
+}
+
+// Decision 97 (`Local.carrier`): 1 for a value that holds a handle, 2 for
+// an exclusive reference to one.
+fn ty_carrier(ref<Items, shared> it, ref<Type, shared> t) : u32
+{
+    match (t)
+    {
+        Type::TRef(b) : if (Box::get(b).mode == Mode::Exclusive && ty_handle_inside(it, &Box::get(b).inner, 0)) { 2 } else { 0 },
+        _             : if (ty_handle_inside(it, t, 0)) { 1 } else { 0 },
+    }
+}
+
+// Decision 97: whether a value of `t` reaches an exclusive reference
+// through a shared one (`ref<ref<T, exclusive>, shared>`, a shared
+// reference to a struct or a channel that keeps one). A thread lent such a
+// value uses a path its lender holds exclusively: the lend is not the
+// argument's own loan, and what the two threads do through it is the run's
+// to see (`[Thread-Lend]`, `[Thread-Affine]`).
+fn ty_excl_under_shared(ref<Items, shared> it, ref<Type, shared> t, bool under, usize depth) : bool
+{
+    Vec<String> seen = Vec::new();
+    ty_excl_under_shared_d(it, t, under, &mut seen, depth)
+}
+
+// (A type met before on the way adds nothing; a type that never repeats is
+// taken to be one.)
+fn ty_excl_under_shared_d(ref<Items, shared> it, ref<Type, shared> t, bool under, ref<Vec<String>, exclusive> seen, usize depth) : bool
+{
+    if (depth > 4 * TYPE_DEPTH)
+    {
+        return true;
+    }
+    match (t)
+    {
+        Type::TRef(b)    :
+        {
+            if (under && Box::get(b).mode == Mode::Exclusive)
+            {
+                return true;
+            }
+            ty_excl_under_shared_d(it, &Box::get(b).inner, under || Box::get(b).mode == Mode::Shared, seen, depth + 1)
+        },
+        Type::TSlice(b)  :
+        {
+            if (under && Box::get(b).mode == Mode::Exclusive)
+            {
+                return true;
+            }
+            ty_excl_under_shared_d(it, &Box::get(b).inner, under || Box::get(b).mode == Mode::Shared, seen, depth + 1)
+        },
+        Type::TArray(b)  : ty_excl_under_shared_d(it, &Box::get(b).inner, under, seen, depth + 1),
+        Type::TRawptr(b) : ty_excl_under_shared_d(it, Box::get(b), under, seen, depth + 1),
+        Type::TNamed(b)  :
+        {
+            ref<NamedTy, shared> n = Box::get(b);
+            String key = type_qualified(t);
+            if (under)
+            {
+                String::append(&mut key, " &");
+            }
+            if (Vec::contains(&*seen, &key))
+            {
+                return false;
+            }
+            Vec::push(seen, key);
+            for (usize k = 0; k < Vec::len(&n.args); k += 1)
+            {
+                if (ty_excl_under_shared_d(it, &n.args[k], under, seen, depth + 1))
+                {
+                    return true;
+                }
+            }
+            match (HashMap::get(&it.structs, &n.name))
+            {
+                Some(sd) :
+                {
+                    for (usize k = 0; k < Vec::len(&sd.fields); k += 1)
+                    {
+                        Type ft = subst_ty(&sd.fields[k].ty, &sd.type_params, &n.args);
+                        if (ty_excl_under_shared_d(it, &ft, under, seen, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                },
+                None     : {},
+            }
+            match (HashMap::get(&it.enums, &n.name))
+            {
+                Some(ed) :
+                {
+                    for (usize k = 0; k < Vec::len(&ed.variants); k += 1)
+                    {
+                        match (&ed.variants[k].payload)
+                        {
+                            Some(py) :
+                            {
+                                Type pt2 = subst_ty(py, &ed.type_params, &n.args);
+                                if (ty_excl_under_shared_d(it, &pt2, under, seen, depth + 1))
+                                {
+                                    return true;
+                                }
+                            },
+                            None     : {},
+                        }
+                    }
+                },
+                None     : {},
+            }
+            false
+        },
+        _                : false,
+    }
+}
+
+fn run_fact(ref<Lw, exclusive> lw, u32 kind, usize point, usize a, usize b, usize line)
+{
+    Vec::push(&mut lw.out.run_facts, RunFact { .kind = kind, .point = point, .a = a, .b = b, .line = line });
+}
+
+// The local a one-name expression of a `fn` type names, or NONE.
+fn fn_local(ref<Lw, shared> lw, ref<InjRec, shared> rec, ref<Expr, shared> e) : usize
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EPath(pb) :
+        {
+            ref<Vec<String>, shared> segs = &Box::get(pb).segs;
+            if (Vec::len(segs) != 1)
+            {
+                return NONE;
+            }
+            usize l = local_of(lw, &segs[0]);
+            if (l == NONE)
+            {
+                return NONE;
+            }
+            match (HashMap::get(&rec.locals, &segs[0]))
+            {
+                Some(t) : if (ty_is_fn(t)) { l } else { NONE },
+                None    : NONE,
+            }
+        },
+        _                   : NONE,
+    }
+}
+
+// Decision 98 (D-0218): `&f` of a `fn` value `f`. Whoever is given the
+// reference may call the value through it, and a call through a shared
+// reference may not write what the value captured; which closure the
+// value is, and so whether it writes, only the run knows.
+fn note_fn_borrow(ref<Lw, exclusive> lw, ref<InjRec, shared> rec, ref<Expr, shared> e)
+{
+    match (&strip(e).kind)
+    {
+        ExprKind::EBorrow(bb) :
+        {
+            if (Box::get(bb).mode == Mode::Shared)
+            {
+                usize l = fn_local(lw, rec, &Box::get(bb).e);
+                if (l != NONE)
+                {
+                    run_fact(lw, RF_FN_SHARED, NONE, l, NONE, e.line);
+                }
+            }
+        },
+        _                     : {},
+    }
+}
+
+// Decision 98: a closure several threads may run at once without
+// disturbing each other: it captures no `fn` value and nothing that holds
+// an exclusive reference, and writes none of the bindings it borrows (one
+// that writes what it captured by `move` writes its own copy).
+fn closure_thread_safe(ref<Items, shared> it, ref<InjRec, shared> rec, ref<ClosureExpr, shared> c) : bool
+{
+    foreach (cap in &c.captures)
+    {
+        match (HashMap::get(&rec.locals, cap))
+        {
+            Some(t) :
+            {
+                if (ty_ref(t) == 2 || ty_excl_inside(it, t, 0) || ty_has_fn(it, t, 0))
+                {
+                    return false;
+                }
+            },
+            None    : return false,
+        }
+        if (!c.is_move && block_writes(&c.body, cap))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Decision 98: a `fn` value given as an argument: NONE where threads may
+// run it at once (a function by its name, a closure literal that is
+// `closure_thread_safe`), the local it is read from, or FA_UNSAFE.
+fn fn_value_code(ref<Lw, shared> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<Expr, shared> a) : usize
+{
+    match (&strip(a).kind)
+    {
+        ExprKind::EPath(pb)    :
+        {
+            ref<Vec<String>, shared> segs = &Box::get(pb).segs;
+            if (Vec::len(segs) == 1 && local_of(lw, &segs[0]) != NONE)
+            {
+                local_of(lw, &segs[0])
+            }
+            else
+            {
+                NONE
+            }
+        },
+        ExprKind::EClosure(cb) : if (closure_thread_safe(it, rec, Box::get(cb))) { NONE } else { FA_UNSAFE },
+        _                      : FA_UNSAFE,
+    }
+}
+
+// Decisions 97 and 98: what a call's text says that its loans do not: a
+// `fn` value among a function's arguments, and for a `spawn` the value
+// the thread runs and what it is lent (`RunFact`).
+fn note_call_run_facts(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<CallExpr, shared> c, usize kp, bool shifted)
+{
+    usize line = lw.out.points[kp].line;
+    usize cid = lw.out.points[kp].call;
+    u32 how = lw.out.calls[cid].how;
+    bool spawn = how == CALL_INTRINSIC && lw.out.calls[cid].fname == "spawn";
+    for (usize k = 0; k < Vec::len(&c.args); k += 1)
+    {
+        note_fn_borrow(lw, rec, &c.args[k]);
+    }
+    if (spawn && Vec::len(&c.args) > 0)
+    {
+        note_spawn(lw, it, rec, c, kp, line);
+        return;
+    }
+    for (usize k = 0; k < Vec::len(&c.args); k += 1)
+    {
+        bool gives = match (ty_of(rec, &c.args[k]))
+        {
+            Some(t) : match (t)
+            {
+                Type::TFn(fb) : ty_gives_excl(it, &Box::get(fb).ret),
+                _             : false,
+            },
+            None : false,
+        };
+        if (gives)
+        {
+            run_fact(lw, RF_FN_GIVES, kp, if (shifted) { k + 1 } else { k }, fn_local(lw, rec, &c.args[k]), line);
+        }
+    }
+    if (how != CALL_FN || shifted)
+    {
+        return;
+    }
+    for (usize k = 0; k < Vec::len(&c.args); k += 1)
+    {
+        bool fnv = match (ty_of(rec, &c.args[k]))
+        {
+            Some(t) : ty_is_fn(t),
+            None    : false,
+        };
+        if (fnv)
+        {
+            usize code = fn_value_code(lw, it, rec, &c.args[k]);
+            if (code != NONE)
+            {
+                run_fact(lw, RF_FN_ARG, kp, k, code, line);
+            }
+        }
+    }
+}
+
+fn note_spawn(ref<Lw, exclusive> lw, ref<Items, shared> it, ref<InjRec, shared> rec, ref<CallExpr, shared> c, usize kp, usize line)
+{
+    ref<Expr, shared> f = strip(&c.args[0]);
+    bool through = false;
+    // A `fn` value inside what the thread is given, and an exclusive
+    // reference among it that its type shows.
+    bool fn_inside = false;
+    bool shown_excl = false;
+    // The declared parameters of a function given by its name (one with
+    // no type parameters).
+    Vec<Type> ptys = Vec::new();
+    match (&f.kind)
+    {
+        ExprKind::EClosure(cb) :
+        {
+            foreach (cap in &Box::get(cb).captures)
+            {
+                match (HashMap::get(&rec.locals, cap))
+                {
+                    Some(t) :
+                    {
+                        if (ty_excl_under_shared(it, t, false, 0))
+                        {
+                            through = true;
+                        }
+                        fn_inside = fn_inside || ty_has_fn(it, t, 0);
+                        shown_excl = shown_excl || ty_ref(t) == 2;
+                        usize l = local_of(lw, cap);
+                        if (ty_is_fn(t) && l != NONE)
+                        {
+                            run_fact(lw, RF_THREAD_RUN, kp, l, NONE, line);
+                        }
+                    },
+                    None    : {},
+                }
+            }
+        },
+        ExprKind::EPath(pb)    :
+        {
+            ref<Vec<String>, shared> segs = &Box::get(pb).segs;
+            if (Vec::len(segs) == 1 && local_of(lw, &segs[0]) != NONE)
+            {
+                usize l = local_of(lw, &segs[0]);
+                run_fact(lw, RF_SPAWN_VALUE, kp, l, NONE, line);
+                run_fact(lw, RF_THREAD_RUN, kp, l, NONE, line);
+            }
+            else
+            {
+                match (HashMap::get(&it.fns, &String::join(segs, "::")))
+                {
+                    Some(d) :
+                    {
+                        if (Vec::len(&d.type_params) == 0)
+                        {
+                            foreach (pd in &d.params)
+                            {
+                                Vec::push(&mut ptys, clone(&pd.ty));
+                            }
+                        }
+                    },
+                    None    : {},
+                }
+            }
+        },
+        _                      : run_fact(lw, RF_SPAWN_VALUE, kp, NONE, NONE, line),
+    }
+    for (usize k = 1; k < Vec::len(&c.args); k += 1)
+    {
+        match (ty_of(rec, &c.args[k]))
+        {
+            Some(t) :
+            {
+                fn_inside = fn_inside || ty_has_fn(it, t, 0);
+                shown_excl = shown_excl || ty_ref(t) == 2;
+                if (ty_is_fn(t))
+                {
+                    usize l = fn_local(lw, rec, &c.args[k]);
+                    if (l != NONE)
+                    {
+                        run_fact(lw, RF_THREAD_RUN, kp, l, NONE, line);
+                    }
+                }
+                else if (ty_ref(t) == 0 && ty_holds(it, t) && ty_carrier(it, t) == 0)
+                {
+                    run_fact(lw, RF_SPAWN_HOLDER, kp, k, NONE, line);
+                }
+                if (ty_excl_under_shared(it, t, false, 0))
+                {
+                    through = true;
+                }
+            },
+            None    : {},
+        }
+        if (k - 1 < Vec::len(&ptys) && ty_excl_under_shared(it, &ptys[k - 1], false, 0))
+        {
+            through = true;
+        }
+    }
+    if (through)
+    {
+        run_fact(lw, RF_SPAWN_SHARED_EXCL, kp, NONE, NONE, line);
+    }
+    if (fn_inside && !shown_excl)
+    {
+        run_fact(lw, RF_SPAWN_FN_INSIDE, kp, NONE, NONE, line);
+    }
+}

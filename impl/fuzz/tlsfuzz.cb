@@ -1,0 +1,415 @@
+// The fuzz rounds of std::tls's handshake parsers (D-0348), written as the rounds of
+// fuzz.cb are: each input runs in its own thread, so a fault is counted, not fatal;
+// the expected outcome of every input is Ok or Err, never a fault, and under a sanitizer never
+// a report. Usage: tlsfuzz ROUND COUNT [SEED] [CERTS-DIR], where ROUND is
+//   shares        the server's parser of a client share and the client's of the server's,
+//                 for each of the eight groups (ML-KEM keys and ciphertexts, points, lengths)
+//   certificate   the Certificate message (contexts, entries, the leaf's status
+//                 extension), as a server reads a client's and a client a server's
+//   request       the CertificateRequest message
+//   staple        a stapled OCSP response, alone and inside its Certificate message
+// The bases of `certificate` and `staple` are read from CERTS-DIR (interop/mkcerts.sh).
+// Prints a tally; exit status 1 when a fault was seen.
+//
+// Tally, below, note_fault, rand_byte and mutate are fuzz.cb's, copied. The parsers are private
+// to std::tls, so the rounds call the probes that tls_probe.py appends to a copy of
+// impl/std/tls.cb (module `tlsf`, made by pq.sh when the program is built; never committed).
+import std;
+module tlsf "./tls_probe.cb";
+
+struct Tally
+{
+    usize ok;
+    usize err;
+    usize fault;
+    usize skipped;
+}
+
+fn tally_new() : Tally
+{
+    Tally { .ok = 0, .err = 0, .fault = 0, .skipped = 0 }
+}
+
+fn show(str parser, ref<Tally, shared> t)
+{
+    printf("%v: ok %v, err %v, fault %v, skipped %v\n", parser, t.ok, t.err, t.fault, t.skipped);
+}
+
+fn below(ref<Rng, exclusive> g, usize n) : usize
+{
+    narrow<usize>(Rng::below(g, widen<u64>(n)))
+}
+
+fn note_fault(ref<Tally, exclusive> t, ref<ThreadFailure, shared> f, slice<u8, shared> input, str parser, usize i)
+{
+    t.fault += 1;
+    if (t.fault <= 5)
+    {
+        printf("FAULT %v #%v: %v\n", parser, i, &ThreadFailure::diagnostic(f));
+        String path = "fault_";
+        String::append(&mut path, parser);
+        String::append(&mut path, "_");
+        String::append(&mut path, i);
+        String::append(&mut path, ".hex");
+        _ = write_file(&path, &to_hex(input));
+    }
+}
+
+fn rand_byte(ref<Rng, exclusive> g) : u8
+{
+    narrow<u8>(Rng::below(g, 256))
+}
+
+fn mutate(ref<Rng, exclusive> g, ref<Vec<u8>, exclusive> v)
+{
+    usize edits = 1 + below(g, 3);
+    for (usize k = 0; k < edits; k += 1)
+    {
+        if (Vec::len(v) == 0)
+        {
+            Vec::push(v, rand_byte(g));
+            continue;
+        }
+        usize at = below(g, Vec::len(v));
+        match (below(g, 9))
+        {
+            0 : v[at] = v[at] ^ narrow<u8>(1 << narrow<u32>(below(g, 8))),
+            1 : v[at] = 0,
+            2 : v[at] = 255,
+            3 : Vec::truncate(v, at),
+            4 : Vec::insert(v, at, rand_byte(g)),
+            5 : { _ = Vec::remove(v, at); },
+            6 :
+            {
+                usize w = if (below(g, 2) == 0) { 2 } else { 4 };
+                u8 fill = if (below(g, 2) == 0) { 0 } else { 255 };
+                for (usize j = 0; j < w && at + j < Vec::len(v); j += 1)
+                {
+                    v[at + j] = fill;
+                }
+            },
+            7 :
+            {
+                usize n = 1 + below(g, 64);
+                for (usize j = 0; j < n && at + j < Vec::len(v); j += 1)
+                {
+                    v[at + j] = 255;
+                }
+            },
+            _ :
+            {
+                usize n = 1 + below(g, 32);
+                if (at + n > Vec::len(v))
+                {
+                    n = Vec::len(v) - at;
+                }
+                Vec<u8> copy = Vec::from_slice(&v[at..at + n]);
+                usize to = below(g, Vec::len(v) + 1);
+                for (usize j = 0; j < n; j += 1)
+                {
+                    Vec::insert(v, to + j, copy[j]);
+                }
+            },
+        }
+    }
+}
+
+// ---- key shares ----
+
+// The server's side: a client share for group `index`.
+fn run_server_share(usize index, Vec<u8> input) : u8
+{
+    match (tlsf::probe_server_share(index, &input))
+    {
+        Some(_) : 0,
+        None    : 1,
+    }
+}
+
+// The client's side: the server's share against the key the client kept.
+fn run_client_share(tlsf::ProbeShare kept, Vec<u8> input) : u8
+{
+    tlsf::ProbeShare::finish(&kept, &input)
+}
+
+// Each input: a group, a fresh client share, then either that share mutated into the server's
+// parser, or the server's honest reply to it mutated into the client's. One input in twenty
+// goes unmutated, so the Ok count shows the bases are good.
+fn round_shares(usize count, u64 seed) : Tally
+{
+    Rng g = Rng::new(seed);
+    Tally t = tally_new();
+    for (usize i = 0; i < count; i += 1)
+    {
+        usize index = below(&mut g, tlsf::probe_group_count());
+        tlsf::ProbeShare kept = tlsf::ProbeShare::new(index);
+        Vec<u8> public = tlsf::ProbeShare::public(&kept);
+        bool edit = below(&mut g, 20) != 0;
+        if (below(&mut g, 2) == 0)
+        {
+            Vec<u8> input = Vec::clone(&public);
+            if (edit)
+            {
+                mutate(&mut g, &mut input);
+            }
+            auto h = spawn(run_server_share, index, Vec::clone(&input));
+            match (try_join(h))
+            {
+                Ok(0)  : t.ok += 1,
+                Ok(_)  : t.err += 1,
+                Err(f) : note_fault(&mut t, &f, &input, "shares_server", i),
+            }
+        }
+        else
+        {
+            Vec<u8> input = match (tlsf::probe_server_share(index, &public))
+            {
+                Some(r) : r,
+                None    :
+                {
+                    // An honest share refused: a fault of the exchange itself.
+                    t.fault += 1;
+                    printf("FAULT shares #%v: group %v refused its own share\n", i, index);
+                    continue;
+                },
+            };
+            if (edit)
+            {
+                mutate(&mut g, &mut input);
+            }
+            auto h = spawn(run_client_share, kept, Vec::clone(&input));
+            match (try_join(h))
+            {
+                Ok(0)  : t.ok += 1,
+                Ok(_)  : t.err += 1,
+                Err(f) : note_fault(&mut t, &f, &input, "shares_client", i),
+            }
+        }
+    }
+    t
+}
+
+// ---- the Certificate message ----
+
+fn file(StringView dir, StringView family, StringView name) : String
+{
+    String p = String::copy(dir);
+    String::append(&mut p, "/");
+    String::append(&mut p, family);
+    String::append(&mut p, "/");
+    String::append(&mut p, name);
+    p
+}
+
+fn run_certificate(Vec<u8> input, bool status_asked) : u8
+{
+    tlsf::probe_certificate(&input, status_asked)
+}
+
+// Bases: a server's message with a staple, a client's with a context and without, a chain of
+// two, an ML-DSA chain (large entries), and the empty list.
+fn certificate_bases(StringView dir) : Vec<Vec<u8>>
+{
+    Vec<Vec<u8>> bases = Vec::new();
+    Vec<u8> none = Vec::new();
+    array<str, 4> families = ["p384", "rsa3072", "mldsa87", "mldsa87ec"];
+    foreach (f in &families)
+    {
+        Vec<Certificate> chain = certificates_from_pem(&Result::unwrap(read_file(&file(dir, *f, "full.pem"))));
+        Vec<u8> staple = Result::unwrap(read_bytes(&file(dir, *f, "ocsp_good.der")));
+        Vec::push(&mut bases, tlsf::probe_certificate_message(&none, &chain, &staple));
+        Vec::push(&mut bases, tlsf::probe_certificate_message(&none, &chain, &none));
+        Vec::push(&mut bases, tlsf::probe_certificate_message(b"\x01\x02\x03", &chain[0..1], &none));
+    }
+    Vec<Certificate> empty = Vec::new();
+    Vec::push(&mut bases, tlsf::probe_certificate_message(&none, &empty, &none));
+    bases
+}
+
+fn round_certificate(usize count, u64 seed, StringView dir) : Tally
+{
+    Rng g = Rng::new(seed);
+    Vec<Vec<u8>> bases = certificate_bases(dir);
+    Tally t = tally_new();
+    for (usize i = 0; i < count; i += 1)
+    {
+        Vec<u8> input = Vec::clone(&bases[below(&mut g, Vec::len(&bases))]);
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        auto h = spawn(run_certificate, Vec::clone(&input), below(&mut g, 2) == 0);
+        match (try_join(h))
+        {
+            Ok(0)  : t.ok += 1,
+            Ok(_)  : t.err += 1,
+            Err(f) : note_fault(&mut t, &f, &input, "certificate", i),
+        }
+    }
+    t
+}
+
+// ---- the CertificateRequest message ----
+
+fn run_request(Vec<u8> input) : u8
+{
+    tlsf::probe_certificate_request(&input)
+}
+
+fn be16(ref<Vec<u8>, exclusive> v, usize x)
+{
+    Vec::push(v, narrow_wrapping<u8>(x >> 8));
+    Vec::push(v, narrow_wrapping<u8>(x));
+}
+
+// A CertificateRequest: `context`, then signature_algorithms with `schemes`, and with `more`
+// a signature_algorithms_cert and an extension the client does not know.
+fn request_base(slice<u8, shared> context, slice<u16, shared> schemes, bool more) : Vec<u8>
+{
+    Vec<u8> exts = Vec::new();
+    be16(&mut exts, 0x000d);
+    be16(&mut exts, 2 + 2 * slice_len(schemes));
+    be16(&mut exts, 2 * slice_len(schemes));
+    foreach (s in schemes)
+    {
+        be16(&mut exts, widen<usize>(*s));
+    }
+    if (more)
+    {
+        be16(&mut exts, 0x0032);
+        be16(&mut exts, 2 + 2 * slice_len(schemes));
+        be16(&mut exts, 2 * slice_len(schemes));
+        foreach (s in schemes)
+        {
+            be16(&mut exts, widen<usize>(*s));
+        }
+        be16(&mut exts, 0x7a7a);
+        be16(&mut exts, 3);
+        Vec::extend_from(&mut exts, b"\x01\x02\x03");
+    }
+    Vec<u8> m = Vec::new();
+    Vec::push(&mut m, 13);
+    usize n = 1 + slice_len(context) + 2 + Vec::len(&exts);
+    Vec::push(&mut m, 0);
+    be16(&mut m, n);
+    Vec::push(&mut m, narrow<u8>(slice_len(context)));
+    Vec::extend_from(&mut m, context);
+    be16(&mut m, Vec::len(&exts));
+    Vec::extend_from(&mut m, &exts);
+    m
+}
+
+fn round_request(usize count, u64 seed) : Tally
+{
+    Rng g = Rng::new(seed);
+    array<u16, 9> all = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807, 0x0904, 0x0905, 0x0906];
+    Vec<Vec<u8>> bases = Vec::new();
+    Vec::push(&mut bases, request_base(&Vec::new<u8>(), &all, false));
+    Vec::push(&mut bases, request_base(&Vec::new<u8>(), &all, true));
+    Vec::push(&mut bases, request_base(b"\x10\x20\x30\x40", &all[0..2], true));
+    Vec::push(&mut bases, request_base(&Vec::new<u8>(), &all[8..9], false));
+    Tally t = tally_new();
+    for (usize i = 0; i < count; i += 1)
+    {
+        Vec<u8> input = Vec::clone(&bases[below(&mut g, Vec::len(&bases))]);
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        auto h = spawn(run_request, Vec::clone(&input));
+        match (try_join(h))
+        {
+            Ok(0)  : t.ok += 1,
+            Ok(_)  : t.err += 1,
+            Err(f) : note_fault(&mut t, &f, &input, "request", i),
+        }
+    }
+    t
+}
+
+// ---- the stapled status ----
+
+fn run_staple(Vec<u8> input, Certificate leaf, Certificate issuer, bool inside, DateTime now) : u8
+{
+    if (inside)
+    {
+        tlsf::probe_staple_message(&input, &leaf, &issuer, &now)
+    }
+    else
+    {
+        tlsf::probe_staple(&input, &leaf, &issuer, &now)
+    }
+}
+
+// Bases: each family's responses (good, good under SHA-256, revoked, stale, for another
+// certificate, from a delegated responder), alone and on the leaf of a Certificate message.
+fn round_staple(usize count, u64 seed, StringView dir) : Tally
+{
+    Rng g = Rng::new(seed);
+    DateTime now = DateTime::now();
+    array<str, 3> families = ["p384", "rsa3072", "mldsa87"];
+    array<str, 7> names = ["ocsp_good.der", "ocsp_good_sha256.der", "ocsp_revoked.der", "ocsp_stale.der", "ocsp_wrong.der", "ocsp_delegated.der", "ocsp_noeku.der"];
+    Vec<Certificate> leaves = Vec::new();
+    Vec<Certificate> issuers = Vec::new();
+    Vec<Vec<u8>> alone = Vec::new();
+    Vec<Vec<u8>> inside = Vec::new();
+    Vec<usize> owner = Vec::new();
+    Vec<u8> none = Vec::new();
+    foreach (f in &families)
+    {
+        Vec<Certificate> chain = certificates_from_pem(&Result::unwrap(read_file(&file(dir, *f, "full.pem"))));
+        foreach (n in &names)
+        {
+            Vec<u8> staple = Result::unwrap(read_bytes(&file(dir, *f, *n)));
+            Vec::push(&mut inside, tlsf::probe_certificate_message(&none, &chain, &staple));
+            Vec::push(&mut alone, staple);
+            Vec::push(&mut owner, Vec::len(&leaves));
+        }
+        Vec::push(&mut leaves, Certificate::clone(&chain[0]));
+        Vec::push(&mut issuers, Certificate::clone(&certificates_from_pem(&Result::unwrap(read_file(&file(dir, *f, "root.pem"))))[0]));
+    }
+    Tally t = tally_new();
+    for (usize i = 0; i < count; i += 1)
+    {
+        usize pick = below(&mut g, Vec::len(&alone));
+        bool in_message = below(&mut g, 2) == 0;
+        Vec<u8> input = Vec::clone(if (in_message) { &inside[pick] } else { &alone[pick] });
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        auto h = spawn(run_staple, Vec::clone(&input), Certificate::clone(&leaves[owner[pick]]), Certificate::clone(&issuers[owner[pick]]), in_message, now);
+        match (try_join(h))
+        {
+            Ok(0)  : t.ok += 1,
+            Ok(_)  : t.err += 1,
+            Err(f) : note_fault(&mut t, &f, &input, "staple", i),
+        }
+    }
+    t
+}
+
+fn main() : u8
+{
+    if (arg_count() < 2)
+    {
+        eprintf("usage: tlsfuzz ROUND COUNT [SEED] [CERTS-DIR]\n");
+        return 2;
+    }
+    String round = Result::unwrap(arg(0));
+    usize count = Result::unwrap(StringView::parse<usize>(&Result::unwrap(arg(1))));
+    u64 seed = if (arg_count() > 2) { Result::unwrap(StringView::parse<u64>(&Result::unwrap(arg(2)))) } else { 20261210 };
+    String dir = if (arg_count() > 3) { Result::unwrap(arg(3)) } else { String::copy(".") };
+    Tally t;
+    if (round == "shares") { t = round_shares(count, seed); }
+    else if (round == "certificate") { t = round_certificate(count, seed, &dir); }
+    else if (round == "request") { t = round_request(count, seed); }
+    else if (round == "staple") { t = round_staple(count, seed, &dir); }
+    else
+    {
+        eprintf("unknown round\n");
+        return 2;
+    }
+    show("tally", &t);
+    if (t.fault > 0) { 1 } else { 0 }
+}

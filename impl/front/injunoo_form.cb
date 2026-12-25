@@ -1,0 +1,621 @@
+// Injunoo (D-0356): the form a checked body is lowered to, and the
+// record the type checker keeps of a body while it walks it (the design's
+// decision 13). A body is a control-flow graph of points; each point is one
+// access: a borrow of a place, a copy or a move of a place's value, a call
+// of evaluated arguments, a read or a write, the end of a local's storage,
+// or a join. A place is a local followed by projections (field, element,
+// range, payload, `*`). The ids of locals, slots, places, points and loans
+// are dense, so the analysis keeps bit sets and vectors, not maps of names.
+
+import std;
+import ast;
+
+// What the checker records of one body instance while it walks it: the
+// type of each expression it checked, the
+// type each local was given, and for each call it resolved to a function
+// the callee and its instance (keyed by the callee expression's id).
+export struct InjRec
+{
+    export String key;
+    export String fname;
+    export HashMap<usize, Type> types;
+    export HashMap<String, Type> locals;
+    export HashMap<usize, String> calls;
+    export HashMap<usize, String> call_fns;
+    export bool failed;
+    // Decision 117: the ends the language's placing rules propose
+    // (`InjCand`), which Injunoo's own analysis settles (`injunoo_ends`).
+    export Vec<InjCand> cands;
+    export HashMap<String, usize> cand_ix;
+    export Vec<InjChain> chains;
+    export HashMap<String, usize> chain_ix;
+}
+
+// Decision 117. Where a proposed end stands: after the statement of key
+// `key`, before it, once the expression of id `key` is evaluated, at the
+// start of the then or else branch of the `if` whose condition has that id,
+// at the start of the `match` arm whose body has it.
+export const u8 CA_AFTER = 0;
+export const u8 CA_BEFORE = 1;
+export const u8 CA_VALUE = 2;
+export const u8 CA_THEN = 3;
+export const u8 CA_ELSE = 4;
+export const u8 CA_ARM = 5;
+
+// The table of the schedule an end is written in (`Facts`).
+export const u8 ET_EARLY = 0;
+export const u8 ET_RELEASES = 1;
+export const u8 ET_RELEASES_BEFORE = 2;
+export const u8 ET_COND = 3;
+export const u8 ET_THEN = 4;
+export const u8 ET_ELSE = 5;
+export const u8 ET_ARM = 6;
+export const u8 ET_NESTED = 7;
+export const u8 ET_BINDER = 8;
+
+export fn end_table_name(u8 t) : str
+{
+    match (t)
+    {
+        0 : "early_ends",
+        1 : "releases",
+        2 : "releases_before",
+        3 : "cond_ends",
+        4 : "then_ends",
+        5 : "else_ends",
+        6 : "arm_ends",
+        7 : "nested_ends",
+        _ : "binder_ends",
+    }
+}
+
+// What must hold for a proposed end to be one: CR_END, no other holder
+// holds a loan made through the binding; CR_RELEASE, the binding holds a
+// loan and no other holder (but one released at the same point) holds one
+// made through it; CR_RUN, as CR_RELEASE, and what the binding holds stays
+// (the run alone empties the slot).
+export const u8 CR_END = 0;
+export const u8 CR_RELEASE = 1;
+export const u8 CR_RUN = 2;
+
+// A proposed end of binding `name` (or of a field path of one, `s.r`).
+// `chain`: the binding's chain in its block (NONE: none).
+export struct InjCand
+{
+    export u8 at;
+    export usize key;
+    export u8 table;
+    export u8 rule;
+    export String name;
+    export usize chain;
+    export usize line;
+    // The proposal (of `InjRec.cands`) of this binding's end once a
+    // condition was evaluated: where that one ends, this one is no end
+    // (NONE: none).
+    export usize supp;
+}
+
+// A binding whose last mention is statement `from` of the block of key
+// `block`: it ends after the first statement from there on after which no
+// other holder holds a loan made through it (D-0111, D-0275), unless it
+// ended once a condition of that statement was evaluated.
+export struct InjChain
+{
+    export String name;
+    export usize block;
+    export usize from;
+    export u8 table;
+    export usize line;
+    // As `InjCand.supp`.
+    export usize supp;
+}
+
+export fn inj_rec_new(String key, String fname) : InjRec
+{
+    InjRec {
+            .key = key,
+            .fname = fname,
+            .types = HashMap::new(),
+            .locals = HashMap::new(),
+            .calls = HashMap::new(),
+            .call_fns = HashMap::new(),
+            .failed = false,
+            .cands = Vec::new(),
+            .cand_ix = HashMap::new(),
+            .chains = Vec::new(),
+            .chain_ix = HashMap::new(),
+    }
+}
+
+// "none" for an id.
+export const usize NONE = 18446744073709551615;
+
+// Projection kinds.
+export const u32 PJ_FIELD = 1;
+export const u32 PJ_DEREF = 2;
+export const u32 PJ_ELEM = 3;
+export const u32 PJ_RANGE = 4;
+export const u32 PJ_PAYLOAD = 5;
+
+// A bound (an element's index, a range's end): its kind in the top two
+// bits: unknown, a literal, a stable local (its id), the length (`$`).
+export const u64 BK_ANY = 0;
+export const u64 BK_LIT = 1;
+export const u64 BK_NAME = 2;
+export const u64 BK_END = 3;
+
+export fn bound_of(u64 kind, u64 v) : u64
+{
+    (kind << 62) | (v & 4611686018427387903)
+}
+
+export fn bound_kind(u64 b) : u64
+{
+    b >> 62
+}
+
+export fn bound_val(u64 b) : u64
+{
+    b & 4611686018427387903
+}
+
+export struct Proj
+{
+    export u32 kind;
+    export u64 a;
+    export u64 b;
+}
+
+export struct Place
+{
+    export usize root;
+    export Vec<Proj> proj;
+    // Decision 134: whether the object the place is a part of, in one piece
+    // of memory, may hold a reference: the local, or what the last reference,
+    // slice or `Vec` on the way refers to. An address taken there reaches no
+    // further. True where the lowering does not know.
+    export bool holds;
+}
+
+export struct Local
+{
+    export String name;
+    // A reference, a slice or a view: what it holds is a loan of what it
+    // refers to; reached through with `*`.
+    export bool is_ref;
+    // The same, and a slice or a view of text (no plain `ref`).
+    export bool is_view;
+    export bool excl;
+    // A value of a plain type is copied; any other is moved.
+    export bool copy;
+    // Whether its value may hold loans (its type may hold a reference).
+    export bool holds;
+    export usize slot0;
+    export usize nslots;
+    export bool param;
+    export bool temp;
+    // Written once, at its declaration (an index that names it is stable).
+    export bool stable;
+    export usize writes;
+    // Declared inside a loop (a new value each round).
+    export bool looped;
+    // Its end runs a destructor that may reach through what it holds (a
+    // guard, a type with a `drop` function of the program's): its end is a
+    // use of its loans.
+    export bool drop_uses;
+    // `[Drop-Reads]`: the same, known from its type alone (a type parameter
+    // still opaque counted as not reading): a value that ends holding a view
+    // of its own storage is refused (`drop_reads_own`).
+    export bool drop_own;
+    // Decision 76: a guard: what is reached through it is its mutex's, and
+    // goes with the guard (its end unlocks).
+    export bool is_guard;
+    // Its end keeps what it holds live without reading it: a closure or a
+    // `fn` value in it holds its captures as long as it lives (decision 67).
+    export bool end_holds;
+    // Its value holds an exclusive reference: a copy of it is an exclusive
+    // use of what that reference refers to (`[Excl-Copy-Twice]`).
+    export bool excl_inside;
+    // Decision 97: 1 where its value holds a thread's handle in a part of its
+    // own (the handle holds what the thread was lent, until it is joined);
+    // 2 where it is an exclusive reference to such a value.
+    export u32 carrier;
+    // Decision 108: its value holds, in a part of its own, a shared owner
+    // (`Arc`, `Rc`) of data with a mutex whose value may hold a loan: what
+    // is stored there through one owner every other owner holds too.
+    export bool shared_owner;
+    // Decision 131: an array of numbers; and, of a raw pointer, that it is
+    // declared with an address in a local array of numbers (`num_from`: read
+    // from that other such pointer; NONE: the address itself).
+    export bool numbers;
+    export bool num_ptr;
+    export usize num_from;
+    // Declared at (for messages).
+    export usize line;
+    export usize col;
+}
+
+// A part of a local that holds loans: the local's field path to it (field
+// symbols); the empty path is the whole local. A `*p` slot (a parameter's
+// referent, `deref`) holds what the caller's referent holds.
+export struct Slot
+{
+    export usize local;
+    export Vec<u64> path;
+    export bool deref;
+}
+
+// Point kinds.
+export const u32 K_NOP = 0;
+// dst = &m src
+export const u32 K_BORROW = 1;
+// dst = src (a copy)
+export const u32 K_COPY = 2;
+// dst = src (a move: ends src's value)
+export const u32 K_MOVE = 3;
+// dst = callee(args)
+export const u32 K_CALL = 4;
+// read src
+export const u32 K_READ = 5;
+// write dst with a value that holds no loans
+export const u32 K_WRITE = 6;
+// end the storage of local `dst`'s root
+export const u32 K_END = 7;
+// the body's exit
+export const u32 K_EXIT = 8;
+// place `dst` (a named local or a field path of one) holds nothing from
+// here: the run ends the binding at this point (decision 75)
+export const u32 K_LAPSE = 9;
+// Decision 117: a proposed end (`IBody.cands[call]`, which names its
+// place): where the analysis settles it as an end the point becomes a
+// K_LAPSE of that place, else a K_NOP.
+export const u32 K_CAND = 10;
+
+export struct Point
+{
+    export u32 kind;
+    export usize dst;
+    export usize src;
+    export bool excl;
+    // A copy, move or borrow into `dst` that adds to what `dst` holds
+    // instead of replacing it (a closure's captures, an aggregate's parts).
+    export bool weak;
+    export Vec<usize> args;
+    export usize call;
+    export Vec<usize> succ;
+    export usize line;
+    export usize col;
+    // The diagnostic an end at this point stands for (0 block end, 1 an
+    // explicit `drop`, 2 a temporary's end).
+    export u32 why;
+    // The facts that hold here (an index into `IBody.fact_sets`; NONE: none).
+    export usize facts;
+    // Emitted while a call's later argument is evaluated (inside a nested
+    // expression of it), and the formation of an argument itself.
+    export bool nested;
+    export bool argform;
+    // `[Swap-Places]`: the borrow of `swap`'s first argument, which this
+    // borrow (its second) may meet: one place or disjoint (NONE: none).
+    export usize partner;
+    // A shared borrow given to a call that only measures its argument
+    // (`Vec::len(&v)`): it reads the place, not what it refers to.
+    export bool measure;
+    // Decision 122: a shared borrow of the `Vec` whose element an assignment
+    // writes (`v[0].x = e`), made where the place is found, before `e` is
+    // evaluated: it is of the `Vec` itself, not of what its elements hold.
+    export bool finds;
+    // A `move` closure's capture copied from a value holding an exclusive
+    // reference: `(call << 16) | argument` of the closure's making, whose
+    // summary says whether the body writes through it (decision 61).
+    export u64 cap;
+    // The simple statement (a declaration, a destructuring, an expression
+    // statement) the point is lowered from, numbered in the body; NONE in
+    // a block-like statement's own points (decision 74).
+    export usize stmt;
+}
+
+// How a call's callee is known.
+export const u32 CALL_FN = 1;
+export const u32 CALL_VALUE = 2;
+export const u32 CALL_CTOR = 3;
+export const u32 CALL_INTRINSIC = 4;
+export const u32 CALL_UNKNOWN = 5;
+
+export struct CallInfo
+{
+    export u32 how;
+    export String fname;
+    export String key;
+    // Per argument: an exclusive reference (stores through it are possible),
+    // whether its value may hold loans, and whether what it refers to may
+    // hold loans.
+    export Vec<bool> excl_args;
+    export Vec<bool> holds_args;
+    export Vec<bool> deep_args;
+    // Per argument: a reference by the callee's declared types, which a
+    // result of its declared type cannot be (a result built from type
+    // parameters holds at most what the referent holds, never the
+    // reference itself).
+    export Vec<bool> thru_args;
+    // The declared result holds no reference of its own; per argument, what
+    // the declared parameter (a reference) refers to holds none of its own:
+    // neither can be given an argument's own loan, only what it refers to.
+    export bool ret_thru_ok;
+    export Vec<bool> store_thru_ok;
+    // Decision 89: by the callee's declared types, what argument i refers
+    // to holds no exclusive reference the callee could store through: a
+    // store through it stays in what it refers to.
+    export Vec<bool> store_flat;
+    // A closure's effect (made where the closure is made, for every later
+    // call): argument i is a capture borrowed by the closure, stored into
+    // directly (not through what it refers to); the last argument is the
+    // closure value.
+    export Vec<bool> direct;
+    // The same, for a message: the first field of each capture the closure's
+    // body names (empty: none).
+    export Vec<String> reads;
+    // The callee's generic body (its own type parameters), whose summary
+    // stands for an instance not checked on its own (a generic caller's).
+    export String gkey;
+    // Parameters declared as a bare type parameter (`T x`): the callee
+    // cannot reach through them, so stores into them are none.
+    export Vec<bool> opaque_param;
+    export bool ret_holds;
+    // The result is an exclusive reference, or may hold one.
+    export bool ret_excl;
+    // Decision 99: per argument, an exclusive reference to a value of one of
+    // the program's own struct types (or to a `Vec`, an array or a slice of
+    // them) that may hold loans: a callee no summary describes may store in
+    // it references into its own parts.
+    export Vec<bool> self_args;
+    // Decision 109: an argument's type, or the result's, reaches a raw
+    // pointer (through references, parts and `fn` values): the callee may
+    // work through an address, or gives one.
+    export bool raw_args;
+    export bool raw_ret;
+    // Decision 131, of `copy_raw`: its destination is in a local array of
+    // numbers, by an address taken there or by the pointer `num_from`.
+    export bool to_numbers;
+    export usize num_from;
+}
+
+// Decisions 97 and 98: what the lowering knows of a thread's start or of a
+// `fn` value that no loan says. `point` is the call (NONE: none), `a` and
+// `b` by kind:
+// RF_FN_SHARED: a `fn` value is lent by a shared reference;
+// RF_SPAWN_VALUE: the thread runs the `fn` value in local `a` (NONE: one
+// that is no local);
+// RF_SPAWN_SHARED_EXCL: the thread is lent a shared reference through
+// which an exclusive one is reached;
+// RF_SPAWN_HOLDER: argument `a` of the `spawn` is a value that holds
+// references in its parts (it is no reference itself);
+// RF_THREAD_RUN: the thread may run the `fn` value in local `a`;
+// RF_FN_ARG: argument `a` of the call is a `fn` value: `b` is the local it
+// is read from, or FA_UNSAFE where threads running it at once may disturb
+// each other (a closure that writes, or holds exclusively, what it
+// captured).
+export const u32 RF_FN_SHARED = 1;
+export const u32 RF_SPAWN_VALUE = 2;
+export const u32 RF_SPAWN_SHARED_EXCL = 3;
+export const u32 RF_SPAWN_HOLDER = 4;
+export const u32 RF_THREAD_RUN = 5;
+export const u32 RF_FN_ARG = 6;
+// RF_SPAWN_FN_INSIDE: the thread is given, captured by its closure or as an
+// argument, a value with a `fn` value in it, whose type does not say
+// whether what the `fn` value captured is lent exclusively.
+export const u32 RF_SPAWN_FN_INSIDE = 8;
+// RF_FN_GIVES: argument `a` of the call is a `fn` value whose result may
+// hold an exclusive reference; `b` the local it is read from (NONE: none).
+export const u32 RF_FN_GIVES = 9;
+// Decision 104: `point` moves local `a`, whose value holds a thread's
+// handle, into a `move` closure as its capture.
+export const u32 RF_HANDLE_CAPTURED = 7;
+export const usize FA_UNSAFE = 18446744073709551614;
+
+export struct RunFact
+{
+    export u32 kind;
+    export usize point;
+    export usize a;
+    export usize b;
+    export usize line;
+}
+
+// Decision 117: a proposed end placed in the form at `point`. `local` is
+// the binding, `mark` numbers the place it stands at (those of one mark are
+// settled together), `tail` says it is a later statement of its chain.
+export struct ICand
+{
+    export u8 at;
+    export usize key;
+    export u8 table;
+    export u8 rule;
+    export String name;
+    export usize chain;
+    export usize line;
+    export usize local;
+    // The place that ends (the point itself names none until it is settled).
+    export usize place;
+    export usize point;
+    export usize mark;
+    export bool tail;
+    // Settled: the binding ends here.
+    export bool ends;
+    // Its place in `InjRec.cands` (NONE: one of a chain).
+    export usize src;
+    // As `InjCand.supp`; once the body is settled, the place in
+    // `IBody.cands` of that proposal.
+    export usize supp;
+}
+
+// A row of the end schedule: table, key, name.
+export struct EndRow
+{
+    export u8 table;
+    export usize key;
+    export String name;
+    export usize line;
+}
+
+export struct IBody
+{
+    export String key;
+    export String fname;
+    export Vec<Local> locals;
+    export Vec<Slot> slots;
+    export Vec<Place> places;
+    export Vec<Point> points;
+    export Vec<CallInfo> calls;
+    export Vec<String> syms;
+    export usize exit;
+    export usize ret;
+    export Vec<usize> params;
+    // Per parameter: the slot of its referent (`*p`), or NONE.
+    export Vec<usize> param_deref;
+    // Per parameter: `param_deref` is the slot of a shared reference's
+    // referent (decision 125): what is read out of it, never stored.
+    export Vec<bool> param_shared;
+    // Decision 101: per parameter, the cells of what it refers to, for the
+    // views a struct holds of its own field: 0 none (not a reference, or
+    // its referent can hold no reference); 1 the fields of its referent (a
+    // struct of the program's) that may hold a reference, by name
+    // (`param_cells`); 2 its referent may hold references and is no struct
+    // whose fields are known (one cell for all of it).
+    export Vec<u32> param_cellk;
+    export Vec<Vec<String>> param_cells;
+    export Option<String> not_modelled;
+    export bool has_unsafe;
+    export bool failed;
+    export usize line;
+    // Expressions whose type the checker did not record.
+    export usize untyped;
+    // A closure's body: its first `ncaps` parameters are its captures.
+    export usize ncaps;
+    // A parameter holds an exclusive reference inside a value (a struct, an
+    // array): what is stored through it is not in the summary's rows, so the
+    // summary is the widest.
+    export bool opaque_stores;
+    // Sets of facts that hold at points: pairs of locals known different
+    // (`a << 32 | b`, a < b), as inside `if (i != j)`.
+    export Vec<Vec<u64>> fact_sets;
+    // Decision 99: the body names an object of raw storage as a place
+    // (`reclaim<T>(p)`): what a reference to it refers to is no place of
+    // this form.
+    export bool raw_refs;
+    // Decision 135: a local of the body has, or reaches, a channel or a lock
+    // that holds references.
+    export bool passes_refs;
+    // Decisions 97 and 98: the facts of threads and `fn` values.
+    export Vec<RunFact> run_facts;
+    // Decision 117: the proposed ends placed in this body, by mark.
+    export Vec<ICand> cands;
+    export Vec<Vec<usize>> marks;
+    // Decision 117: the locals that are references proper (`ref<T, m>`),
+    // not slices or views.
+    export HashSet<usize> plain_refs;
+}
+
+export fn ibody_new(String key, String fname) : IBody
+{
+    IBody {
+            .key = key,
+            .fname = fname,
+            .locals = Vec::new(),
+            .slots = Vec::new(),
+            .places = Vec::new(),
+            .points = Vec::new(),
+            .calls = Vec::new(),
+            .syms = Vec::new(),
+            .exit = NONE,
+            .ret = NONE,
+            .params = Vec::new(),
+            .param_deref = Vec::new(),
+            .param_shared = Vec::new(),
+            .param_cellk = Vec::new(),
+            .param_cells = Vec::new(),
+            .not_modelled = None,
+            .has_unsafe = false,
+            .failed = false,
+            .line = 0,
+            .untyped = 0,
+            .ncaps = 0,
+            .opaque_stores = false,
+            .fact_sets = Vec::new(),
+            .raw_refs = false,
+            .passes_refs = false,
+            .run_facts = Vec::new(),
+            .cands = Vec::new(),
+            .marks = Vec::new(),
+            .plain_refs = HashSet::new(),
+    }
+}
+
+// Decision 117: a body's summary (`injunoo::exit_summary`), kept with the
+// program's facts for the bodies checked late (`check::ends_late`).
+// What a body does, through one reference parameter, to the views its
+// referent holds of its own fields, per cell.
+export struct SvSum
+{
+    // Nothing is known (the parameter is given a new value).
+    export bool unknown;
+    export Vec<String> cells;
+    // The body may read what the cell held on entry.
+    export Vec<bool> reads;
+    // At the exit the cell may still hold what it held on entry.
+    export Vec<bool> kept;
+    // At the exit the cell may hold a view made stale in the body.
+    export Vec<bool> stale;
+    // The fields written while the cell kept what it held on entry.
+    export Vec<Vec<String>> dirty;
+    // The fields written before a read of what the cell held on entry.
+    export Vec<Vec<String>> read_after;
+    // The fields the cell may hold fresh views of at the exit.
+    export Vec<Vec<String>> fresh;
+    // A view the body stores may be an exclusive reference.
+    export bool excl;
+    // Decision 102, each on some path through the body with nothing on
+    // it that may have replaced what the cell holds (`sv_sure_run`): at
+    // the exit the cell still holds what it held on entry; it holds a
+    // view the body stored and then wrote under; the body reads the value
+    // of what the cell held on entry; the fields written whole while the
+    // cell kept what it held on entry; the fields the cell holds a view of
+    // at the exit; the fields written whole before such a read.
+    export Vec<bool> s_kept;
+    export Vec<bool> s_stale;
+    export Vec<bool> s_reads;
+    export Vec<Vec<String>> s_dirty;
+    export Vec<Vec<String>> s_view;
+    export Vec<Vec<String>> s_read_after;
+}
+
+export struct Summary
+{
+    export bool widest;
+    export Vec<bool> ret_from;
+    // The result holds what parameter j's referent holds, not a loan of it.
+    export Vec<bool> ret_thru;
+    // Decision 73: on every path the result holds a loan of what parameter
+    // j refers to (false in a body that may call itself).
+    export Vec<bool> ret_must;
+    // Decision 119: on every path what parameter i refers to holds, at the
+    // exit, a loan of what parameter j refers to (`store_must[i][j]`), and
+    // still holds what it held at the start (`keeps[i]`).
+    export Vec<Vec<bool>> store_must;
+    export Vec<bool> keeps;
+    // Decision 111: on some path through the body the result holds what
+    // parameter j holds or refers to, with nothing on the path after it
+    // was given that may have replaced it (false in a body that may call
+    // itself). What decision 102 reads a call's result from.
+    export Vec<bool> ret_sure;
+    // Decision 71: per parameter, whether the views its referent holds of
+    // itself at the exit are all of named fields of it, and those fields.
+    export Vec<bool> self_ok;
+    export Vec<Vec<String>> self_fields;
+    export Vec<Vec<bool>> store_thru;
+    // `store[i][j]`: what parameter `j` holds may be stored through
+    // parameter `i`.
+    export Vec<Vec<bool>> store;
+    // Decision 101: per parameter, what the body does to the views its
+    // referent holds of its own fields.
+    export Vec<SvSum> sv;
+}

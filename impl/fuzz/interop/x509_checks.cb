@@ -1,0 +1,1019 @@
+// Test driver for std::x509 (Update 221: policies, ML-DSA, OCSP, CRLs, cleared keys), over its exported interface.
+//   xtest CERTS EXTRA [ITEM...]     CERTS: the output of mkcerts.sh; EXTRA: of mint_b.sh;
+//                                   ITEM: x1 x2 x4 x3 x5 (default: all)
+// Prints one line per check that fails and a count; the exit status is 1 when any failed.
+import std;
+
+struct Run
+{
+    String certs;
+    String extra;
+    usize ran;
+    usize failed;
+}
+
+fn path_of(StringView dir, StringView rest) : String
+{
+    String p = String::copy(dir);
+    String::append(&mut p, "/");
+    String::append(&mut p, rest);
+    p
+}
+
+fn check(ref<Run, exclusive> r, bool ok, StringView what)
+{
+    r.ran += 1;
+    if (!ok)
+    {
+        r.failed += 1;
+        printf("FAILED: %v\n", what);
+    }
+}
+
+fn certs_of(StringView path) : Vec<Certificate>
+{
+    String text = match (read_file(path))
+    {
+        Ok(t)  : t,
+        Err(_) :
+        {
+            printf("cannot read %v\n", path);
+            exit(2);
+            String::new()
+        },
+    };
+    certificates_from_pem(&text)
+}
+
+fn cert_of(StringView path) : Certificate
+{
+    Vec<Certificate> all = certs_of(path);
+    if (Vec::len(&all) == 0)
+    {
+        printf("no certificate in %v\n", path);
+        exit(2);
+    }
+    Certificate::clone(&all[0])
+}
+
+fn err_name(ref<CertError, shared> e) : str
+{
+    match (e)
+    {
+        CertError::BadEncoding          : "BadEncoding",
+        CertError::Expired              : "Expired",
+        CertError::NotYetValid          : "NotYetValid",
+        CertError::UnknownAuthority     : "UnknownAuthority",
+        CertError::HostMismatch         : "HostMismatch",
+        CertError::BadSignature         : "BadSignature",
+        CertError::NotAuthority         : "NotAuthority",
+        CertError::UnsupportedAlgorithm : "UnsupportedAlgorithm",
+        CertError::UnhandledCritical    : "UnhandledCritical",
+        CertError::WrongUsage           : "WrongUsage",
+        CertError::ChainTooLong         : "ChainTooLong",
+        CertError::WeakKey              : "WeakKey",
+        CertError::Revoked              : "Revoked",
+        CertError::StatusUnknown        : "StatusUnknown",
+    }
+}
+
+fn policy_of(StringView name) : CertPolicy
+{
+    if (name == "standard")
+    {
+        return CertPolicy::standard();
+    }
+    if (name == "cnsa1")
+    {
+        return CertPolicy::cnsa1();
+    }
+    if (name == "cnsa2")
+    {
+        return CertPolicy::cnsa2();
+    }
+    if (name == "ism")
+    {
+        return CertPolicy::ism();
+    }
+    if (name == "standard+status")
+    {
+        CertPolicy p = CertPolicy::standard();
+        p.require_status = true;
+        return p;
+    }
+    printf("unknown policy %v\n", name);
+    exit(2);
+    CertPolicy::standard()
+}
+
+// What a chain verification is given: files, and the rest by name.
+struct Case
+{
+    String leaf;        // PEM: the leaf first, then intermediates
+    String root;        // PEM: the roots
+    String host;
+    String policy;
+    bool client;
+    String crls;        // PEM file of CRLs, or ""
+    String staple;      // DER file of an OCSP response, or ""
+    i64 at;             // the time, as seconds since 1970; 0 for now
+}
+
+fn case_of(StringView leaf, StringView root, StringView policy) : Case
+{
+    Case {
+        .leaf = String::copy(leaf),
+        .root = String::copy(root),
+        .host = "localhost",
+        .policy = String::copy(policy),
+        .client = false,
+        .crls = "",
+        .staple = "",
+        .at = 0,
+    }
+}
+
+// The CRLs of the files `list` names (separated by `;`): DER for a name ending `.der`, else PEM.
+fn store_of(StringView list) : CrlStore
+{
+    CrlStore store = CrlStore::new();
+    foreach (path in StringView::split(list, ";"))
+    {
+        if (StringView::ends_with(path, ".der"))
+        {
+            match (Crl::parse(&Result::unwrap(read_bytes(path))))
+            {
+                Ok(crl) : CrlStore::add(&mut store, crl),
+                Err(_)  : printf("  (not a CRL: %v)\n", path),
+            }
+        }
+        else
+        {
+            foreach (crl in crls_from_pem(&Result::unwrap(read_file(path))))
+            {
+                CrlStore::add(&mut store, crl);
+            }
+        }
+    }
+    store
+}
+
+// "ok", "ok+status", or the error's name.
+fn outcome(ref<Case, shared> c) : String
+{
+    Vec<Certificate> chain = certs_of(&c.leaf);
+    if (Vec::len(&chain) == 0)
+    {
+        return "no certificate";
+    }
+    TrustStore roots = TrustStore::new();
+    foreach (r in certs_of(&c.root))
+    {
+        TrustStore::add(&mut roots, r);
+    }
+    CertPolicy policy = policy_of(&c.policy);
+    DateTime now = if (c.at == 0) { DateTime::now() } else { DateTime::from_unix(c.at) };
+    Option<CrlStore> crls = None;
+    if (StringView::len(&c.crls) > 0)
+    {
+        crls = Some(store_of(&c.crls));
+    }
+    Vec<u8> staple = Vec::new();
+    if (StringView::len(&c.staple) > 0)
+    {
+        staple = Result::unwrap(read_bytes(&c.staple));
+    }
+    CertUsage usage = if (c.client) { CertUsage::ClientAuth } else { CertUsage::ServerAuth };
+    match (verify_chain_with(&chain[0], &chain[1..$], &roots, &c.host, &now, &policy, usage, &crls, &staple))
+    {
+        Ok(r)  : if (r.status_checked) { "ok+status" } else { "ok" },
+        Err(e) : String::copy(err_name(&e)),
+    }
+}
+
+fn expect(ref<Run, exclusive> r, ref<Case, shared> c, StringView want, StringView what)
+{
+    String got = outcome(c);
+    r.ran += 1;
+    if (got != want)
+    {
+        r.failed += 1;
+        printf("FAILED: %v: got %v, want %v\n", what, &got, want);
+    }
+}
+
+// A family of CERTS under a policy, as a server for localhost.
+fn family(ref<Run, exclusive> r, StringView fam, StringView policy, StringView want)
+{
+    Case c = case_of(&path_of(&r.certs, &sprintf("%v/full.pem", fam)), &path_of(&r.certs, &sprintf("%v/root.pem", fam)), policy);
+    expect(r, &c, want, &sprintf("%v under %v", fam, policy));
+}
+
+fn extra_family(ref<Run, exclusive> r, StringView fam, StringView policy, StringView want)
+{
+    Case c = case_of(&path_of(&r.extra, &sprintf("%v/leaf.pem", fam)), &path_of(&r.extra, &sprintf("%v/root.pem", fam)), policy);
+    expect(r, &c, want, &sprintf("%v under %v", fam, policy));
+}
+
+fn x1(ref<Run, exclusive> r)
+{
+    // The classical families under the general policy.
+    family(r, "p256", "standard", "ok");
+    family(r, "p384", "standard", "ok");
+    family(r, "rsa2048", "standard", "ok");
+    family(r, "rsa3072", "standard", "ok");
+    family(r, "ed25519", "standard", "ok");
+    family(r, "p256x2", "standard", "ok");
+    family(r, "expired", "standard", "Expired");
+    // The floor on every key of the path: a 1024-bit intermediate, a 1024-bit root.
+    family(r, "weak", "standard", "WeakKey");
+    family(r, "weak", "ism", "WeakKey");
+    extra_family(r, "weakroot", "standard", "WeakKey");
+    extra_family(r, "weakroot", "ism", "WeakKey");
+    // An algorithm std does not have.
+    family(r, "slhdsa", "standard", "UnsupportedAlgorithm");
+    // cnsa1: P-384 with SHA-384, RSA of 3072 bits with SHA-384, nothing else.
+    family(r, "p384", "cnsa1", "ok");
+    family(r, "rsa3072", "cnsa1", "ok");
+    family(r, "p256", "cnsa1", "UnsupportedAlgorithm");
+    family(r, "p256x2", "cnsa1", "UnsupportedAlgorithm");
+    family(r, "rsa2048", "cnsa1", "UnsupportedAlgorithm");
+    family(r, "ed25519", "cnsa1", "UnsupportedAlgorithm");
+    extra_family(r, "rsa2048s384", "cnsa1", "WeakKey");
+    extra_family(r, "rsa2048s384", "standard", "ok");
+    // ism: no Ed25519.
+    family(r, "p256", "ism", "ok");
+    family(r, "p384", "ism", "ok");
+    family(r, "rsa2048", "ism", "ok");
+    family(r, "rsa3072", "ism", "ok");
+    family(r, "ed25519", "ism", "UnsupportedAlgorithm");
+    // cnsa2: no classical algorithm at all.
+    family(r, "p384", "cnsa2", "UnsupportedAlgorithm");
+    family(r, "rsa3072", "cnsa2", "UnsupportedAlgorithm");
+    family(r, "ed25519", "cnsa2", "UnsupportedAlgorithm");
+    // Status required and none given.
+    family(r, "p384", "standard+status", "StatusUnknown");
+    // The name, the root, the usage.
+    Case c = case_of(&path_of(&r.certs, "p384/full.pem"), &path_of(&r.certs, "p384/root.pem"), "standard");
+    c.host = "other.test";
+    expect(r, &c, "HostMismatch", "another host");
+    c.host = "127.0.0.1";
+    expect(r, &c, "ok", "the address");
+    c.host = "localhost";
+    c.root = path_of(&r.certs, "p256/root.pem");
+    expect(r, &c, "UnknownAuthority", "another root");
+    c.root = path_of(&r.certs, "all_roots.pem");
+    expect(r, &c, "ok", "every root");
+    c.client = true;
+    expect(r, &c, "WrongUsage", "a server certificate for a client");
+    c.leaf = path_of(&r.certs, "p384/client_full.pem");
+    c.host = "";
+    expect(r, &c, "ok", "a client certificate, no name");
+    c.client = false;
+    c.host = "client.test";
+    expect(r, &c, "WrongUsage", "a client certificate for a server");
+    c.host = "localhost";
+    expect(r, &c, "HostMismatch", "a client certificate for another host");
+    // The policy's own answers.
+    CertPolicy standard = CertPolicy::standard();
+    CertPolicy cnsa1 = CertPolicy::cnsa1();
+    SignatureScheme s256 = SignatureScheme::Ecdsa(Sha2_256);
+    SignatureScheme s384 = SignatureScheme::Ecdsa(Sha2_384);
+    SignatureScheme sha1 = SignatureScheme::RsaPkcs1(Sha1);
+    SignatureScheme none = SignatureScheme::UnsupportedSignature;
+    check(r, CertPolicy::allows_scheme(&standard, &s256), "standard lists ECDSA with SHA-256");
+    check(r, !CertPolicy::allows_scheme(&cnsa1, &s256), "cnsa1 does not");
+    check(r, CertPolicy::allows_scheme(&cnsa1, &s384), "cnsa1 lists ECDSA with SHA-384");
+    check(r, !CertPolicy::allows_scheme(&standard, &sha1), "no policy lists SHA-1");
+    check(r, !CertPolicy::allows_scheme(&standard, &none), "nor an unsupported scheme");
+    check(r, !standard.require_status && !cnsa1.require_status && CertPolicy::cnsa2().require_status, "only cnsa2 requires status");
+    // The new fields of a certificate.
+    Certificate leaf = cert_of(&path_of(&r.extra, "urls/leaf.pem"));
+    String serial = StringView::to_ascii_lower(StringView::trim(&Result::unwrap(read_file(&path_of(&r.extra, "urls/leaf.serial")))));
+    check(r, to_hex(&leaf.serial) == serial, "the serial is openssl's");
+    check(r, Vec::len(&leaf.crl_urls) == 2 && leaf.crl_urls[0] == "http://crl.test/a.crl" && leaf.crl_urls[1] == "http://crl.test/b.crl", "the CRL distribution points");
+    check(r, Vec::len(&leaf.ocsp_urls) == 1 && leaf.ocsp_urls[0] == "http://ocsp.test/", "the OCSP responder");
+    check(r, leaf.server_auth && !leaf.client_auth, "serverAuth only");
+    Certificate plain = cert_of(&path_of(&r.certs, "p384/root.pem"));
+    check(r, Vec::len(&plain.crl_urls) == 0 && Vec::len(&plain.ocsp_urls) == 0 && plain.client_auth && plain.server_auth, "a root with neither");
+    check(r, CertError::text(&CertError::WeakKey) == "a key in the certificate path is too short", "WeakKey's text");
+}
+
+// The DER of the first PEM block of `text`, whatever its label.
+fn pem_der(StringView text) : Vec<u8>
+{
+    String b64 = String::new();
+    bool inside = false;
+    foreach (line in StringView::lines(text))
+    {
+        if (StringView::starts_with(line, "-----BEGIN"))
+        {
+            inside = true;
+        }
+        else if (StringView::starts_with(line, "-----END"))
+        {
+            break;
+        }
+        else if (inside)
+        {
+            String::append(&mut b64, StringView::trim(line));
+        }
+    }
+    Result::unwrap(base64_decode(&b64))
+}
+
+// The outcome for a chain whose certificate `which` (0 the leaf) has the byte `back` from its end flipped.
+fn tampered(ref<Run, exclusive> r, StringView fam, usize which, usize back, StringView want)
+{
+    Vec<Certificate> chain = certs_of(&path_of(&r.certs, &sprintf("%v/full.pem", fam)));
+    Vec<u8> der = Vec::clone(&chain[which].der);
+    usize at = Vec::len(&der) - 1 - back;
+    der[at] = der[at] ^ 0x20;
+    Certificate bad = match (Certificate::parse(&der))
+    {
+        Ok(c)  : c,
+        Err(_) :
+        {
+            check(r, false, &sprintf("%v: the tampered certificate %v parses", fam, which));
+            return;
+        },
+    };
+    chain[which] = bad;
+    TrustStore roots = TrustStore::new();
+    foreach (c in certs_of(&path_of(&r.certs, &sprintf("%v/root.pem", fam))))
+    {
+        TrustStore::add(&mut roots, c);
+    }
+    CertPolicy policy = CertPolicy::standard();
+    DateTime now = DateTime::now();
+    String got = match (verify_chain(&chain[0], &chain[1..$], &roots, "localhost", &now, &policy))
+    {
+        Ok(_)  : "ok",
+        Err(e) : String::copy(err_name(&e)),
+    };
+    check(r, got == want, &sprintf("%v with certificate %v tampered %v from its end: got %v, want %v", fam, which, back, &got, want));
+}
+
+fn extra_chain(ref<Run, exclusive> r, StringView leaf, StringView root, StringView host, StringView policy, StringView want)
+{
+    Case c = case_of(&path_of(&r.extra, leaf), &path_of(&r.extra, root), policy);
+    c.host = String::copy(host);
+    expect(r, &c, want, &sprintf("%v under %v", leaf, policy));
+}
+
+fn mldsa_key_checks(ref<Run, exclusive> r, StringView fam)
+{
+    Certificate leaf = cert_of(&path_of(&r.certs, &sprintf("%v/leaf.pem", fam)));
+    Vec<u8> public = match (&leaf.key)
+    {
+        CertKey::MlDsaPublic(k) : Vec::clone(&k.bytes),
+        _                       : Vec::new(),
+    };
+    check(r, Vec::len(&public) > 0, &sprintf("%v: the leaf's key is ML-DSA", fam));
+    // The SubjectPublicKeyInfo: written as openssl writes it, and read back.
+    Vec<u8> spki = Result::unwrap(read_bytes(&path_of(&r.extra, &sprintf("spki/%v.der", fam))));
+    Vec<u8> ours = Option::unwrap(CertKey::to_der(&leaf.key));
+    check(r, slice_eq(&spki, &ours), &sprintf("%v: CertKey::to_der is openssl's SubjectPublicKeyInfo", fam));
+    check(r, Result::is_ok(&CertKey::from_der(&spki)), &sprintf("%v: CertKey::from_der", fam));
+    // With NULL parameters after the OID (two more bytes; every length here is in the long form) it is refused.
+    Vec<u8> with_null = Vec::new();
+    usize total = Vec::len(&spki) - 4 + 2;
+    array<u8, 6> head = [0x30, 0x82, narrow<u8>(total >> 8), narrow<u8>(total & 0xff), 0x30, 0x0d];
+    Vec::extend_from(&mut with_null, &head);
+    Vec::extend_from(&mut with_null, &spki[6..17]);
+    array<u8, 2> null = [0x05, 0x00];
+    Vec::extend_from(&mut with_null, &null);
+    Vec::extend_from(&mut with_null, &spki[17..$]);
+    check(r, spki[4] == 0x30 && spki[5] == 0x0b, &sprintf("%v: the SubjectPublicKeyInfo has the layout the test assumes", fam));
+    check(r, Result::is_err(&CertKey::from_der(&with_null)), &sprintf("%v: parameters in a key's algorithm are refused", fam));
+    check(r, Result::is_err(&CertKey::from_der(&spki[0..$ - 1])), &sprintf("%v: a truncated key is refused", fam));
+    // The three PKCS #8 shapes: both (openssl's default), the seed alone, the expanded key alone.
+    String both_pem = Result::unwrap(read_file(&path_of(&r.certs, &sprintf("%v/leaf.key", fam))));
+    String seed_pem = Result::unwrap(read_file(&path_of(&r.certs, &sprintf("%v/leaf.seed.key", fam))));
+    String priv_pem = Result::unwrap(read_file(&path_of(&r.certs, &sprintf("%v/leaf.priv.key", fam))));
+    Result<PrivateKey, CertError> both = PrivateKey::from_pem(&both_pem);
+    Result<PrivateKey, CertError> seed = PrivateKey::from_pem(&seed_pem);
+    Result<PrivateKey, CertError> expanded = PrivateKey::from_pem(&priv_pem);
+    check(r, Result::is_ok(&both) && Result::is_ok(&seed) && Result::is_ok(&expanded), &sprintf("%v: the three private-key shapes are read", fam));
+    if (Result::is_ok(&both) && Result::is_ok(&seed) && Result::is_ok(&expanded))
+    {
+        PrivateKey kb = Result::unwrap(both);
+        PrivateKey ks = Result::unwrap(seed);
+        PrivateKey ke = Result::unwrap(expanded);
+        Vec<u8> pb = Option::unwrap(CertKey::to_der(&PrivateKey::public_key(&kb)));
+        Vec<u8> ps = Option::unwrap(CertKey::to_der(&PrivateKey::public_key(&ks)));
+        Vec<u8> pe = Option::unwrap(CertKey::to_der(&PrivateKey::public_key(&ke)));
+        check(r, slice_eq(&pb, &spki) && slice_eq(&ps, &spki) && slice_eq(&pe, &spki), &sprintf("%v: each shape gives the certificate's public key", fam));
+        // What is written: the seed form, byte for byte openssl's seed-only file; for a key with no seed, the expanded form.
+        check(r, PrivateKey::to_pem(&kb) == seed_pem, &sprintf("%v: the both-form key is written as the seed form", fam));
+        check(r, PrivateKey::to_pem(&ks) == seed_pem, &sprintf("%v: the seed form is written back unchanged", fam));
+        check(r, PrivateKey::to_pem(&ke) == priv_pem, &sprintf("%v: a key without a seed is written as its expanded key", fam));
+        // Signing and verifying through the scheme.
+        SignatureScheme scheme = leaf.scheme;
+        CertKey pk = PrivateKey::public_key(&ke);
+        Option<Vec<u8>> sig = sign(&ks, &scheme, b"signed text");
+        check(r, Option::is_some(&sig), &sprintf("%v: sign", fam));
+        if (Some(s) = sig)
+        {
+            check(r, verify_signature(&pk, &scheme, b"signed text", &s), &sprintf("%v: verify_signature", fam));
+            check(r, !verify_signature(&pk, &scheme, b"signed texT", &s), &sprintf("%v: another message", fam));
+            SignatureScheme ec = SignatureScheme::Ecdsa(Sha2_384);
+            check(r, !verify_signature(&pk, &ec, b"signed text", &s), &sprintf("%v: another scheme", fam));
+        }
+        SignatureScheme ec = SignatureScheme::Ecdsa(Sha2_384);
+        check(r, Option::is_none(&sign(&ks, &ec, b"signed text")), &sprintf("%v: an ML-DSA key does not sign ECDSA", fam));
+        SignatureScheme other = if (fam == "mldsa87") { SignatureScheme::MlDsa(MlDsaParams::MlDsa44) } else { SignatureScheme::MlDsa(MlDsaParams::MlDsa87) };
+        check(r, Option::is_none(&sign(&ks, &other, b"signed text")), &sprintf("%v: nor another parameter set", fam));
+        PrivateKey copy = PrivateKey::clone(&ks);
+        check(r, PrivateKey::to_pem(&copy) == seed_pem, &sprintf("%v: a copy of the key", fam));
+    }
+    // A both-form key whose expanded key is not the seed's: one seed byte changed.
+    Vec<u8> der = pem_der(&both_pem);
+    check(r, Result::is_ok(&PrivateKey::from_der(&der)), &sprintf("%v: the both form from DER", fam));
+    Vec<u8> mismatched = Vec::clone(&der);
+    mismatched[40] = mismatched[40] ^ 1;
+    check(r, der[28] == 0x04 && der[29] == 0x20, &sprintf("%v: the both form has the layout the test assumes", fam));
+    check(r, Result::is_err(&PrivateKey::from_der(&mismatched)), &sprintf("%v: an expanded key that is not the seed's is refused", fam));
+    Vec<u8> last = Vec::clone(&der);
+    last[Vec::len(&last) - 1] = last[Vec::len(&last) - 1] ^ 1;
+    check(r, Result::is_err(&PrivateKey::from_der(&last)), &sprintf("%v: and with the expanded key changed", fam));
+    Vec<u8> priv_der = pem_der(&priv_pem);
+    priv_der[Vec::len(&priv_der) - 1] = priv_der[Vec::len(&priv_der) - 1] ^ 1;
+    check(r, Result::is_err(&PrivateKey::from_der(&priv_der)), &sprintf("%v: an expanded key that is not consistent is refused", fam));
+    check(r, Result::is_err(&PrivateKey::from_der(&der[0..$ - 1])), &sprintf("%v: a truncated private key", fam));
+}
+
+fn x2(ref<Run, exclusive> r)
+{
+    // OpenSSL-minted chains.
+    family(r, "mldsa44", "standard", "ok");
+    family(r, "mldsa65", "standard", "ok");
+    family(r, "mldsa87", "standard", "ok");
+    family(r, "mixed", "standard", "ok");
+    family(r, "mldsa87x2", "standard", "ok");
+    family(r, "mldsa44ec", "standard", "ok");
+    family(r, "mldsa65ec", "standard", "ok");
+    family(r, "mldsa87ec", "standard", "ok");
+    // Go-minted chains.
+    extra_chain(r, "go87/full.pem", "go87/root.pem", "localhost", "standard", "ok");
+    extra_chain(r, "go65x/full.pem", "go65x/root.pem", "localhost", "standard", "ok");
+    extra_chain(r, "gomixed/full.pem", "gomixed/root.pem", "localhost", "standard", "ok");
+    extra_chain(r, "goec/full.pem", "goec/root.pem", "localhost", "standard", "ok");
+    extra_chain(r, "go87/full.pem", "go65x/root.pem", "localhost", "standard", "UnknownAuthority");
+    // The profiles.
+    family(r, "mldsa87", "cnsa2", "StatusUnknown");
+    family(r, "mldsa87x2", "cnsa2", "StatusUnknown");
+    family(r, "mldsa65", "cnsa2", "UnsupportedAlgorithm");
+    family(r, "mldsa44", "cnsa2", "UnsupportedAlgorithm");
+    family(r, "mldsa87ec", "cnsa2", "UnsupportedAlgorithm");
+    family(r, "mixed", "cnsa2", "UnsupportedAlgorithm");
+    extra_chain(r, "gomixed/full.pem", "gomixed/root.pem", "localhost", "cnsa2", "UnsupportedAlgorithm");
+    family(r, "mldsa87", "ism", "ok");
+    family(r, "mldsa65", "ism", "ok");
+    family(r, "mldsa44", "ism", "UnsupportedAlgorithm");
+    family(r, "mixed", "ism", "UnsupportedAlgorithm");
+    family(r, "mldsa87", "cnsa1", "UnsupportedAlgorithm");
+    family(r, "mldsa87ec", "cnsa1", "UnsupportedAlgorithm");
+    // Tampered signatures and contents, at every level.
+    tampered(r, "mldsa87", 0, 0, "BadSignature");
+    tampered(r, "mldsa87", 0, 2000, "BadSignature");
+    tampered(r, "mldsa65", 0, 3000, "BadSignature");
+    tampered(r, "mldsa44", 0, 1, "BadSignature");
+    tampered(r, "mixed", 0, 0, "BadSignature");
+    tampered(r, "mixed", 1, 0, "BadSignature");
+    tampered(r, "mixed", 1, 1000, "BadSignature");
+    tampered(r, "mldsa87x2", 1, 5, "BadSignature");
+    tampered(r, "mldsa87x2", 2, 5, "BadSignature");
+    tampered(r, "mldsa87ec", 0, 3, "BadSignature");
+    // Path validation is complete for ML-DSA chains: path length, key usage, name constraints.
+    extra_chain(r, "mlpath/full.pem", "mlpath/root.pem", "localhost", "standard", "NotAuthority");
+    extra_chain(r, "mlpath/direct.pem", "mlpath/root.pem", "localhost", "standard", "ok");
+    extra_chain(r, "mlusage/full.pem", "mlusage/root.pem", "localhost", "standard", "NotAuthority");
+    extra_chain(r, "mlnc/full.pem", "mlnc/root.pem", "localhost", "standard", "NotAuthority");
+    extra_chain(r, "mlnc/inside_full.pem", "mlnc/root.pem", "a.example.test", "standard", "ok");
+    // RFC 9881: a key usage with keyEncipherment, and parameters in the signature algorithm, are refused.
+    check(r, Vec::len(&certs_of(&path_of(&r.extra, "mlku/leaf.pem"))) == 0, "an ML-DSA certificate with keyEncipherment does not parse");
+    check(r, Vec::len(&certs_of(&path_of(&r.extra, "mlku/root.pem"))) == 1, "its root does");
+    check(r, Vec::len(&certs_of(&path_of(&r.extra, "params/null.pem"))) == 0, "NULL parameters in an ML-DSA signature algorithm do not parse");
+    check(r, Vec::len(&certs_of(&path_of(&r.extra, "params/same.pem"))) == 1, "the same certificate re-encoded unchanged does");
+    Case c = case_of(&path_of(&r.extra, "params/same.pem"), &path_of(&r.certs, "mldsa44/root.pem"), "standard");
+    expect(r, &c, "ok", "and it verifies");
+    // Client certificates.
+    c = case_of(&path_of(&r.certs, "mldsa87x2/client_full.pem"), &path_of(&r.certs, "mldsa87x2/root.pem"), "standard");
+    c.client = true;
+    c.host = "";
+    expect(r, &c, "ok", "an ML-DSA client certificate under two intermediates");
+    // Keys.
+    mldsa_key_checks(r, "mldsa44");
+    mldsa_key_checks(r, "mldsa65");
+    mldsa_key_checks(r, "mldsa87");
+    // A Go-written key (the seed form) and its certificate.
+    String go_key = Result::unwrap(read_file(&path_of(&r.extra, "go87/leaf.key")));
+    match (PrivateKey::from_pem(&go_key))
+    {
+        Ok(k)  :
+        {
+            Certificate leaf = cert_of(&path_of(&r.extra, "go87/full.pem"));
+            Vec<u8> a = Option::unwrap(CertKey::to_der(&PrivateKey::public_key(&k)));
+            Vec<u8> b = Option::unwrap(CertKey::to_der(&leaf.key));
+            check(r, slice_eq(&a, &b), "Go's key matches Go's certificate");
+            check(r, PrivateKey::to_pem(&k) == go_key, "and is written back as Go wrote it");
+        },
+        Err(_) : check(r, false, "Go's private key is read"),
+    }
+}
+
+// A leaf of CERTS with a stapled response, under a policy.
+fn stapled(ref<Run, exclusive> r, StringView fam, StringView leaf, StringView staple, StringView policy, StringView want)
+{
+    Case c = case_of(&path_of(&r.certs, &sprintf("%v/%v", fam, leaf)), &path_of(&r.certs, &sprintf("%v/root.pem", fam)), policy);
+    c.staple = match (StringView::strip_prefix(staple, "extra:"))
+    {
+        Some(rest) : path_of(&r.extra, rest),
+        None       : path_of(&r.certs, &sprintf("%v/%v", fam, staple)),
+    };
+    expect(r, &c, want, &sprintf("%v/%v with %v under %v", fam, leaf, staple, policy));
+}
+
+fn status_name(RevocationStatus s) : str
+{
+    match (s)
+    {
+        RevocationStatus::StatusGood    : "good",
+        RevocationStatus::StatusRevoked : "revoked",
+        RevocationStatus::StatusAbsent  : "absent",
+    }
+}
+
+fn find_bytes(slice<u8, shared> hay, slice<u8, shared> needle) : usize
+{
+    usize n = slice_len(needle);
+    for (usize i = 0; i + n <= slice_len(hay); i += 1)
+    {
+        if (slice_eq(&hay[i..i + n], needle))
+        {
+            return i;
+        }
+    }
+    slice_len(hay)
+}
+
+fn ocsp_family(ref<Run, exclusive> r, StringView fam, StringView policy)
+{
+    String with_status = sprintf("%v+status", policy);
+    bool general = policy == "standard";
+    // Good, from the issuer itself, with a SHA-1 and a SHA-256 CertID; from a delegated responder.
+    stapled(r, fam, "full.pem", "ocsp_good.der", policy, "ok+status");
+    stapled(r, fam, "full.pem", "ocsp_good_sha256.der", policy, "ok+status");
+    stapled(r, fam, "full.pem", "ocsp_delegated.der", policy, "ok+status");
+    // Revoked: refused whether or not status is required.
+    stapled(r, fam, "revoked_full.pem", "ocsp_revoked.der", policy, "Revoked");
+    // Not usable: for another certificate, stale, a delegate without the OCSP-signing usage. Ignored when
+    // status is not required.
+    stapled(r, fam, "full.pem", "ocsp_wrong.der", policy, "ok");
+    stapled(r, fam, "full.pem", "ocsp_stale.der", policy, "ok");
+    stapled(r, fam, "full.pem", "ocsp_noeku.der", policy, "ok");
+    stapled(r, fam, "full.pem", "ocsp_revoked.der", policy, "ok");
+    stapled(r, fam, "full.pem", "root.pem", policy, "ok");
+    if (general)
+    {
+        stapled(r, fam, "full.pem", "ocsp_good.der", &with_status, "ok+status");
+        stapled(r, fam, "full.pem", "ocsp_delegated.der", &with_status, "ok+status");
+        stapled(r, fam, "revoked_full.pem", "ocsp_revoked.der", &with_status, "Revoked");
+        stapled(r, fam, "full.pem", "ocsp_wrong.der", &with_status, "StatusUnknown");
+        stapled(r, fam, "full.pem", "ocsp_stale.der", &with_status, "StatusUnknown");
+        stapled(r, fam, "full.pem", "ocsp_noeku.der", &with_status, "StatusUnknown");
+        stapled(r, fam, "full.pem", "root.pem", &with_status, "StatusUnknown");
+        stapled(r, fam, "revoked_full.pem", "ocsp_good.der", &with_status, "StatusUnknown");
+    }
+    // The stale response was current when it was minted, and no response is current before it was made.
+    i64 minted = Result::unwrap(StringView::parse<i64>(StringView::trim(&Result::unwrap(read_file(&path_of(&r.certs, &sprintf("%v/ocsp_stale.minted", fam)))))));
+    Case c = case_of(&path_of(&r.certs, &sprintf("%v/full.pem", fam)), &path_of(&r.certs, &sprintf("%v/root.pem", fam)), policy);
+    c.staple = path_of(&r.certs, &sprintf("%v/ocsp_stale.der", fam));
+    c.at = minted + 20;
+    expect(r, &c, "ok+status", &sprintf("%v: the stale response while it was current", fam));
+    c.at = minted + 3600;
+    expect(r, &c, "ok", &sprintf("%v: the stale response an hour later", fam));
+    c.staple = path_of(&r.certs, &sprintf("%v/ocsp_good.der", fam));
+    c.at = minted + 8 * 86400;
+    expect(r, &c, "ok", &sprintf("%v: the good response after its next update", fam));
+}
+
+fn ocsp_extra(ref<Run, exclusive> r, StringView fam)
+{
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/unknown.der", fam), "standard", "ok");
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/unknown.der", fam), "standard+status", "StatusUnknown");
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/bykey.der", fam), "standard+status", "ok+status");
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/nocerts.der", fam), "standard+status", "ok+status");
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/two.der", fam), "standard+status", "ok+status");
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/other.der", fam), "standard", "ok");
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/other.der", fam), "standard+status", "StatusUnknown");
+    stapled(r, fam, "full.pem", &sprintf("extra:ocsp_%v/oldresp.der", fam), "standard+status", "StatusUnknown");
+    // The functions themselves.
+    Certificate leaf = cert_of(&path_of(&r.certs, &sprintf("%v/leaf.pem", fam)));
+    Certificate client = cert_of(&path_of(&r.certs, &sprintf("%v/client.pem", fam)));
+    Certificate root = cert_of(&path_of(&r.certs, &sprintf("%v/root.pem", fam)));
+    Certificate other = cert_of(&path_of(&r.certs, "p256/root.pem"));
+    CertPolicy policy = CertPolicy::standard();
+    DateTime now = DateTime::now();
+    Vec<u8> der = Result::unwrap(read_bytes(&path_of(&r.extra, &sprintf("ocsp_%v/two.der", fam))));
+    match (OcspResponse::parse(&der))
+    {
+        Ok(resp) :
+        {
+            check(r, Vec::len(&resp.responses) == 2 && Vec::len(&resp.certs) == 1 && !resp.unhandled_critical, &sprintf("%v: two entries and the signer's certificate", fam));
+            check(r, Vec::len(&resp.responder_name) > 0 && Vec::len(&resp.responder_key_hash) == 0, &sprintf("%v: the responder by name", fam));
+            check(r, slice_eq(&resp.responses[1].serial, &leaf.serial) && slice_eq(&resp.responses[0].serial, &client.serial), &sprintf("%v: the entries' serials", fam));
+            check(r, Vec::len(&resp.responses[0].issuer_name_hash) == 20 && Option::is_some(&resp.responses[0].next_update), &sprintf("%v: a SHA-1 CertID with a next update", fam));
+            check(r, status_name(OcspResponse::status(&resp, &leaf, &root, &policy, &now)) == "good", &sprintf("%v: status of the leaf", fam));
+            check(r, status_name(OcspResponse::status(&resp, &client, &root, &policy, &now)) == "good", &sprintf("%v: status of the client", fam));
+            check(r, status_name(OcspResponse::status(&resp, &root, &root, &policy, &now)) == "absent", &sprintf("%v: status of a certificate not in the response", fam));
+            check(r, status_name(OcspResponse::status(&resp, &leaf, &other, &policy, &now)) == "absent", &sprintf("%v: status under another issuer", fam));
+            DateTime before = DateTime::from_unix(DateTime::to_unix(&resp.produced_at) - 7200);
+            check(r, status_name(OcspResponse::status(&resp, &leaf, &root, &policy, &before)) == "absent", &sprintf("%v: a response from the future", fam));
+            DateTime after = DateTime::from_unix(DateTime::to_unix(&resp.produced_at) + 8 * 86400);
+            check(r, status_name(OcspResponse::status(&resp, &leaf, &root, &policy, &after)) == "absent", &sprintf("%v: a response past its next update", fam));
+            CertPolicy narrow_policy = if (fam == "p384") { CertPolicy::cnsa2() } else { CertPolicy::cnsa1() };
+            check(r, status_name(OcspResponse::status(&resp, &leaf, &root, &narrow_policy, &now)) == "absent", &sprintf("%v: a signature the policy does not list", fam));
+        },
+        Err(_)   : check(r, false, &sprintf("%v: two.der parses", fam)),
+    }
+    // Every proper prefix is refused; with any one bit changed in the signed part or the signature the
+    // response never gives a status.
+    der = Result::unwrap(read_bytes(&path_of(&r.extra, &sprintf("ocsp_%v/nocerts.der", fam))));
+    usize parsed = 0;
+    for (usize n = 0; n < Vec::len(&der); n += 1)
+    {
+        if (Result::is_ok(&OcspResponse::parse(&der[0..n])))
+        {
+            parsed += 1;
+        }
+    }
+    check(r, parsed == 0, &sprintf("%v: %v proper prefixes of a response parse", fam, parsed));
+    usize believed = 0;
+    for (usize i = 0; i < Vec::len(&der); i += 1)
+    {
+        Vec<u8> bad = Vec::clone(&der);
+        bad[i] = bad[i] ^ narrow<u8>(1 << narrow<u32>(i % 8));
+        if (Ok(resp) = OcspResponse::parse(&bad))
+        {
+            if (status_name(OcspResponse::status(&resp, &leaf, &root, &policy, &now)) != "absent")
+            {
+                believed += 1;
+                if (believed < 4)
+                {
+                    printf("  %v: a flip at byte %v of %v is believed\n", fam, i, Vec::len(&der));
+                }
+            }
+        }
+    }
+    check(r, believed == 0, &sprintf("%v: %v one-bit changes of a response are believed", fam, believed));
+}
+
+fn x4(ref<Run, exclusive> r)
+{
+    ocsp_family(r, "p384", "standard");
+    ocsp_family(r, "rsa3072", "standard");
+    ocsp_family(r, "mldsa87", "standard");
+    ocsp_family(r, "mldsa87ec", "standard");
+    // The signature on a response follows the policy.
+    ocsp_family(r, "p384", "cnsa1");
+    ocsp_family(r, "rsa3072", "cnsa1");
+    ocsp_family(r, "p384", "ism");
+    ocsp_family(r, "mldsa87", "ism");
+    stapled(r, "mldsa87", "full.pem", "ocsp_good.der", "cnsa2", "ok+status");
+    stapled(r, "mldsa87", "full.pem", "ocsp_good_sha256.der", "cnsa2", "ok+status");
+    stapled(r, "mldsa87", "full.pem", "ocsp_delegated.der", "cnsa2", "ok+status");
+    stapled(r, "mldsa87", "full.pem", "ocsp_stale.der", "cnsa2", "StatusUnknown");
+    stapled(r, "mldsa87", "full.pem", "ocsp_wrong.der", "cnsa2", "StatusUnknown");
+    stapled(r, "mldsa87", "full.pem", "ocsp_noeku.der", "cnsa2", "StatusUnknown");
+    stapled(r, "mldsa87", "revoked_full.pem", "ocsp_revoked.der", "cnsa2", "Revoked");
+    // A delegated responder with a P-256 key is not one cnsa2 accepts.
+    stapled(r, "mldsa87", "full.pem", "extra:ocsp_mldsa87/oldresp.der", "cnsa2", "StatusUnknown");
+    // A response signed with SHA-1 is never used.
+    if (Result::is_ok(&read_bytes(&path_of(&r.extra, "ocsp_p384/sha1.der"))))
+    {
+        stapled(r, "p384", "full.pem", "extra:ocsp_p384/sha1.der", "standard", "ok");
+        stapled(r, "p384", "full.pem", "extra:ocsp_p384/sha1.der", "standard+status", "StatusUnknown");
+    }
+    ocsp_extra(r, "p384");
+    ocsp_extra(r, "mldsa87");
+    // A staple covers the leaf only: under an intermediate, status is not established for the path.
+    stapled(r, "p384", "full.pem", "ocsp_good.der", "standard", "ok+status");
+    // A responder's error, and other things that are not a response.
+    array<u8, 5> unauthorized = [0x30, 0x03, 0x0a, 0x01, 0x06];
+    check(r, Result::is_err(&OcspResponse::parse(&unauthorized)), "a responder's error is not a response");
+    Vec<u8> empty = Vec::new();
+    check(r, Result::is_err(&OcspResponse::parse(&empty)), "nor is nothing");
+    Vec<u8> good = Result::unwrap(read_bytes(&path_of(&r.certs, "p384/ocsp_good.der")));
+    Vec::push(&mut good, 0);
+    check(r, Result::is_err(&OcspResponse::parse(&good)), "nor a response with a byte after it");
+}
+
+// A chain with CRLs. `leaf` and `root` are under CERTS, or under EXTRA with the prefix `extra:`; so is each of
+// `crls` (separated by `;`).
+fn where_of(ref<Run, exclusive> r, StringView name) : String
+{
+    match (StringView::strip_prefix(name, "extra:"))
+    {
+        Some(rest) : path_of(&r.extra, rest),
+        None       : path_of(&r.certs, name),
+    }
+}
+
+fn with_crls(ref<Run, exclusive> r, StringView leaf, StringView root, StringView crls, StringView policy, StringView want)
+{
+    Case c = case_of(&where_of(r, leaf), &where_of(r, root), policy);
+    String list = String::new();
+    foreach (name in StringView::split(crls, ";"))
+    {
+        if (StringView::len(&list) > 0)
+        {
+            String::append(&mut list, ";");
+        }
+        String::append(&mut list, &where_of(r, name));
+    }
+    c.crls = list;
+    expect(r, &c, want, &sprintf("%v with %v under %v", leaf, crls, policy));
+}
+
+fn crl_family(ref<Run, exclusive> r, StringView fam, StringView policy)
+{
+    String with_status = sprintf("%v+status", policy);
+    String full = sprintf("%v/full.pem", fam);
+    String revoked = sprintf("%v/revoked_full.pem", fam);
+    String root = sprintf("%v/root.pem", fam);
+    String crl = sprintf("%v/crl.pem", fam);
+    // Good and revoked, from PEM and from DER.
+    with_crls(r, &full, &root, &crl, policy, "ok+status");
+    with_crls(r, &full, &root, &sprintf("%v/crl.der", fam), policy, "ok+status");
+    with_crls(r, &revoked, &root, &crl, policy, "Revoked");
+    with_crls(r, &revoked, &root, &sprintf("%v/crl.der", fam), policy, "Revoked");
+    // Expired, with a bad signature, of another issuer: not used.
+    with_crls(r, &full, &root, &sprintf("%v/crl_expired.pem", fam), policy, "ok");
+    with_crls(r, &revoked, &root, &sprintf("%v/crl_expired.pem", fam), policy, "ok");
+    with_crls(r, &full, &root, &sprintf("%v/crl_badsig.der", fam), policy, "ok");
+    with_crls(r, &revoked, &root, &sprintf("%v/crl_badsig.der", fam), policy, "ok");
+    String foreign = if (fam == "rsa3072") { "p384/crl.pem" } else { "rsa3072/crl.pem" };
+    with_crls(r, &full, &root, &foreign, policy, "ok");
+    // Among others, the usable list decides.
+    String many = sprintf("%v;%v/crl_expired.pem;%v/crl_badsig.der;%v", &foreign, fam, fam, &crl);
+    with_crls(r, &full, &root, &many, policy, "ok+status");
+    with_crls(r, &revoked, &root, &many, policy, "Revoked");
+    if (policy == "standard")
+    {
+        with_crls(r, &full, &root, &crl, &with_status, "ok+status");
+        with_crls(r, &revoked, &root, &crl, &with_status, "Revoked");
+        with_crls(r, &full, &root, &sprintf("%v/crl_expired.pem", fam), &with_status, "StatusUnknown");
+        with_crls(r, &full, &root, &sprintf("%v/crl_badsig.der", fam), &with_status, "StatusUnknown");
+        with_crls(r, &full, &root, &foreign, &with_status, "StatusUnknown");
+    }
+    // A CRL and a staple together: revoked by either is revoked.
+    Case c = case_of(&path_of(&r.certs, &revoked), &path_of(&r.certs, &root), policy);
+    c.crls = path_of(&r.certs, &crl);
+    c.staple = path_of(&r.certs, &sprintf("%v/ocsp_good.der", fam));
+    expect(r, &c, "Revoked", &sprintf("%v: revoked by the CRL, with a staple for another certificate", fam));
+    c.leaf = path_of(&r.certs, &full);
+    expect(r, &c, "ok+status", &sprintf("%v: good by the CRL and by the staple", fam));
+    c.crls = path_of(&r.certs, &sprintf("%v/crl_expired.pem", fam));
+    expect(r, &c, "ok+status", &sprintf("%v: good by the staple, the CRL expired", fam));
+}
+
+fn crl_odd(ref<Run, exclusive> r, StringView fam)
+{
+    String full = sprintf("%v/full.pem", fam);
+    String revoked = sprintf("%v/revoked_full.pem", fam);
+    String root = sprintf("%v/root.pem", fam);
+    // Unusable forms: nothing is established, and the certificate they list is not refused by them.
+    foreach (kind in ["crit", "delta", "indirect", "reasons", "scope_c", "scope_ca", "entry_crit", "entry_issuer", "list_crit"])
+    {
+        String crl = sprintf("extra:crl_%v/%v.der", fam, kind);
+        with_crls(r, &full, &root, &crl, "standard", "ok");
+        with_crls(r, &full, &root, &crl, "standard+status", "StatusUnknown");
+        with_crls(r, &revoked, &root, &crl, "standard", "ok");
+    }
+    // Usable: an unknown extension that is not critical, a list limited to end-entity certificates, Go's.
+    foreach (kind in ["noncrit", "scope_user", "go", "list_noncrit"])
+    {
+        String crl = sprintf("extra:crl_%v/%v.der", fam, kind);
+        with_crls(r, &full, &root, &crl, "standard+status", "ok+status");
+        with_crls(r, &revoked, &root, &crl, "standard", "Revoked");
+    }
+    with_crls(r, &full, &root, &sprintf("extra:crl_%v/go_empty.der", fam), "standard+status", "ok+status");
+    with_crls(r, &revoked, &root, &sprintf("extra:crl_%v/go_empty.der", fam), "standard+status", "ok+status");
+    // The functions themselves.
+    Certificate leaf = cert_of(&path_of(&r.certs, &revoked));
+    Certificate issuer = cert_of(&path_of(&r.certs, &root));
+    CertPolicy policy = CertPolicy::standard();
+    DateTime now = DateTime::now();
+    Vec<u8> der = Result::unwrap(read_bytes(&path_of(&r.extra, &sprintf("crl_%v/go.der", fam))));
+    match (Crl::parse(&der))
+    {
+        Ok(crl) :
+        {
+            check(r, Vec::len(&crl.revoked) == 1 && slice_eq(&crl.revoked[0].serial, &leaf.serial) && !crl.unusable, &sprintf("%v: the list's one entry", fam));
+            check(r, slice_eq(&crl.issuer, &issuer.subject) && Option::is_some(&crl.next_update), &sprintf("%v: the list's issuer and next update", fam));
+            check(r, status_name(Crl::status(&crl, &leaf, &issuer, &policy, &now)) == "revoked", &sprintf("%v: Crl::status", fam));
+            DateTime before = DateTime::from_unix(DateTime::to_unix(&crl.this_update) - 60);
+            check(r, status_name(Crl::status(&crl, &leaf, &issuer, &policy, &before)) == "absent", &sprintf("%v: a list from the future", fam));
+            DateTime after = DateTime::from_unix(DateTime::to_unix(&crl.this_update) + 40 * 86400);
+            check(r, status_name(Crl::status(&crl, &leaf, &issuer, &policy, &after)) == "absent", &sprintf("%v: a list past its next update", fam));
+            CertPolicy narrow_policy = if (fam == "p384") { CertPolicy::cnsa2() } else { CertPolicy::cnsa1() };
+            check(r, status_name(Crl::status(&crl, &leaf, &issuer, &narrow_policy, &now)) == "absent", &sprintf("%v: a signature the policy does not list", fam));
+            CrlStore store = CrlStore::new();
+            check(r, status_name(CrlStore::status(&store, &leaf, &issuer, &policy, &now)) == "absent", &sprintf("%v: an empty store", fam));
+            CrlStore::add(&mut store, crl);
+            check(r, status_name(CrlStore::status(&store, &leaf, &issuer, &policy, &now)) == "revoked", &sprintf("%v: CrlStore::status", fam));
+        },
+        Err(_)  : check(r, false, &sprintf("%v: go.der parses", fam)),
+    }
+    // Every proper prefix is refused; with any one bit changed the list either is not used or still says
+    // what it said (a change outside the signed part and the signature: there is none in a CRL).
+    usize parsed = 0;
+    for (usize n = 0; n < Vec::len(&der); n += 1)
+    {
+        if (Result::is_ok(&Crl::parse(&der[0..n])))
+        {
+            parsed += 1;
+        }
+    }
+    check(r, parsed == 0, &sprintf("%v: %v proper prefixes of a CRL parse", fam, parsed));
+    usize believed = 0;
+    for (usize i = 0; i < Vec::len(&der); i += 1)
+    {
+        Vec<u8> bad = Vec::clone(&der);
+        bad[i] = bad[i] ^ narrow<u8>(1 << narrow<u32>(i % 8));
+        if (Ok(crl) = Crl::parse(&bad))
+        {
+            if (status_name(Crl::status(&crl, &leaf, &issuer, &policy, &now)) != "absent")
+            {
+                believed += 1;
+                if (believed < 4)
+                {
+                    printf("  %v: a flip at byte %v of %v is believed\n", fam, i, Vec::len(&der));
+                }
+            }
+        }
+    }
+    check(r, believed == 0, &sprintf("%v: %v one-bit changes of a CRL are believed", fam, believed));
+}
+
+fn x3(ref<Run, exclusive> r)
+{
+    crl_family(r, "p384", "standard");
+    crl_family(r, "rsa3072", "standard");
+    crl_family(r, "mldsa87", "standard");
+    crl_family(r, "mldsa87ec", "standard");
+    crl_family(r, "p384", "cnsa1");
+    crl_family(r, "rsa3072", "cnsa1");
+    crl_family(r, "mldsa87", "ism");
+    with_crls(r, "mldsa87/full.pem", "mldsa87/root.pem", "mldsa87/crl.pem", "cnsa2", "ok+status");
+    with_crls(r, "mldsa87/revoked_full.pem", "mldsa87/root.pem", "mldsa87/crl.pem", "cnsa2", "Revoked");
+    with_crls(r, "mldsa87/full.pem", "mldsa87/root.pem", "mldsa87/crl_expired.pem", "cnsa2", "StatusUnknown");
+    with_crls(r, "mldsa87/full.pem", "mldsa87/root.pem", "mldsa87/crl_badsig.der", "cnsa2", "StatusUnknown");
+    with_crls(r, "mldsa87/full.pem", "mldsa87/root.pem", "mldsa87ec/crl.pem", "cnsa2", "StatusUnknown");
+    crl_odd(r, "p384");
+    crl_odd(r, "mldsa87");
+    // The issuer's name under another key: its list says the leaf is revoked, and is not believed.
+    with_crls(r, "p384/full.pem", "p384/root.pem", "extra:samename/crl.der", "standard", "ok");
+    with_crls(r, "p384/full.pem", "p384/root.pem", "extra:samename/crl.der", "standard+status", "StatusUnknown");
+    with_crls(r, "p384/full.pem", "p384/root.pem", "extra:samename/crl.der;p384/crl.pem", "standard+status", "ok+status");
+    // Scope: a list limited to the distribution point a.crl covers a certificate that names it, and no other.
+    with_crls(r, "extra:scope/leaf.pem", "extra:scope/root.pem", "extra:scope/scope_a.der", "standard+status", "ok+status");
+    with_crls(r, "extra:scope/revoked.pem", "extra:scope/root.pem", "extra:scope/scope_a.der", "standard", "Revoked");
+    with_crls(r, "extra:scope/plain.pem", "extra:scope/root.pem", "extra:scope/scope_a.der", "standard+status", "StatusUnknown");
+    with_crls(r, "extra:scope/revoked_plain.pem", "extra:scope/root.pem", "extra:scope/scope_a.der", "standard", "ok");
+    with_crls(r, "extra:scope/leaf.pem", "extra:scope/root.pem", "extra:scope/scope_c.der", "standard+status", "StatusUnknown");
+    with_crls(r, "extra:scope/leaf.pem", "extra:scope/root.pem", "extra:scope/scope_ca.der", "standard+status", "StatusUnknown");
+    with_crls(r, "extra:scope/plain.pem", "extra:scope/root.pem", "extra:scope/scope_user.der", "standard+status", "ok+status");
+    with_crls(r, "extra:scope/revoked_plain.pem", "extra:scope/root.pem", "extra:scope/crlext.der", "standard", "Revoked");
+    with_crls(r, "extra:scope/revoked_plain.pem", "extra:scope/root.pem", "extra:scope/scope_a.der;extra:scope/crlext.der", "standard", "Revoked");
+    // An issuer whose key usage does not let it sign CRLs.
+    with_crls(r, "extra:nocrlsign/leaf.pem", "extra:nocrlsign/root.pem", "extra:nocrlsign/crl.der", "standard", "ok");
+    with_crls(r, "extra:nocrlsign/leaf.pem", "extra:nocrlsign/root.pem", "extra:nocrlsign/crl.der", "standard+status", "StatusUnknown");
+    // A path with an intermediate: status is established when every certificate below the root has it.
+    with_crls(r, "extra:inter/full.pem", "extra:inter/root.pem", "extra:inter/int_crl.der", "standard", "ok");
+    with_crls(r, "extra:inter/full.pem", "extra:inter/root.pem", "extra:inter/int_crl.der", "standard+status", "StatusUnknown");
+    with_crls(r, "extra:inter/full.pem", "extra:inter/root.pem", "extra:inter/root_crl.der", "standard+status", "StatusUnknown");
+    with_crls(r, "extra:inter/full.pem", "extra:inter/root.pem", "extra:inter/int_crl.der;extra:inter/root_crl.der", "standard+status", "ok+status");
+    with_crls(r, "extra:inter/full.pem", "extra:inter/root.pem", "extra:inter/int_crl.der;extra:inter/root_crl_revoking.der", "standard", "Revoked");
+    with_crls(r, "extra:inter/full.pem", "extra:inter/root.pem", "extra:inter/root_crl_revoking.der", "standard", "Revoked");
+    // PEM text with several lists and other blocks.
+    String text = Result::unwrap(read_file(&path_of(&r.certs, "p384/crl.pem")));
+    String::append(&mut text, &Result::unwrap(read_file(&path_of(&r.certs, "p384/root.pem"))));
+    String::append(&mut text, &Result::unwrap(read_file(&path_of(&r.certs, "mldsa87/crl.pem"))));
+    String::append(&mut text, "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n");
+    check(r, Vec::len(&crls_from_pem(&text)) == 2, "two lists in PEM text among other blocks");
+    check(r, Vec::len(&CrlStore::from_pem(&text).crls) == 2, "CrlStore::from_pem");
+    Vec<u8> empty = Vec::new();
+    check(r, Result::is_err(&Crl::parse(&empty)), "nothing is not a CRL");
+    check(r, Result::is_err(&Crl::parse(&cert_of(&path_of(&r.certs, "p384/root.pem")).der)), "nor is a certificate");
+}
+
+// X5: classical keys with their secret parts in SecretBytes read, write, copy and sign as before.
+fn x5(ref<Run, exclusive> r)
+{
+    foreach (fam in ["p256", "p384", "rsa2048", "rsa3072", "ed25519", "mldsa65"])
+    {
+        Certificate leaf = cert_of(&path_of(&r.certs, &sprintf("%v/leaf.pem", fam)));
+        String pem = Result::unwrap(read_file(&path_of(&r.certs, &sprintf("%v/leaf.key", fam))));
+        match (PrivateKey::from_pem(&pem))
+        {
+            Ok(key) :
+            {
+                Vec<u8> a = Option::unwrap(CertKey::to_der(&PrivateKey::public_key(&key)));
+                Vec<u8> b = Option::unwrap(CertKey::to_der(&leaf.key));
+                check(r, slice_eq(&a, &b), &sprintf("%v: the key is the certificate's", fam));
+                String written = PrivateKey::to_pem(&key);
+                PrivateKey copy = PrivateKey::clone(&key);
+                check(r, PrivateKey::to_pem(&copy) == written, &sprintf("%v: a copy writes the same", fam));
+                match (PrivateKey::from_pem(&written))
+                {
+                    Ok(again) :
+                    {
+                        check(r, PrivateKey::to_pem(&again) == written, &sprintf("%v: written, read and written again", fam));
+                        Vec<u8> der = PrivateKey::to_der(&again);
+                        check(r, Result::is_ok(&PrivateKey::from_der(&der)), &sprintf("%v: from_der of to_der", fam));
+                        // The scheme the family's own certificates are signed with suits its key.
+                        SignatureScheme scheme = leaf.scheme;
+                        match (sign(&again, &scheme, b"signed text"))
+                        {
+                            Some(sig) :
+                            {
+                                check(r, verify_signature(&leaf.key, &scheme, b"signed text", &sig), &sprintf("%v: the signature verifies", fam));
+                                check(r, !verify_signature(&leaf.key, &scheme, b"signed texT", &sig), &sprintf("%v: not another message", fam));
+                            },
+                            None      : check(r, false, &sprintf("%v: sign", fam)),
+                        }
+                    },
+                    Err(_)    : check(r, false, &sprintf("%v: the written key is read", fam)),
+                }
+            },
+            Err(_)  : check(r, false, &sprintf("%v: the key is read", fam)),
+        }
+    }
+    // The secret parts are SecretBytes of the right length.
+    PrivateKey ec = Result::unwrap(PrivateKey::from_pem(&Result::unwrap(read_file(&path_of(&r.certs, "p384/leaf.key")))));
+    match (&ec)
+    {
+        PrivateKey::EcPrivate(k) : check(r, SecretBytes::len(&k.scalar) == 48, "a P-384 scalar of 48 bytes"),
+        _                        : check(r, false, "an EC key"),
+    }
+    PrivateKey ed = Result::unwrap(PrivateKey::from_pem(&Result::unwrap(read_file(&path_of(&r.certs, "ed25519/leaf.key")))));
+    match (&ed)
+    {
+        PrivateKey::Ed25519Private(k) : check(r, SecretBytes::len(k) == 32, "an Ed25519 seed of 32 bytes"),
+        _                             : check(r, false, "an Ed25519 key"),
+    }
+    check(r, PrivateKey::to_pem(&ed) == Result::unwrap(read_file(&path_of(&r.certs, "ed25519/leaf.key"))), "an Ed25519 key is written as OpenSSL wrote it");
+}
+
+fn wanted(ref<Vec<String>, shared> items, StringView item) : bool
+{
+    foreach (i in items)
+    {
+        if (*i == item)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn main() : u8
+{
+    if (arg_count() < 2)
+    {
+        eprintf("usage: xtest CERTS EXTRA [ITEM...]\n");
+        return 2;
+    }
+    Run r = Run { .certs = Result::unwrap(arg(0)), .extra = Result::unwrap(arg(1)), .ran = 0, .failed = 0 };
+    bool all = arg_count() == 2;
+    Vec<String> items = Vec::new();
+    for (usize i = 2; i < arg_count(); i += 1)
+    {
+        Vec::push(&mut items, Result::unwrap(arg(i)));
+    }
+    if (all || wanted(&items, "x1"))
+    {
+        x1(&mut r);
+    }
+    if (all || wanted(&items, "x2"))
+    {
+        x2(&mut r);
+    }
+    if (all || wanted(&items, "x4"))
+    {
+        x4(&mut r);
+    }
+    if (all || wanted(&items, "x3"))
+    {
+        x3(&mut r);
+    }
+    if (all || wanted(&items, "x5"))
+    {
+        x5(&mut r);
+    }
+    printf("xtest: %v checks, %v failed\n", r.ran, r.failed);
+    if (r.failed == 0) { 0 } else { 1 }
+}
