@@ -1,0 +1,1171 @@
+// Values as nodes (D-0342's follow-on, stage 1): a C expression the lowering
+// writes, kept as a node beside its text, so that a pass can see inside it
+// (which names it reads, whether it reads memory, may fault, calls). A
+// value's text is still what the lowering writes; the node is built from the
+// same pieces by the constructor that writes the text, and printing the node
+// gives the text again, byte for byte (`COBALTC_PROTO=vcheck` compares the
+// two at every construction).
+//
+// A body's values lie in one pool (`Fx::vals`), made with the body and
+// dropped with it. A value is known by its text: the pool maps the text's
+// hash to the node, so that a constructor finds its operands' nodes from
+// their texts (a `V`'s `c`), and a statement's operand is found the same way.
+// The same text is one value wherever it stands: what a text reads, and how
+// it is printed, does not depend on where it is written.
+//
+// A node is its kind, its flags (what it and its operands do), and a
+// template: its text with each operand's text replaced by the byte 1, the
+// operands in their order in `kids`.
+
+import std;
+
+// What a value is (`VNode::kind`).
+// A text no constructor built: an operand whose place is not converted yet.
+export const u8 VK_RAW = 0;
+// A local or a parameter of the body.
+export const u8 VK_LOCAL = 1;
+// A name that is no local: a static, a string literal's table, a function.
+export const u8 VK_GLOBAL = 2;
+// A constant: a number, a cast number, `NULL`, a character.
+export const u8 VK_CONST = 3;
+// `B.f` (a field of a value).
+export const u8 VK_FIELD = 4;
+// `B->f`, `(*P)`, `*P`: memory through a pointer.
+export const u8 VK_DEREF = 5;
+// `&X`.
+export const u8 VK_ADDR = 6;
+// `B[I]`.
+export const u8 VK_INDEX = 7;
+// `((T)X)`.
+export const u8 VK_CAST = 8;
+// `!X`, `-X`, `~X`.
+export const u8 VK_UNARY = 9;
+// `(A op B)` and the like.
+export const u8 VK_BINARY = 10;
+// A call of a function or of a runtime entry that may call back, fault or
+// write memory.
+export const u8 VK_CALL = 11;
+// A call that does none of that (a pure runtime helper).
+export const u8 VK_PURE_CALL = 12;
+// A checked operation: a statement expression that faults when the
+// operation's check fails.
+export const u8 VK_CHECKED = 13;
+// A compound literal or an initialiser list: `((cb_str){ p, n })`, `{ a, b }`.
+export const u8 VK_COMPOUND = 14;
+// A call's arguments, `a, b, c`.
+export const u8 VK_ARGS = 15;
+// `C ? A : B`.
+export const u8 VK_COND = 16;
+// A hand-written C fragment a site writes as it stands (a constant
+// compound literal, a runtime macro's argument list): no operand of the
+// body's in it (`COBALTC_PROTO=vcheck` says where one is), and the flags the
+// site declares (`vopaque`), not read off its text.
+export const u8 VK_OPAQUE = 17;
+export const usize VK_COUNT = 18;
+
+// `VNode::flags`: what evaluating the value may do.
+export const u8 VF_MEM = 1;
+export const u8 VF_FAULT = 2;
+export const u8 VF_CALL = 4;
+export const u8 VF_SIDE = 8;
+// Some part of it is a text no constructor built (`VK_RAW`).
+export const u8 VF_RAW = 16;
+// An assignment written in it (`=`, `OP=`, `++`, `--`), a statement
+// expression (`({`), an empty `[]` (a compound literal's array type).
+export const u8 VF_ASSIGN = 32;
+export const u8 VF_SEXPR = 64;
+export const u8 VF_EMPTY_INDEX = 128;
+
+// `VPool::mode`.
+export const u8 VM_PLAIN = 0;
+export const u8 VM_STATS = 1;
+export const u8 VM_CHECK = 2;
+
+export fn vk_name(u8 k) : str
+{
+    if (k == VK_RAW) { return "raw"; }
+    if (k == VK_LOCAL) { return "local"; }
+    if (k == VK_GLOBAL) { return "global"; }
+    if (k == VK_CONST) { return "const"; }
+    if (k == VK_FIELD) { return "field"; }
+    if (k == VK_DEREF) { return "deref"; }
+    if (k == VK_ADDR) { return "addr"; }
+    if (k == VK_INDEX) { return "index"; }
+    if (k == VK_CAST) { return "cast"; }
+    if (k == VK_UNARY) { return "unary"; }
+    if (k == VK_BINARY) { return "binary"; }
+    if (k == VK_CALL) { return "call"; }
+    if (k == VK_PURE_CALL) { return "pure-call"; }
+    if (k == VK_CHECKED) { return "checked"; }
+    if (k == VK_COMPOUND) { return "compound"; }
+    if (k == VK_ARGS) { return "args"; }
+    if (k == VK_COND) { return "cond"; }
+    if (k == VK_OPAQUE) { return "opaque"; }
+    "?"
+}
+
+// The flags a kind gives a value by itself (its operands add theirs).
+fn own_flags(u8 k) : u8
+{
+    if (k == VK_RAW)
+    {
+        return VF_MEM | VF_FAULT | VF_CALL | VF_SIDE | VF_RAW;
+    }
+    if (k == VK_GLOBAL || k == VK_DEREF || k == VK_INDEX)
+    {
+        return VF_MEM;
+    }
+    if (k == VK_CALL)
+    {
+        return VF_MEM | VF_FAULT | VF_CALL | VF_SIDE;
+    }
+    if (k == VK_CHECKED)
+    {
+        return VF_FAULT;
+    }
+    0
+}
+
+// The flags the literal parts of a template give (a site's format, the
+// operands' places marked by byte 1): memory through `->`, `[` or `*`, a call
+// where a name meets `(` (but `sizeof`), a fault where it divides or is a
+// statement expression, a side effect where it assigns.
+fn lit_flags(slice<u8, shared> t, usize from, usize to) : u8
+{
+    u8 f = 0;
+    usize i = from;
+    while (i < to)
+    {
+        u8 c = t[i];
+        bool idc = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' || (c >= b'0' && c <= b'9');
+        if (idc)
+        {
+            usize s = i;
+            while (i < to && ((t[i] >= b'a' && t[i] <= b'z') || (t[i] >= b'A' && t[i] <= b'Z') || t[i] == b'_' || (t[i] >= b'0' && t[i] <= b'9')))
+            {
+                i += 1;
+            }
+            usize k = i;
+            while (k < to && t[k] == b' ')
+            {
+                k += 1;
+            }
+            bool sz = i - s == 6 && t[s] == b's' && t[s + 1] == b'i' && t[s + 2] == b'z' && t[s + 3] == b'e' && t[s + 4] == b'o' && t[s + 5] == b'f';
+            if (k < to && t[k] == b'(' && !sz && !(t[s] >= b'0' && t[s] <= b'9'))
+            {
+                f = f | VF_MEM | VF_FAULT | VF_CALL | VF_SIDE;
+            }
+            continue;
+        }
+        if (c == b'-' && i + 1 < to && t[i + 1] == b'>')
+        {
+            f = f | VF_MEM;
+        }
+        else if (c == b'[')
+        {
+            f = f | VF_MEM;
+            if (i + 1 < to && t[i + 1] == b']')
+            {
+                f = f | VF_EMPTY_INDEX;
+            }
+        }
+        else if (c == b'*' && !(i + 1 < to && (t[i + 1] == b')' || t[i + 1] == b'*')))
+        {
+            f = f | VF_MEM;
+        }
+        else if (c == b'/' || c == b'%')
+        {
+            f = f | VF_FAULT;
+        }
+        else if (c == b'(' && i + 1 < to && t[i + 1] == b'{')
+        {
+            f = f | VF_FAULT | VF_SIDE | VF_SEXPR;
+        }
+        else if (c == b'=' && !(i + 1 < to && t[i + 1] == b'=') && !(i > from && (t[i - 1] == b'=' || t[i - 1] == b'!' || t[i - 1] == b'<' || t[i - 1] == b'>')))
+        {
+            f = f | VF_SIDE | VF_ASSIGN;
+        }
+        else if (c == b'=' && i > from && (t[i - 1] == b'<' || t[i - 1] == b'>') && i > from + 1 && t[i - 2] == t[i - 1])
+        {
+            f = f | VF_ASSIGN;
+        }
+        else if ((c == b'+' && i + 1 < to && t[i + 1] == b'+') || (c == b'-' && i + 1 < to && t[i + 1] == b'-'))
+        {
+            f = f | VF_SIDE | VF_ASSIGN;
+        }
+        i += 1;
+    }
+    f
+}
+
+// One value. Its text is `len` bytes with the hash `h`; its template lies in
+// the pool's `tmpl` at `t_off`, `t_len` bytes; its operands are `kids[k_off]`
+// and the `nk - 1` after it (ids, from 1).
+export struct VNode
+{
+    export u64 h;
+    export u32 len;
+    export u32 t_off;
+    export u32 t_len;
+    export u32 k_off;
+    export u16 nk;
+    export u8 kind;
+    export u8 flags;
+}
+
+// A body's values. A value's id is its place in `nodes` from 1 (0: none).
+export struct VPool
+{
+    export Vec<VNode> nodes;
+    export Vec<u32> kids;
+    export String tmpl;
+    export HashMap<u64, u32> by;
+    export u8 mode;
+    // `COBALTC_PROTO=stats`: the statements' operands, those built as values
+    // whole, those built with a raw part, and the raw ones by shape.
+    export usize ops;
+    export usize built;
+    export usize partial;
+    export HashMap<String, usize> raw;
+    // The values built, by kind (stats).
+    export Vec<usize> kinds;
+    // The fold is on: a statement names its operands' values (`vref`,
+    // `vpart`, `vlist`), so that the fold reads them and not the text.
+    export bool track;
+    // The templates of the argument lists `vlist` makes, by their number of
+    // arguments (0: not made yet).
+    export Vec<u32> list_t;
+}
+
+export fn vpool_new() : VPool
+{
+    VPool {
+        .nodes = Vec::new(),
+        .kids = Vec::new(),
+        .tmpl = String::new(),
+        .by = HashMap::new(),
+        .mode = VM_PLAIN,
+        .ops = 0,
+        .built = 0,
+        .partial = 0,
+        .raw = HashMap::new(),
+        .kinds = Vec::new(),
+        .track = false,
+        .list_t = Vec::new(),
+    }
+}
+
+// FNV-1a over the text's bytes.
+fn text_hash(StringView s) : u64
+{
+    u64 h = 14695981039346656037;
+    foreach (b in StringView::as_bytes(s))
+    {
+        h = wrapping_mul(h ^ widen<u64>(*b), 1099511628211);
+    }
+    h
+}
+
+// The value whose text is `s`, if one was built (0: none).
+export fn vfind(ref<VPool, shared> p, StringView s) : u32
+{
+    if (Vec::len(&p.nodes) == 0)
+    {
+        return 0;
+    }
+    u64 h = text_hash(s);
+    match (HashMap::get(&p.by, h))
+    {
+        Some(id) :
+        {
+            if (widen<usize>(p.nodes[widen<usize>(*id) - 1].len) == StringView::len(s))
+            {
+                return *id;
+            }
+            0
+        },
+        None     : 0,
+    }
+}
+
+export fn vnode(ref<VPool, shared> p, u32 id) : VNode
+{
+    p.nodes[widen<usize>(id) - 1]
+}
+
+// A node for the text `s` (hash `h`) made of the template `tmpl[t0..]` and
+// the operands `kids[k0..]`, unless the text has one already; the template
+// and operands are dropped then.
+fn settle(ref<VPool, exclusive> p, u8 kind, StringView s, u64 h, usize t0, usize k0) : u32
+{
+    match (HashMap::get(&p.by, h))
+    {
+        Some(id) :
+        {
+            u32 got = *id;
+            if (widen<usize>(p.nodes[widen<usize>(got) - 1].len) == StringView::len(s))
+            {
+                String::truncate(&mut p.tmpl, t0);
+                Vec::truncate(&mut p.kids, k0);
+                return got;
+            }
+        },
+        None     : {},
+    }
+    u8 flags = own_flags(kind);
+    if (kind != VK_RAW && kind != VK_LOCAL && kind != VK_CONST && kind != VK_GLOBAL)
+    {
+        flags = flags | lit_flags(StringView::as_bytes(&p.tmpl), t0, StringView::len(&p.tmpl));
+    }
+    for (usize k = k0; k < Vec::len(&p.kids); k += 1)
+    {
+        flags = flags | p.nodes[widen<usize>(p.kids[k]) - 1].flags;
+    }
+    usize tl = StringView::len(&p.tmpl) - t0;
+    usize nk = Vec::len(&p.kids) - k0;
+    if (StringView::len(s) >= 4294967296 || StringView::len(&p.tmpl) >= 4294967296 || nk >= 65536)
+    {
+        return 0;
+    }
+    Vec::push(
+        &mut p.nodes,
+        VNode {
+            .h = h,
+            .len = narrow<u32>(StringView::len(s)),
+            .t_off = narrow<u32>(t0),
+            .t_len = narrow<u32>(tl),
+            .k_off = narrow<u32>(k0),
+            .nk = narrow<u16>(nk),
+            .kind = kind,
+            .flags = flags,
+        },
+    );
+    u32 id = narrow<u32>(Vec::len(&p.nodes));
+    HashMap::insert(&mut p.by, h, id);
+    if (p.mode == VM_STATS)
+    {
+        while (Vec::len(&p.kinds) < VK_COUNT)
+        {
+            Vec::push(&mut p.kinds, 0);
+        }
+        p.kinds[widen<usize>(kind)] += 1;
+    }
+    id
+}
+
+// The fragment `s` as a value of its own (`VK_OPAQUE`) with the flags `flags`
+// the site declares. A text seen before as a raw operand becomes this value.
+export fn vopaque(ref<VPool, exclusive> p, StringView s, u8 flags)
+{
+    u32 id = vfind(p, s);
+    if (id != 0)
+    {
+        usize k = widen<usize>(id) - 1;
+        if (p.nodes[k].kind == VK_RAW)
+        {
+            p.nodes[k].kind = VK_OPAQUE;
+            p.nodes[k].flags = flags;
+        }
+        return;
+    }
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, s);
+    u32 got = settle(p, VK_OPAQUE, s, text_hash(s), t0, Vec::len(&p.kids));
+    if (got != 0)
+    {
+        p.nodes[widen<usize>(got) - 1].flags = flags;
+        if (p.mode == VM_CHECK)
+        {
+            vcheck(p, got, s);
+        }
+    }
+}
+
+// The value whose text is `s`: the one built, or a raw one made for it.
+fn operand(ref<VPool, exclusive> p, StringView s) : u32
+{
+    u32 id = vfind(p, s);
+    if (id != 0)
+    {
+        return id;
+    }
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, s);
+    // A constant as a site writes it (`const_text`) is a constant value, as a
+    // statement's constant operand is (`vconst_arg`).
+    u8 kind = if (const_text(s)) { VK_CONST } else { VK_RAW };
+    settle(p, kind, s, text_hash(s), t0, Vec::len(&p.kids))
+}
+
+// A leaf: the text `s` as a value of kind `kind` (a name or a constant).
+export fn vleaf(ref<VPool, exclusive> p, u8 kind, StringView s)
+{
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, s);
+    _ = settle(p, kind, s, text_hash(s), t0, Vec::len(&p.kids));
+}
+
+// The leaf `s` of kind `kind` (`vleaf`), and its id.
+export fn vleaf_id(ref<VPool, exclusive> p, u8 kind, StringView s) : u32
+{
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, s);
+    settle(p, kind, s, text_hash(s), t0, Vec::len(&p.kids))
+}
+
+// A statement's part `s` (a name, an lvalue, a value, a condition) as the
+// value it is, where the fold is on (0 otherwise, and for no text): the one
+// built, or a raw one made for it.
+export fn vpart(ref<VPool, exclusive> p, StringView s) : u32
+{
+    if (!p.track || StringView::len(s) == 0)
+    {
+        return 0;
+    }
+    operand(p, s)
+}
+
+// A statement written under a condition, `s` (with its `;`), as a value,
+// where the fold is on (0 otherwise): the one its text has, or one found by
+// no text made of the text as it stands (a raw one).
+export fn vtext(ref<VPool, exclusive> p, StringView s) : u32
+{
+    if (!p.track || StringView::len(s) == 0)
+    {
+        return 0;
+    }
+    u32 id = vfind(p, s);
+    if (id != 0)
+    {
+        return id;
+    }
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, s);
+    vnew(p, VK_RAW, t0, StringView::len(s), Vec::len(&p.kids), 0, StringView::len(s), VF_MEM | VF_FAULT | VF_CALL | VF_SIDE | VF_RAW)
+}
+
+// A statement's operand `s`: a constant as the site wrote it is a constant
+// value (`vconst_arg`), the operand is counted (`vop`), and it is the
+// statement's part (`vpart`).
+export fn vref(ref<VPool, exclusive> p, StringView s) : u32
+{
+    if (!p.track)
+    {
+        vconst_arg(p, s);
+        vop(p, s);
+        return 0;
+    }
+    // (The text looked up once: the value it has, or a constant made.)
+    u32 id = 0;
+    if (StringView::len(s) > 0)
+    {
+        id = vfind(p, s);
+        if (id == 0 && const_text(s))
+        {
+            id = vleaf_id(p, VK_CONST, s);
+        }
+    }
+    vop(p, s);
+    id
+}
+
+// The arguments whose values are the first `n` of `a0`...`a5`, written
+// `a, b, c`, as one value with no text of its own (it is found by no text):
+// a statement's arguments given apart. One argument is its own value; none,
+// or one unknown, is no value (0).
+export fn vlist(ref<VPool, exclusive> p, usize n, u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5) : u32
+{
+    if (!p.track || n == 0)
+    {
+        return 0;
+    }
+    if (n == 1)
+    {
+        return a0;
+    }
+    usize len = 2 * (n - 1);
+    u8 flags = 0;
+    usize k0 = Vec::len(&p.kids);
+    for (usize i = 0; i < n; i += 1)
+    {
+        u32 a = if (i == 0) { a0 } else if (i == 1) { a1 } else if (i == 2) { a2 } else if (i == 3) { a3 } else if (i == 4) { a4 } else { a5 };
+        if (a == 0)
+        {
+            Vec::truncate(&mut p.kids, k0);
+            return 0;
+        }
+        len += widen<usize>(p.nodes[widen<usize>(a) - 1].len);
+        flags = flags | p.nodes[widen<usize>(a) - 1].flags;
+        Vec::push(&mut p.kids, a);
+    }
+    while (Vec::len(&p.list_t) <= n)
+    {
+        Vec::push(&mut p.list_t, 0);
+    }
+    usize tl = 3 * n - 2;
+    if (p.list_t[n] == 0)
+    {
+        // (A template's place is kept from 1: the pool's first byte is
+        // never a list's.)
+        if (StringView::len(&p.tmpl) == 0)
+        {
+            String::append(&mut p.tmpl, " ");
+        }
+        p.list_t[n] = narrow<u32>(StringView::len(&p.tmpl));
+        for (usize i = 0; i < n; i += 1)
+        {
+            if (i > 0)
+            {
+                String::append(&mut p.tmpl, ", ");
+            }
+            String::push_ascii(&mut p.tmpl, 1);
+        }
+    }
+    vnew(p, VK_ARGS, widen<usize>(p.list_t[n]), tl, k0, n, len, flags)
+}
+
+// A value found by no text (the fold's: a value with another written in an
+// operand's place, an argument list): the template `tmpl[t_off..][..t_len]`,
+// the operands `kids[k_off..][..nk]`, a text of `len` bytes, the flags
+// `flags`. 0 where it does not fit a node.
+export fn vnew(ref<VPool, exclusive> p, u8 kind, usize t_off, usize t_len, usize k_off, usize nk, usize len, u8 flags) : u32
+{
+    if (len >= 4294967296 || t_off + t_len >= 4294967296 || k_off >= 4294967296 || nk >= 65536)
+    {
+        return 0;
+    }
+    Vec::push(
+        &mut p.nodes,
+        VNode {
+            .h = 0,
+            .len = narrow<u32>(len),
+            .t_off = narrow<u32>(t_off),
+            .t_len = narrow<u32>(t_len),
+            .k_off = narrow<u32>(k_off),
+            .nk = narrow<u16>(nk),
+            .kind = kind,
+            .flags = flags,
+        },
+    );
+    narrow<u32>(Vec::len(&p.nodes))
+}
+
+// The text `fmt` makes of its arguments, as `sprintf` with `%s` would, and
+// the value it is: a `%s` is a literal part (a type, an operator, a name the
+// value does not read as a value), a `%e` an operand, whose value is found by
+// its text (`V::c`). `n` arguments, `a0`... in their order; `%L` is `ls`,
+// a list of arguments `vargs` made (`vmake_list`).
+export fn vmake(
+    ref<VPool, exclusive> p,
+    u8 kind,
+    StringView fmt,
+    usize n,
+    StringView a0,
+    StringView a1,
+    StringView a2,
+    StringView a3,
+    StringView a4,
+    StringView ls,
+) : String
+{
+    String out = String::new();
+    // The template and the operands are made apart and put in the pool
+    // last: an operand's own raw value goes into the pool meanwhile.
+    String tm = String::new();
+    Vec<u32> ks = Vec::new();
+    slice<u8, shared> f = StringView::as_bytes(fmt);
+    usize nf = slice_len(f);
+    usize run = 0;
+    usize i = 0;
+    usize arg = 0;
+    while (i < nf)
+    {
+        if (f[i] != b'%' || i + 1 >= nf)
+        {
+            i += 1;
+            continue;
+        }
+        StringView lit = &fmt[run..i];
+        String::append(&mut out, lit);
+        String::append(&mut tm, lit);
+        u8 c = f[i + 1];
+        if (c == b'%')
+        {
+            String::append(&mut out, "%");
+            String::append(&mut tm, "%");
+        }
+        else
+        {
+            StringView a = if (c == b'L') { ls } else if (arg == 0) { a0 } else if (arg == 1) { a1 } else if (arg == 2) { a2 } else if (arg == 3) { a3 } else { a4 };
+            if (c != b'L')
+            {
+                arg += 1;
+            }
+            String::append(&mut out, a);
+            if (c == b'e' || c == b'L')
+            {
+                u32 kid = operand(p, a);
+                Vec::push(&mut ks, kid);
+                String::push_ascii(&mut tm, 1);
+            }
+            else
+            {
+                String::append(&mut tm, a);
+            }
+        }
+        i += 2;
+        run = i;
+    }
+    StringView last = &fmt[run..nf];
+    String::append(&mut out, last);
+    String::append(&mut tm, last);
+    assert(arg == n, "cobc: a value's format takes another number of arguments");
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, &tm);
+    usize k0 = Vec::len(&p.kids);
+    Vec::append(&mut p.kids, ks);
+    u32 id = settle(p, kind, &out, text_hash(&out), t0, k0);
+    if (p.mode == VM_CHECK && id != 0)
+    {
+        vcheck(p, id, &out);
+    }
+    out
+}
+
+// The text `s` as a literal part of a value's format (`vmake`): each `%`
+// doubled. A site that writes constants into a format made at run time (a
+// type's name, a number, an operator's name) passes them through this.
+export fn vesc(StringView s) : String
+{
+    String out = String::new();
+    usize run = 0;
+    slice<u8, shared> b = StringView::as_bytes(s);
+    for (usize i = 0; i < slice_len(b); i += 1)
+    {
+        if (b[i] == b'%')
+        {
+            String::append(&mut out, &s[run..i + 1]);
+            String::append(&mut out, "%");
+            run = i + 1;
+        }
+    }
+    String::append(&mut out, &s[run..slice_len(b)]);
+    out
+}
+
+// `vmake` with any number of operands, `ops`, one at each `%e` of `fmt` in
+// order (no `%s`: the literal parts are in the format, `vesc`).
+export fn vmake_ops(ref<VPool, exclusive> p, u8 kind, StringView fmt, ref<Vec<String>, shared> ops) : String
+{
+    String out = String::new();
+    String tm = String::new();
+    Vec<u32> ks = Vec::new();
+    slice<u8, shared> f = StringView::as_bytes(fmt);
+    usize nf = slice_len(f);
+    usize run = 0;
+    usize i = 0;
+    usize arg = 0;
+    while (i < nf)
+    {
+        if (f[i] != b'%' || i + 1 >= nf)
+        {
+            i += 1;
+            continue;
+        }
+        StringView lit = &fmt[run..i];
+        String::append(&mut out, lit);
+        String::append(&mut tm, lit);
+        u8 c = f[i + 1];
+        if (c == b'%')
+        {
+            String::append(&mut out, "%");
+            String::append(&mut tm, "%");
+        }
+        else
+        {
+            assert(c == b'e' && arg < Vec::len(ops), "cobc: a value's format takes another number of operands");
+            String::append(&mut out, &ops[arg]);
+            u32 kid = operand(p, &ops[arg]);
+            Vec::push(&mut ks, kid);
+            String::push_ascii(&mut tm, 1);
+            arg += 1;
+        }
+        i += 2;
+        run = i;
+    }
+    StringView last = &fmt[run..nf];
+    String::append(&mut out, last);
+    String::append(&mut tm, last);
+    assert(arg == Vec::len(ops), "cobc: a value's format takes another number of operands");
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, &tm);
+    usize k0 = Vec::len(&p.kids);
+    Vec::append(&mut p.kids, ks);
+    u32 id = settle(p, kind, &out, text_hash(&out), t0, k0);
+    if (p.mode == VM_CHECK && id != 0)
+    {
+        vcheck(p, id, &out);
+    }
+    out
+}
+
+// `vmake` with a list of arguments, `args`, at its `%L`: the list is a value
+// of its own (`vargs`), made first.
+export fn vmake_list(
+    ref<VPool, exclusive> p,
+    u8 kind,
+    StringView fmt,
+    usize n,
+    StringView a0,
+    StringView a1,
+    StringView a2,
+    StringView a3,
+    ref<Vec<String>, shared> args,
+) : String
+{
+    String ls = vargs(p, args);
+    vmake(p, kind, fmt, n, a0, a1, a2, a3, "", &ls)
+}
+
+// The arguments `args`, written `a, b, c`, as one value (`VK_ARGS`).
+export fn vargs(ref<VPool, exclusive> p, ref<Vec<String>, shared> args) : String
+{
+    String out = String::new();
+    String tm = String::new();
+    Vec<u32> ks = Vec::new();
+    for (usize i = 0; i < Vec::len(args); i += 1)
+    {
+        if (i > 0)
+        {
+            String::append(&mut out, ", ");
+            String::append(&mut tm, ", ");
+        }
+        String::append(&mut out, &args[i]);
+        u32 kid = operand(p, &args[i]);
+        Vec::push(&mut ks, kid);
+        String::push_ascii(&mut tm, 1);
+    }
+    usize t0 = StringView::len(&p.tmpl);
+    String::append(&mut p.tmpl, &tm);
+    usize k0 = Vec::len(&p.kids);
+    Vec::append(&mut p.kids, ks);
+    u32 id = settle(p, VK_ARGS, &out, text_hash(&out), t0, k0);
+    if (p.mode == VM_CHECK && id != 0)
+    {
+        vcheck(p, id, &out);
+    }
+    out
+}
+
+// The value's text, printed from its node: its template with each operand
+// printed in its place.
+export fn vprint_onto(ref<VPool, shared> p, u32 id, ref<String, exclusive> out)
+{
+    VNode nd = vnode(p, id);
+    usize t = widen<usize>(nd.t_off);
+    usize e = t + widen<usize>(nd.t_len);
+    slice<u8, shared> tb = StringView::as_bytes(&p.tmpl);
+    usize run = t;
+    usize k = widen<usize>(nd.k_off);
+    for (usize i = t; i < e; i += 1)
+    {
+        if (tb[i] == 1)
+        {
+            String::append(out, &p.tmpl[run..i]);
+            vprint_onto(p, p.kids[k], out);
+            k += 1;
+            run = i + 1;
+        }
+    }
+    String::append(out, &p.tmpl[run..e]);
+}
+
+export fn vprint(ref<VPool, shared> p, u32 id) : String
+{
+    String out = String::new();
+    vprint_onto(p, id, &mut out);
+    out
+}
+
+// `COBALTC_PROTO=vcheck`: the value printed from its node is its text, and
+// no literal part of it names a local of the body (an operand written into
+// the format as text, which the value's operands would not show).
+fn vcheck(ref<VPool, shared> p, u32 id, StringView text)
+{
+    String again = vprint(p, id);
+    if (again != text)
+    {
+        eprintf("VALUE-DIFF\t%s\t%s\t%s\n", vk_name(vnode(p, id).kind), text, &again);
+    }
+    VNode nd = vnode(p, id);
+    if (nd.kind == VK_LOCAL || nd.kind == VK_GLOBAL || nd.kind == VK_CONST)
+    {
+        return;
+    }
+    usize t = widen<usize>(nd.t_off);
+    usize e = t + widen<usize>(nd.t_len);
+    match (literal_local(p, t, e))
+    {
+        Some(nm) : eprintf("VALUE-NAME\t%s\t%s\t%s\n", vk_name(nd.kind), &nm, text),
+        None     : {},
+    }
+}
+
+// The first word of the template bytes `tmpl[t..e)` outside an operand's
+// place that is the text of a local value of the pool (not a field's name
+// after `.` or `->`, not inside a literal).
+fn literal_local(ref<VPool, shared> p, usize t, usize e) : Option<String>
+{
+    slice<u8, shared> b = StringView::as_bytes(&p.tmpl);
+    usize i = t;
+    while (i < e)
+    {
+        u8 c = b[i];
+        if (c == b'"' || c == b'\'')
+        {
+            i += 1;
+            while (i < e && b[i] != c)
+            {
+                i += if (b[i] == b'\\') { 2 } else { 1 };
+            }
+            i += 1;
+            continue;
+        }
+        bool start = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_';
+        if (!start)
+        {
+            if (c >= b'0' && c <= b'9')
+            {
+                while (i < e && ((b[i] >= b'a' && b[i] <= b'z') || (b[i] >= b'A' && b[i] <= b'Z') || b[i] == b'_' || (b[i] >= b'0' && b[i] <= b'9')))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        usize s = i;
+        while (i < e && ((b[i] >= b'a' && b[i] <= b'z') || (b[i] >= b'A' && b[i] <= b'Z') || b[i] == b'_' || (b[i] >= b'0' && b[i] <= b'9')))
+        {
+            i += 1;
+        }
+        bool field = (s > t && b[s - 1] == b'.') || (s > t + 1 && b[s - 1] == b'>' && b[s - 2] == b'-');
+        if (!field)
+        {
+            u32 id = vfind(p, &p.tmpl[s..i]);
+            if (id != 0 && vnode(p, id).kind == VK_LOCAL)
+            {
+                return Some(String::copy(&p.tmpl[s..i]));
+            }
+        }
+    }
+    None
+}
+
+// A number in a shape as `N`, so that shapes count alike.
+fn shape_of(StringView s) : String
+{
+    String out = String::new();
+    slice<u8, shared> b = StringView::as_bytes(s);
+    usize n = slice_len(b);
+    usize i = 0;
+    usize run = 0;
+    usize kept = 0;
+    while (i < n && kept < 80)
+    {
+        u8 c = b[i];
+        bool digit = c >= b'0' && c <= b'9';
+        bool after_id = i > 0 && ((b[i - 1] >= b'a' && b[i - 1] <= b'z') || (b[i - 1] >= b'A' && b[i - 1] <= b'Z') || b[i - 1] == b'_');
+        if (digit && !after_id)
+        {
+            String::append(&mut out, &s[run..i]);
+            String::append(&mut out, "N");
+            while (i < n && b[i] >= b'0' && b[i] <= b'9')
+            {
+                i += 1;
+            }
+            run = i;
+            kept += 1;
+            continue;
+        }
+        if (digit)
+        {
+            String::append(&mut out, &s[run..i]);
+            while (i < n && b[i] >= b'0' && b[i] <= b'9')
+            {
+                i += 1;
+            }
+            run = i;
+            kept += 1;
+            continue;
+        }
+        i += 1;
+        kept += 1;
+    }
+    String::append(&mut out, &s[run..i]);
+    out
+}
+
+// Whether `s` is a constant a site writes as it stands: a number (`12`,
+// `3u`, `0x1F`), `NULL`, a macro's name (capitals, digits, `_`), a string
+// literal, `(cb_unit){}`, or a list of such, `0u, 104u` (a location).
+// Update 219: a number cast to a C integer type, `(uint64_t)5ULL` or
+// `((uint8_t)255u)`, or a negative one, `(int64_t)-1LL`: a constant.
+fn cast_const(StringView s0) : bool
+{
+    StringView s = s0;
+    if (StringView::starts_with(s, "((") && StringView::ends_with(s, ")"))
+    {
+        s = &s[1..StringView::len(s) - 1];
+    }
+    slice<u8, shared> b = StringView::as_bytes(s);
+    usize n = slice_len(b);
+    if (n < 4 || b[0] != b'(')
+    {
+        return false;
+    }
+    usize i = 1;
+    while (i < n && ((b[i] >= b'a' && b[i] <= b'z') || (b[i] >= b'0' && b[i] <= b'9') || b[i] == b'_'))
+    {
+        i += 1;
+    }
+    if (i == 1 || i >= n || b[i] != b')')
+    {
+        return false;
+    }
+    i += 1;
+    if (i < n && b[i] == b'-')
+    {
+        i += 1;
+    }
+    if (i >= n || !(b[i] >= b'0' && b[i] <= b'9'))
+    {
+        return false;
+    }
+    for (usize k = i; k < n; k += 1)
+    {
+        u8 c = b[k];
+        if (!((c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F') || c == b'x' || c == b'X' || c == b'u' || c == b'U' || c == b'l' || c == b'L'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn const_text(StringView s) : bool
+{
+    if (StringView::len(s) == 0)
+    {
+        return false;
+    }
+    if (s == "(cb_unit){}")
+    {
+        return true;
+    }
+    // A text literal, `{ cb_s_NAME, 5u }` (its table and its length).
+    match (StringView::strip_prefix(s, "{ cb_s_"))
+    {
+        Some(r) :
+        {
+            match (StringView::find(r, ", "))
+            {
+                Some(c) :
+                {
+                    slice<u8, shared> rb = StringView::as_bytes(r);
+                    usize n = slice_len(rb);
+                    if (!StringView::ends_with(r, "u }") || c + 5 > n)
+                    {
+                        return false;
+                    }
+                    for (usize i = 0; i < c; i += 1)
+                    {
+                        if (!((rb[i] >= b'a' && rb[i] <= b'z') || (rb[i] >= b'0' && rb[i] <= b'9') || rb[i] == b'_'))
+                        {
+                            return false;
+                        }
+                    }
+                    for (usize i = c + 2; i + 3 < n; i += 1)
+                    {
+                        if (!(rb[i] >= b'0' && rb[i] <= b'9'))
+                        {
+                            return false;
+                        }
+                    }
+                    return c + 5 < n + 1 && n > c + 5;
+                },
+                None    : return false,
+            }
+        },
+        None    : {},
+    }
+    // A projection's step (`{ CB_FIELD, 2u }`): two constants.
+    match (StringView::strip_prefix(s, "{ CB_"))
+    {
+        Some(r) :
+        {
+            match (StringView::strip_suffix(r, "u }"))
+            {
+                Some(m) :
+                {
+                    match (StringView::find(m, ", "))
+                    {
+                        Some(c) :
+                        {
+                            slice<u8, shared> mb = StringView::as_bytes(m);
+                            usize n = slice_len(mb);
+                            if (c == 0 || c + 2 >= n)
+                            {
+                                return false;
+                            }
+                            for (usize i = 0; i < c; i += 1)
+                            {
+                                if (!((mb[i] >= b'A' && mb[i] <= b'Z') || mb[i] == b'_'))
+                                {
+                                    return false;
+                                }
+                            }
+                            for (usize i = c + 2; i < n; i += 1)
+                            {
+                                if (!(mb[i] >= b'0' && mb[i] <= b'9'))
+                                {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        },
+                        None    : return false,
+                    }
+                },
+                None    : return false,
+            }
+        },
+        None    : {},
+    }
+    foreach (part in StringView::split(s, ", "))
+    {
+        slice<u8, shared> b = StringView::as_bytes(part);
+        usize n = slice_len(b);
+        if (n == 0)
+        {
+            return false;
+        }
+        if (b[0] == b'"')
+        {
+            if (n < 2 || b[n - 1] != b'"')
+            {
+                return false;
+            }
+            for (usize i = 1; i + 1 < n; i += 1)
+            {
+                if (b[i] == b'"' && b[i - 1] != b'\\')
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (cast_const(part))
+        {
+            continue;
+        }
+        bool digit0 = b[0] >= b'0' && b[0] <= b'9';
+        for (usize i = 0; i < n; i += 1)
+        {
+            u8 c = b[i];
+            bool ok = if (digit0)
+            {
+                (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F') || c == b'x' || c == b'X' || c == b'u' || c == b'U' || c == b'l' || c == b'L'
+            }
+            else
+            {
+                (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+            };
+            if (!ok)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// A statement's operand that is a constant as the site wrote it
+// (`const_text`) is a constant value.
+export fn vconst_arg(ref<VPool, exclusive> p, StringView s)
+{
+    if (const_text(s) && vfind(p, s) == 0)
+    {
+        vleaf(p, VK_CONST, s);
+    }
+}
+
+// `COBALTC_PROTO=stats`: the raw values under the value `id`, by their shapes
+// (`part ` before each).
+fn raw_parts(ref<VPool, exclusive> p, u32 id)
+{
+    VNode nd = vnode(p, id);
+    if (nd.kind == VK_RAW)
+    {
+        String k = sprintf("part %s", &shape_of(&vprint(p, id)));
+        match (HashMap::get_mut(&mut p.raw, &k))
+        {
+            Some(c) :
+            {
+                *c += 1;
+                return;
+            },
+            None    : {},
+        }
+        HashMap::insert(&mut p.raw, k, 1);
+        return;
+    }
+    if ((nd.flags & VF_RAW) == 0)
+    {
+        return;
+    }
+    usize k0 = widen<usize>(nd.k_off);
+    for (usize k = k0; k < k0 + widen<usize>(nd.nk); k += 1)
+    {
+        u32 kid = p.kids[k];
+        raw_parts(p, kid);
+    }
+}
+
+// `COBALTC_PROTO=stats`: a statement's operand `s`, counted as a value built
+// whole, built with a raw part, or raw (by its shape).
+export fn vop(ref<VPool, exclusive> p, StringView s)
+{
+    if (p.mode != VM_STATS || StringView::len(s) == 0)
+    {
+        return;
+    }
+    p.ops += 1;
+    u32 id = vfind(p, s);
+    if (id != 0 && vnode(p, id).kind != VK_RAW)
+    {
+        if ((vnode(p, id).flags & VF_RAW) == 0)
+        {
+            p.built += 1;
+        }
+        else
+        {
+            p.partial += 1;
+            // Its raw parts by their shapes, apart from the raw operands.
+            raw_parts(p, id);
+        }
+        return;
+    }
+    String k = shape_of(s);
+    match (HashMap::get_mut(&mut p.raw, &k))
+    {
+        Some(c) :
+        {
+            *c += 1;
+            return;
+        },
+        None    : {},
+    }
+    HashMap::insert(&mut p.raw, k, 1);
+}

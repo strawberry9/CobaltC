@@ -1,0 +1,495 @@
+// CONFORMANCE-CASE
+// spec: 16-aggregates
+// facility: rule.agg.derived-clone [Derived-Clone] (D-0116); conf.clone-deep-mutual
+// kind: positive
+// expect: ok
+// expect-stdout-hex: 6f726465722074727565207472756520747275650a74776f2074727565207472756520747275650a7468726565206f72646572207472756520747275650a7468726565207472756520747275650a726f7365207472756520747275650a67656e65726963207472756520747275650a6d617073207472756520747275650a76656373207472756520747275650a6f726465722074727565207472756520747275650a74776f2074727565207472756520747275650a6d617073207472756520747275650a74687265616420747275650a
+//
+// The derived `clone` of types that link to one another (a `Node` holding
+// a `Box<Pair>` whose `Pair` holds the next `Node`; three types through an
+// enum, an `Option<Box<…>>` and a `Vec`; a struct holding a `Vec` of
+// itself; a generic pair of types; a struct holding itself as a `HashMap`'s
+// values, some maps with a place emptied; two types through a `Vec` of
+// Boxes and an `Option` of a `Vec`) copies chains of a million links with
+// no call for each link, on the main thread and on a spawned one: each
+// field is copied by `clone` once and in the order spec/16 §4a gives, a
+// link's whole copy where the link is, at three thousand links and at a
+// million.
+
+import std;
+
+static Atomic<u64> HASH = 0;
+static Atomic<u64> COUNT = 0;
+
+// A `Tag` owns its text, so `clone` of one calls `Tag::clone`, which notes
+// the call.
+struct Tag
+{
+    u64 id;
+    String text;
+}
+
+fn tag(u64 id) : Tag
+{
+    Tag { .id = id, .text = "t" }
+}
+
+fn Tag::clone(ref<Tag, shared> self) : Tag
+{
+    Atomic::store(&HASH, mix(Atomic::load(&HASH), self.id + 1));
+    _ = Atomic::fetch_add(&COUNT, 1);
+    Tag { .id = self.id, .text = String::clone(&self.text) }
+}
+
+fn mix(u64 h, u64 v) : u64
+{
+    wrapping_add(wrapping_mul(h, 31), v)
+}
+
+fn reset()
+{
+    Atomic::store(&HASH, 0);
+    Atomic::store(&COUNT, 0);
+}
+
+// Two types: owning fields before and after each link.
+struct Node
+{
+    Tag a;
+    Option<Box<Pair>> next;
+    Tag b;
+}
+
+struct Pair
+{
+    Tag x;
+    Box<Node> node;
+    Vec<String> names;
+}
+
+// Three types: an enum, a struct linking through a `Vec`, and one through
+// an `Option<Box<…>>`.
+enum Item
+{
+    Leaf(Tag),
+    Group(Box<Group>),
+}
+
+struct Group
+{
+    Tag head;
+    Vec<Item> items;
+    Option<Box<Wrap>> wrap;
+}
+
+struct Wrap
+{
+    Item inner;
+    Tag tail;
+}
+
+// A struct holding a `Vec` of itself.
+struct Rose
+{
+    Tag t;
+    Vec<Rose> kids;
+}
+
+// A generic pair of types.
+struct GA<T>
+{
+    T v;
+    Option<Box<GB<T>>> b;
+}
+
+struct GB<T>
+{
+    Vec<GA<T>> a;
+}
+
+// The hash §4a's order of `Tag::clone` calls makes, and the count: a, the
+// pair's x and the next node, b.
+fn node_hash(ref<Node, shared> n, u64 h) : u64
+{
+    u64 x = mix(h, n.a.id + 1);
+    match (&n.next)
+    {
+        Some(p) :
+        {
+            ref<Pair, shared> q = Box::get(p);
+            x = mix(x, q.x.id + 1);
+            x = node_hash(Box::get(&q.node), x);
+        },
+        None    : {},
+    }
+    mix(x, n.b.id + 1)
+}
+
+// The same hash without a call for each link: the tags after each link wait
+// on a list of their own.
+fn node_hash_loop(ref<Node, shared> n) : u64
+{
+    u64 x = 0;
+    Vec<u64> after = Vec::new();
+    ref<Node, shared> cur = n;
+    while (true)
+    {
+        x = mix(x, cur.a.id + 1);
+        Vec::push(&mut after, cur.b.id + 1);
+        match (&cur.next)
+        {
+            Some(p) :
+            {
+                ref<Pair, shared> q = Box::get(p);
+                x = mix(x, q.x.id + 1);
+                cur = Box::get(&q.node);
+            },
+            None    : break,
+        }
+    }
+    while (true)
+    {
+        match (Vec::pop(&mut after))
+        {
+            Some(b) : x = mix(x, b),
+            None    : break,
+        }
+    }
+    x
+}
+
+// Every tag, in an order of its own, without recursion.
+fn node_ids(ref<Node, shared> n) : u64
+{
+    u64 h = 0;
+    ref<Node, shared> cur = n;
+    while (true)
+    {
+        h = mix(h, cur.a.id * 3 + cur.b.id);
+        match (&cur.next)
+        {
+            Some(p) :
+            {
+                ref<Pair, shared> q = Box::get(p);
+                h = mix(h, q.x.id + widen<u64>(Vec::len(&q.names)));
+                cur = Box::get(&q.node);
+            },
+            None    : break,
+        }
+    }
+    h
+}
+
+fn chain(u64 n) : Node
+{
+    Node l = Node { .a = tag(0), .next = None, .b = tag(1) };
+    foreach (i in 1..n)
+    {
+        Pair p = Pair { .x = tag(3 * i), .node = Box::new(l), .names = Vec::new() };
+        Vec::push(&mut p.names, "n");
+        l = Node { .a = tag(3 * i + 1), .next = Some(Box::new(p)), .b = tag(3 * i + 2) };
+    }
+    l
+}
+
+fn item_hash(ref<Item, shared> it, u64 h) : u64
+{
+    match (it)
+    {
+        Leaf(t)  : mix(h, t.id + 1),
+        Group(g) :
+        {
+            ref<Group, shared> gr = Box::get(g);
+            u64 x = mix(h, gr.head.id + 1);
+            foreach (i in &gr.items)
+            {
+                x = item_hash(i, x);
+            }
+            match (&gr.wrap)
+            {
+                Some(w) :
+                {
+                    x = item_hash(&Box::get(w).inner, x);
+                    x = mix(x, Box::get(w).tail.id + 1);
+                },
+                None    : {},
+            }
+            x
+        },
+    }
+}
+
+// The ids along the deep side: the last item of each group, else the wrap.
+fn item_ids(ref<Item, shared> it) : u64
+{
+    u64 h = 0;
+    ref<Item, shared> cur = it;
+    while (true)
+    {
+        match (cur)
+        {
+            Leaf(t)  :
+            {
+                h = mix(h, t.id);
+                break;
+            },
+            Group(g) :
+            {
+                ref<Group, shared> gr = Box::get(g);
+                h = mix(h, gr.head.id + widen<u64>(Vec::len(&gr.items)));
+                match (&gr.wrap)
+                {
+                    Some(w) :
+                    {
+                        h = mix(h, Box::get(w).tail.id);
+                        cur = &Box::get(w).inner;
+                    },
+                    None    : cur = &gr.items[Vec::len(&gr.items) - 1],
+                }
+            },
+        }
+    }
+    h
+}
+
+// Groups one inside another, the deeper one in turn the last item or the
+// wrap's.
+fn items(u64 n) : Item
+{
+    Item it = Item::Leaf(tag(0));
+    foreach (i in 1..n)
+    {
+        Group g = Group { .head = tag(4 * i), .items = Vec::new(), .wrap = None };
+        Vec::push(&mut g.items, Item::Leaf(tag(4 * i + 1)));
+        if (i % 2 == 0)
+        {
+            Vec::push(&mut g.items, it);
+        }
+        else
+        {
+            g.wrap = Some(Box::new(Wrap { .inner = it, .tail = tag(4 * i + 2) }));
+        }
+        it = Item::Group(Box::new(g));
+    }
+    it
+}
+
+fn rose_ids(ref<Rose, shared> r) : u64
+{
+    u64 h = 0;
+    ref<Rose, shared> cur = r;
+    while (true)
+    {
+        h = mix(h, cur.t.id + widen<u64>(Vec::len(&cur.kids)));
+        if (Vec::len(&cur.kids) == 0)
+        {
+            break;
+        }
+        cur = &cur.kids[0];
+    }
+    h
+}
+
+fn ga_ids(ref<GA<Tag>, shared> a) : u64
+{
+    u64 h = 0;
+    ref<GA<Tag>, shared> cur = a;
+    while (true)
+    {
+        h = mix(h, cur.v.id);
+        match (&cur.b)
+        {
+            Some(b) : cur = &Box::get(b).a[0],
+            None    : break,
+        }
+    }
+    h
+}
+
+fn two(u64 n)
+{
+    // A short chain: the order of the calls is §4a's.
+    Node s = chain(3000);
+    reset();
+    Node s2 = clone(&s);
+    printf(
+        "order %v %v %v\n",
+        Atomic::load(&HASH) == node_hash(&s, 0),
+        Atomic::load(&COUNT) == 3 * 3000 - 1,
+        node_ids(&s) == node_ids(&s2),
+    );
+    // A million links: the same calls in the same order.
+    Node l = chain(n);
+    reset();
+    Node c = clone(&l);
+    printf(
+        "two %v %v %v\n",
+        node_ids(&l) == node_ids(&c),
+        Atomic::load(&COUNT) == 3 * n - 1,
+        Atomic::load(&HASH) == node_hash_loop(&l),
+    );
+}
+
+// A struct holding itself as the values of a `HashMap`; every third map has
+// a place emptied (`HashMap::remove`), which the copy closes.
+struct MNode
+{
+    Tag t;
+    HashMap<u64, MNode> kids;
+}
+
+// Two types through a `Vec` of Boxes and an `Option` of a `Vec`.
+struct VNode
+{
+    Tag t;
+    Vec<Box<WNode>> boxes;
+}
+
+struct WNode
+{
+    Option<Vec<VNode>> more;
+    Tag u;
+}
+
+fn mnode_ids(ref<MNode, shared> m) : u64
+{
+    u64 h = 0;
+    ref<MNode, shared> cur = m;
+    while (true)
+    {
+        h = mix(h, cur.t.id + widen<u64>(HashMap::len(&cur.kids)));
+        foreach (k, v in &cur.kids)
+        {
+            h = mix(h, *k + v.t.id);
+        }
+        u64 key = 1;
+        match (HashMap::get(&cur.kids, key))
+        {
+            Some(k) : cur = k,
+            None    : break,
+        }
+    }
+    h
+}
+
+fn vnode_ids(ref<VNode, shared> v) : u64
+{
+    u64 h = 0;
+    ref<VNode, shared> cur = v;
+    while (true)
+    {
+        h = mix(h, cur.t.id + widen<u64>(Vec::len(&cur.boxes)));
+        if (Vec::len(&cur.boxes) == 0)
+        {
+            break;
+        }
+        ref<WNode, shared> w = Box::get(&cur.boxes[0]);
+        h = mix(h, w.u.id);
+        match (&w.more)
+        {
+            Some(m) : cur = &m[0],
+            None    : break,
+        }
+    }
+    h
+}
+
+fn maps(u64 n)
+{
+    MNode m = MNode { .t = tag(0), .kids = HashMap::new() };
+    foreach (i in 1..n)
+    {
+        MNode up = MNode { .t = tag(i), .kids = HashMap::new() };
+        HashMap::insert(&mut up.kids, 0, MNode { .t = tag(n + i), .kids = HashMap::new() });
+        HashMap::insert(&mut up.kids, 1, m);
+        HashMap::insert(&mut up.kids, 2, MNode { .t = tag(2 * n + i), .kids = HashMap::new() });
+        if (i % 3 == 0)
+        {
+            u64 zero = 0;
+            drop(HashMap::remove(&mut up.kids, zero));
+        }
+        m = up;
+    }
+    reset();
+    MNode m2 = clone(&m);
+    printf("maps %v %v\n", mnode_ids(&m) == mnode_ids(&m2), Atomic::load(&COUNT) == 3 * n - 2 - (n - 1) / 3);
+}
+
+fn vecs(u64 n)
+{
+    VNode v = VNode { .t = tag(0), .boxes = Vec::new() };
+    foreach (i in 1..n)
+    {
+        Vec<VNode> more = Vec::new();
+        Vec::push(&mut more, v);
+        VNode up = VNode { .t = tag(i), .boxes = Vec::new() };
+        Vec::push(&mut up.boxes, Box::new(WNode { .more = Some(more), .u = tag(n + i) }));
+        Vec::push(&mut up.boxes, Box::new(WNode { .more = None, .u = tag(2 * n + i) }));
+        v = up;
+    }
+    reset();
+    VNode v2 = clone(&v);
+    printf("vecs %v %v\n", vnode_ids(&v) == vnode_ids(&v2), Atomic::load(&COUNT) == 3 * n - 2);
+}
+
+// On a spawned thread, whose stack a call for each link would end.
+fn on_thread(u64 n) : u64
+{
+    two(n);
+    maps(n / 4);
+    n
+}
+
+fn three(u64 n)
+{
+    Item t = items(3000);
+    reset();
+    Item t2 = clone(&t);
+    printf("three order %v %v\n", Atomic::load(&HASH) == item_hash(&t, 0), item_ids(&t) == item_ids(&t2));
+    Item big = items(n);
+    reset();
+    Item big2 = clone(&big);
+    printf("three %v %v\n", item_ids(&big) == item_ids(&big2), Atomic::load(&COUNT) == 2 * n + n / 2 - 1);
+}
+
+fn rose(u64 n)
+{
+    Rose r = Rose { .t = tag(0), .kids = Vec::new() };
+    foreach (i in 1..n)
+    {
+        Rose up = Rose { .t = tag(i), .kids = Vec::new() };
+        Vec::push(&mut up.kids, r);
+        Vec::push(&mut up.kids, Rose { .t = tag(n + i), .kids = Vec::new() });
+        r = up;
+    }
+    reset();
+    Rose r2 = clone(&r);
+    printf("rose %v %v\n", rose_ids(&r) == rose_ids(&r2), Atomic::load(&COUNT) == 2 * n - 1);
+}
+
+fn generic(u64 n)
+{
+    GA<Tag> g = GA { .v = tag(0), .b = None };
+    foreach (i in 1..n)
+    {
+        GB<Tag> b = GB { .a = Vec::new() };
+        Vec::push(&mut b.a, g);
+        g = GA { .v = tag(i), .b = Some(Box::new(b)) };
+    }
+    reset();
+    GA<Tag> g2 = clone(&g);
+    printf("generic %v %v\n", ga_ids(&g) == ga_ids(&g2), Atomic::load(&COUNT) == n);
+}
+
+fn main()
+{
+    u64 n = 1000000;
+    two(n);
+    three(n);
+    rose(n);
+    generic(n);
+    maps(n / 4);
+    vecs(n / 4);
+    auto t = spawn(on_thread, n);
+    printf("thread %v\n", join(t) == n);
+}

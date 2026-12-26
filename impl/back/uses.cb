@@ -1,0 +1,1147 @@
+// What a function body does with its names, read off its syntax: the
+// bindings it assigns whole, and those it borrows, captures or drops, which
+// keep their runtime objects.
+
+import std;
+import ast;
+
+// The names a body assigns as a whole (`x = …`).
+export fn assigned_names(ref<Block, shared> b) : HashSet<String>
+{
+    HashSet<String> out = HashSet::new();
+    assigned_block(b, &mut out);
+    out
+}
+
+fn assigned_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    foreach (s in &b.stmts)
+    {
+        match (s)
+        {
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) : assigned_expr(e, out),
+                    None    : {},
+                }
+            },
+            Stmt::SDestructure(d) : assigned_expr(&Box::get(d).init, out),
+            Stmt::SExpr(e)        : assigned_expr(Box::get(e), out),
+            Stmt::SBlockLike(e)   : assigned_expr(Box::get(e), out),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : assigned_expr(Box::get(t), out),
+        None    : {},
+    }
+}
+
+fn assigned_expr(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EAssign(p) :
+        {
+            match (&Box::get(p).a.kind)
+            {
+                ExprKind::EPath(q) :
+                {
+                    if (Vec::len(&Box::get(q).segs) == 1)
+                    {
+                        HashSet::insert(out, String::clone(&Box::get(q).segs[0]));
+                    }
+                },
+                _                  : {},
+            }
+        },
+        _                    : {},
+    }
+    each_child(e, out, assigned_expr, assigned_block);
+}
+
+// Every direct sub-expression and sub-block of `e`, closures' bodies
+// included (`visit_expr`'s order).
+export fn each_child(
+    ref<Expr, shared> e,
+    ref<HashSet<String>, exclusive> out,
+    fn(ref<Expr, shared>, ref<HashSet<String>, exclusive>) on_expr,
+    fn(ref<Block, shared>, ref<HashSet<String>, exclusive>) on_block,
+)
+{
+    match (&e.kind)
+    {
+        ExprKind::EStructLit(s)   :
+        {
+            foreach (f in &Box::get(s).fields)
+            {
+                on_expr(&f.value, out);
+            }
+        },
+        ExprKind::EArrayLit(es)   :
+        {
+            foreach (x in es)
+            {
+                on_expr(x, out);
+            }
+        },
+        ExprKind::EArrayRepeat(r) : on_expr(&Box::get(r).value, out),
+        ExprKind::EUnary(u)       : on_expr(&Box::get(u).e, out),
+        ExprKind::EBinary(b)      :
+        {
+            on_expr(&Box::get(b).a, out);
+            on_expr(&Box::get(b).b, out);
+        },
+        ExprKind::EBorrow(b)      : on_expr(&Box::get(b).e, out),
+        ExprKind::ESliceOf(s)     :
+        {
+            on_expr(&Box::get(s).base, out);
+            on_expr(&Box::get(s).lo, out);
+            on_expr(&Box::get(s).hi, out);
+        },
+        ExprKind::EDeref(x)       : on_expr(Box::get(x), out),
+        ExprKind::EField(f)       : on_expr(&Box::get(f).e, out),
+        ExprKind::EIndex(p)       :
+        {
+            on_expr(&Box::get(p).a, out);
+            on_expr(&Box::get(p).b, out);
+        },
+        ExprKind::ECall(c)        :
+        {
+            on_expr(&Box::get(c).callee, out);
+            foreach (a in &Box::get(c).args)
+            {
+                on_expr(a, out);
+            }
+        },
+        ExprKind::EAssign(p)      :
+        {
+            on_expr(&Box::get(p).a, out);
+            on_expr(&Box::get(p).b, out);
+        },
+        ExprKind::EPropagate(x)   : on_expr(Box::get(x), out),
+        ExprKind::EBlock(b)       : on_block(b, out),
+        ExprKind::EUnsafe(b)      : on_block(b, out),
+        ExprKind::EIf(i)          :
+        {
+            on_expr(&Box::get(i).cond, out);
+            on_block(&Box::get(i).then_, out);
+            match (&Box::get(i).else_)
+            {
+                Some(x) : on_expr(x, out),
+                None    : {},
+            }
+        },
+        ExprKind::EWhile(w)       :
+        {
+            on_expr(&Box::get(w).cond, out);
+            on_block(&Box::get(w).body, out);
+            match (&Box::get(w).step)
+            {
+                Some(x) : on_expr(x, out),
+                None    : {},
+            }
+        },
+        ExprKind::EMatch(m)       :
+        {
+            on_expr(&Box::get(m).scrut, out);
+            foreach (a in &Box::get(m).arms)
+            {
+                match (&a.lit)
+                {
+                    Some(l) : on_expr(Box::get(l), out),
+                    None    : {},
+                }
+                on_expr(Box::get(&a.body), out);
+            }
+        },
+        ExprKind::EReturn(r)      :
+        {
+            match (r)
+            {
+                Some(x) : on_expr(Box::get(x), out),
+                None    : {},
+            }
+        },
+        ExprKind::EClosure(c)     : on_block(&Box::get(c).body, out),
+        ExprKind::EParen(x)       : on_expr(Box::get(x), out),
+        _                         : {},
+    }
+}
+
+// The binding whose own storage a place is part of. Through `*` the place is
+// the referent's: `&*r` borrows what `r` points to, and leaves `r` unborrowed.
+fn root(ref<Expr, shared> e) : Option<String>
+{
+    match (&e.kind)
+    {
+        ExprKind::EPath(p)  :
+        {
+            if (Vec::len(&Box::get(p).segs) == 1)
+            {
+                return Some(String::clone(&Box::get(p).segs[0]));
+            }
+            None
+        },
+        ExprKind::EField(f) : root(&Box::get(f).e),
+        ExprKind::EIndex(p) : root(&Box::get(p).a),
+        ExprKind::EParen(x) : root(Box::get(x)),
+        _                   : None,
+    }
+}
+
+fn pin_root(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (root(e))
+    {
+        Some(n) :
+        {
+            HashSet::insert(out, n);
+        },
+        None    : {},
+    }
+}
+
+// The names a body borrows (`&x…`, `&mut x…`), captures (a closure's capture
+// list), or drops (`drop(x…)`): the bindings whose checks may not be proven,
+// so they keep their runtime objects. A `&x` passed to a named callee, no
+// other argument of the call naming `x`, is kept as a candidate
+// `"? x j a::b"` instead, since it pins `x` only when argument `j` is not a
+// pure direct one, and a part `&v[lo..hi]` as `"~ v"` (`resolve_pinned`,
+// which takes the candidates out).
+export fn pinned_names(ref<Block, shared> b) : HashSet<String>
+{
+    HashSet<String> out = HashSet::new();
+    pinned_block(b, &mut out);
+    out
+}
+
+fn pinned_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    foreach (s in &b.stmts)
+    {
+        match (s)
+        {
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) : pinned_expr(e, out),
+                    None    : {},
+                }
+            },
+            Stmt::SDestructure(d) : pinned_expr(&Box::get(d).init, out),
+            Stmt::SExpr(e)        : pinned_expr(Box::get(e), out),
+            Stmt::SBlockLike(e)   : pinned_expr(Box::get(e), out),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : pinned_expr(Box::get(t), out),
+        None    : {},
+    }
+}
+
+fn pinned_expr(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EBorrow(b)  :
+        {
+            // A shared borrow of a whole binding, `&x`, is kept as `"= x"`: in
+            // a decided program it pins nothing (`resolve_pinned`'s `ws`).
+            match (whole_shared(Box::get(b)))
+            {
+                Some(x) :
+                {
+                    HashSet::insert(out, sprintf("= %s", &x));
+                },
+                None    : pin_root(&Box::get(b).e, out),
+            }
+            pinned_expr(&Box::get(b).e, out);
+        },
+        ExprKind::ESliceOf(s) :
+        {
+            // A part of a name, `&v[lo..hi]`, is kept as a candidate `"~ v"`:
+            // it pins `v` only when `v` is no `StringView` parameter the
+            // body never binds again (`resolve_pinned`).
+            match (&Box::get(s).base.kind)
+            {
+                ExprKind::EPath(p) :
+                {
+                    if (Vec::len(&Box::get(p).segs) == 1)
+                    {
+                        HashSet::insert(out, sprintf("~ %s", &Box::get(p).segs[0]));
+                    }
+                    else
+                    {
+                        pin_root(&Box::get(s).base, out);
+                    }
+                },
+                _                  : pin_root(&Box::get(s).base, out),
+            }
+            pinned_expr(&Box::get(s).base, out);
+            pinned_expr(&Box::get(s).lo, out);
+            pinned_expr(&Box::get(s).hi, out);
+        },
+        ExprKind::ECall(c)    :
+        {
+            match (&Box::get(c).callee.kind)
+            {
+                ExprKind::EPath(p) :
+                {
+                    usize n = Vec::len(&Box::get(p).segs);
+                    if (n > 0 && Box::get(p).segs[n - 1] == "drop" && Vec::len(&Box::get(c).args) > 0)
+                    {
+                        pin_root(&Box::get(c).args[0], out);
+                    }
+                },
+                _                  : {},
+            }
+            pinned_expr(&Box::get(c).callee, out);
+            usize j = 0;
+            foreach (a in &Box::get(c).args)
+            {
+                match (pin_candidate(Box::get(c), j))
+                {
+                    Some(k) :
+                    {
+                        HashSet::insert(out, k);
+                    },
+                    None    : pinned_expr(a, out),
+                }
+                j = j + 1;
+            }
+        },
+        ExprKind::EClosure(c) :
+        {
+            foreach (n in &Box::get(c).captures)
+            {
+                HashSet::insert(out, String::clone(n));
+            }
+            pinned_block(&Box::get(c).body, out);
+        },
+        // A match arm's pattern literal is not visited.
+        ExprKind::EMatch(m)   :
+        {
+            pinned_expr(&Box::get(m).scrut, out);
+            foreach (a in &Box::get(m).arms)
+            {
+                pinned_expr(Box::get(&a.body), out);
+            }
+        },
+        _                     : each_child(e, out, pinned_expr, pinned_block),
+    }
+}
+
+// `&x` of a one-segment name, shared: the name.
+fn whole_shared(ref<BorrowExpr, shared> b) : Option<String>
+{
+    match (&b.mode)
+    {
+        Mode::Shared    : {},
+        Mode::Exclusive : return None,
+    }
+    match (&b.e.kind)
+    {
+        ExprKind::EPath(p) :
+        {
+            if (Vec::len(&Box::get(p).segs) == 1)
+            {
+                Some(String::clone(&Box::get(p).segs[0]))
+            }
+            else
+            {
+                None
+            }
+        },
+        _                  : None,
+    }
+}
+
+// `pinned_names`' candidate for argument `j` of `c`: a `&x`/`&mut x` passed
+// to a path callee, no other argument naming `x` (`"?= …"` for a shared one).
+fn pin_candidate(ref<CallExpr, shared> c, usize j) : Option<String>
+{
+    String callee = match (&c.callee.kind)
+    {
+        ExprKind::EPath(p) : String::join(&Box::get(p).segs, "::"),
+        _                  : return None,
+    };
+    bool shared = match (&c.args[j].kind)
+    {
+        ExprKind::EBorrow(b) : Option::is_some(&whole_shared(Box::get(b))),
+        _                    : false,
+    };
+    String x = match (&c.args[j].kind)
+    {
+        ExprKind::EBorrow(b) :
+        {
+            match (&Box::get(b).e.kind)
+            {
+                ExprKind::EPath(p) :
+                {
+                    if (Vec::len(&Box::get(p).segs) != 1)
+                    {
+                        return None;
+                    }
+                    String::clone(&Box::get(p).segs[0])
+                },
+                _                  : return None,
+            }
+        },
+        _                    : return None,
+    };
+    usize k = 0;
+    foreach (o in &c.args)
+    {
+        if (k != j && mentions_captured(o, &x))
+        {
+            return None;
+        }
+        k = k + 1;
+    }
+    Some(sprintf("%s %s %d %s", if (shared) { "?=" } else { "?" }, &x, j, &callee))
+}
+
+// Whether `e` names `x`: a one-segment path, or a closure capturing it.
+export fn mentions_captured(ref<Expr, shared> e, ref<String, shared> x) : bool
+{
+    HashSet<String> names = HashSet::new();
+    mc_expr(e, &mut names);
+    HashSet::contains(&names, x)
+}
+
+fn mc_expr(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EPath(p)    :
+        {
+            if (Vec::len(&Box::get(p).segs) == 1)
+            {
+                HashSet::insert(out, String::clone(&Box::get(p).segs[0]));
+            }
+        },
+        ExprKind::EClosure(c) :
+        {
+            foreach (n in &Box::get(c).captures)
+            {
+                HashSet::insert(out, String::clone(n));
+            }
+            mc_block(&Box::get(c).body, out);
+        },
+        _                     : each_child(e, out, mc_expr, mc_block),
+    }
+}
+
+fn mc_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    foreach (s in &b.stmts)
+    {
+        match (s)
+        {
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) : mc_expr(e, out),
+                    None    : {},
+                }
+            },
+            Stmt::SDestructure(d) : mc_expr(&Box::get(d).init, out),
+            Stmt::SExpr(e)        : mc_expr(Box::get(e), out),
+            Stmt::SBlockLike(e)   : mc_expr(Box::get(e), out),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : mc_expr(Box::get(t), out),
+        None    : {},
+    }
+}
+
+// The line a statement's location is reported at.
+export fn stmt_line(ref<Stmt, shared> s) : Option<usize>
+{
+    match (s)
+    {
+        Stmt::SLet(l)         :
+        {
+            match (&Box::get(l).init)
+            {
+                Some(e) : Some(e.line),
+                None    : None,
+            }
+        },
+        Stmt::SDestructure(d) : Some(Box::get(d).init.line),
+        Stmt::SExpr(e)        : Some(Box::get(e).line),
+        Stmt::SBlockLike(e)   : Some(Box::get(e).line),
+    }
+}
+
+// `spec/15` §6: a capture is exclusive iff the body writes, exclusively
+// borrows, drops, or moves a place rooted at it.
+export fn body_writes(ref<Block, shared> body, ref<String, shared> name) : bool
+{
+    bool found = false;
+    bw_block(body, name, &mut found);
+    found
+}
+
+fn bw_root_is(ref<Expr, shared> e, ref<String, shared> name) : bool
+{
+    match (&e.kind)
+    {
+        ExprKind::EPath(p)  : Vec::len(&Box::get(p).segs) == 1 && ((Box::get(p).segs[0]) == *name),
+        ExprKind::EField(f) : bw_root_is(&Box::get(f).e, name),
+        ExprKind::EIndex(i) : bw_root_is(&Box::get(i).a, name),
+        ExprKind::EDeref(d) : bw_root_is(Box::get(d), name),
+        _                   : false,
+    }
+}
+
+fn bw_block(ref<Block, shared> b, ref<String, shared> name, ref<bool, exclusive> found)
+{
+    foreach (st in &b.stmts)
+    {
+        match (st)
+        {
+            Stmt::SExpr(e)        : bw_expr(Box::get(e), name, found),
+            Stmt::SBlockLike(e)   : bw_expr(Box::get(e), name, found),
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) : bw_expr(e, name, found),
+                    None    : {},
+                }
+            },
+            Stmt::SDestructure(d) : bw_expr(&Box::get(d).init, name, found),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : bw_expr(Box::get(t), name, found),
+        None    : {},
+    }
+}
+
+fn bw_expr(ref<Expr, shared> e, ref<String, shared> name, ref<bool, exclusive> found)
+{
+    match (&e.kind)
+    {
+        ExprKind::EAssign(pr)     :
+        {
+            if (bw_root_is(&Box::get(pr).a, name))
+            {
+                *found = true;
+            }
+            bw_expr(&Box::get(pr).a, name, found);
+            bw_expr(&Box::get(pr).b, name, found);
+        },
+        ExprKind::EBorrow(bb)     :
+        {
+            if (Box::get(bb).mode == Mode::Exclusive && bw_root_is(&Box::get(bb).e, name))
+            {
+                *found = true;
+            }
+            bw_expr(&Box::get(bb).e, name, found);
+        },
+        ExprKind::ESliceOf(sl)    :
+        {
+            if (Box::get(sl).mode == Mode::Exclusive && bw_root_is(&Box::get(sl).base, name))
+            {
+                *found = true;
+            }
+            bw_expr(&Box::get(sl).base, name, found);
+            bw_expr(&Box::get(sl).lo, name, found);
+            bw_expr(&Box::get(sl).hi, name, found);
+        },
+        ExprKind::EUnary(u)       : bw_expr(&Box::get(u).e, name, found),
+        ExprKind::EDeref(d)       : bw_expr(Box::get(d), name, found),
+        ExprKind::EField(f)       : bw_expr(&Box::get(f).e, name, found),
+        ExprKind::EParen(i)       : bw_expr(Box::get(i), name, found),
+        ExprKind::EPropagate(i)   : bw_expr(Box::get(i), name, found),
+        ExprKind::ECall(c)        :
+        {
+            bw_expr(&Box::get(c).callee, name, found);
+            foreach (a in &Box::get(c).args)
+            {
+                bw_expr(a, name, found);
+            }
+            match (&Box::get(c).callee.kind)
+            {
+                ExprKind::EPath(p) :
+                {
+                    usize n = Vec::len(&Box::get(p).segs);
+                    if (n > 0 && Box::get(p).segs[n - 1] == "drop" && Vec::len(&Box::get(c).args) > 0 && bw_root_is(&Box::get(c).args[0], name))
+                    {
+                        *found = true;
+                    }
+                },
+                _                  : {},
+            }
+        },
+        ExprKind::EBinary(b)      :
+        {
+            bw_expr(&Box::get(b).a, name, found);
+            bw_expr(&Box::get(b).b, name, found);
+        },
+        ExprKind::EIndex(i)       :
+        {
+            bw_expr(&Box::get(i).a, name, found);
+            bw_expr(&Box::get(i).b, name, found);
+        },
+        ExprKind::EStructLit(sl)  :
+        {
+            foreach (f in &Box::get(sl).fields)
+            {
+                bw_expr(&f.value, name, found);
+            }
+        },
+        ExprKind::EArrayLit(es)   :
+        {
+            foreach (x in es)
+            {
+                bw_expr(x, name, found);
+            }
+        },
+        ExprKind::EArrayRepeat(r) : bw_expr(&Box::get(r).value, name, found),
+        ExprKind::EBlock(b)       : bw_block(b, name, found),
+        ExprKind::EUnsafe(b)      : bw_block(b, name, found),
+        ExprKind::EIf(i)          :
+        {
+            bw_expr(&Box::get(i).cond, name, found);
+            bw_block(&Box::get(i).then_, name, found);
+            match (&Box::get(i).else_)
+            {
+                Some(x) : bw_expr(x, name, found),
+                None    : {},
+            }
+        },
+        ExprKind::EWhile(w)       :
+        {
+            bw_expr(&Box::get(w).cond, name, found);
+            bw_block(&Box::get(w).body, name, found);
+            match (&Box::get(w).step)
+            {
+                Some(x) : bw_expr(x, name, found),
+                None    : {},
+            }
+        },
+        ExprKind::EMatch(m)       :
+        {
+            bw_expr(&Box::get(m).scrut, name, found);
+            foreach (a in &Box::get(m).arms)
+            {
+                bw_expr(Box::get(&a.body), name, found);
+            }
+        },
+        ExprKind::EReturn(r)      :
+        {
+            match (r)
+            {
+                Some(x) : bw_expr(Box::get(x), name, found),
+                None    : {},
+            }
+        },
+        ExprKind::EClosure(c)     : bw_block(&Box::get(c).body, name, found),
+        _                         : {},
+    }
+}
+
+// ---- the bindings that take the `fn` form ----
+
+// The names of `b` (a function's body) whose bindings do not keep a closure's
+// own type inside their type (`gen::assigned_fn_hint`): an `auto` binding
+// whose value holds a closure (`Some(dbl)`, `Pair { .a = dbl, .b = dbl }`,
+// `[dbl, dbl]`) is lowered with the closure's own type as its type argument
+// only where nothing is put into the binding later and its value goes
+// nowhere a `fn` type is written. Read off the syntax, by name, over the
+// whole body (as `assigned_names`):
+//
+// - a name assigned, whole or in part (`x = …`, `x.f = …`, `x[i] = …`), or
+//   lent exclusively (`&mut x`, `&mut x.f`, `&mut x[a .. b]`);
+// - a name that leaves the body's sight: given to a call (an argument by
+//   value, a part of it, `&x`, `&x[a .. b]`), or captured by a closure. The
+//   callee's parameter may be of a written `fn` type, or of a type parameter
+//   another closure fixes too. Calling the closure a binding holds (`p.a(1)`)
+//   gives nothing away;
+// - a name that is the value of a `return`, of the body or of a closure's
+//   body, or of a declaration with a written type: the type written there
+//   holds `fn` types;
+// - a name mentioned in one statement with such a name, or in the
+//   initialiser of such a name's declaration, or bound by a `match` or a
+//   destructuring of such a name: their values meet, so their types must
+//   agree (to a fixed point).
+//
+// A name every declaration of which binds a closure literal (`auto dbl =
+// [](i64 x) { x * 2 };`) is no holder and is never one of these: a closure
+// itself converts wherever a `fn` value is wanted and keeps its direct
+// calls, and what it meets (`Some(dbl)`) is not drawn in through it.
+//
+// A name here costs its binding a boxed closure and nothing else; a name
+// missing here leaves a program the C compiler refuses.
+export fn fn_formed_names(ref<Block, shared> b) : HashSet<String>
+{
+    // In `work`, beside the names: `!x` for each closure-literal name `x`.
+    HashSet<String> binders = HashSet::new();
+    ff_binders_block(b, &mut binders);
+    HashSet<String> work = HashSet::new();
+    for (usize i = 0; i < HashSet::len(&binders); i += 1)
+    {
+        ref<String, shared> k = HashSet::key_at(&binders, i);
+        match (StringView::strip_prefix(k, "+"))
+        {
+            Some(n) :
+            {
+                if (!HashSet::contains(&binders, &sprintf("-%v", n)))
+                {
+                    HashSet::insert(&mut work, sprintf("!%v", n));
+                }
+            },
+            None    : {},
+        }
+    }
+    usize marks = HashSet::len(&work);
+    ff_seed_block(b, &mut work);
+    ff_value_of_block(b, &mut work);
+    if (HashSet::len(&work) > marks)
+    {
+        usize n = 0;
+        while (n != HashSet::len(&work))
+        {
+            n = HashSet::len(&work);
+            ff_flow_block(b, &mut work);
+        }
+    }
+    HashSet<String> out = HashSet::new();
+    for (usize i = 0; i < HashSet::len(&work); i += 1)
+    {
+        ref<String, shared> k = HashSet::key_at(&work, i);
+        if (!StringView::starts_with(k, "!") && !HashSet::contains(&work, &sprintf("!%s", k)))
+        {
+            HashSet::insert(&mut out, String::clone(k));
+        }
+    }
+    out
+}
+
+// Every name the body binds, as `+x` where a declaration binds a closure
+// literal and `-x` for any other binding of it (a declaration, a
+// destructuring, a `match` arm's binder, a closure's parameter).
+fn ff_binders_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    foreach (s in &b.stmts)
+    {
+        match (s)
+        {
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) :
+                    {
+                        if (ff_is_closure(e))
+                        {
+                            HashSet::insert(out, sprintf("+%s", &Box::get(l).name));
+                        }
+                        else
+                        {
+                            HashSet::insert(out, sprintf("-%s", &Box::get(l).name));
+                        }
+                        ff_binders_expr(e, out);
+                    },
+                    None    :
+                    {
+                        HashSet::insert(out, sprintf("-%s", &Box::get(l).name));
+                    },
+                }
+            },
+            Stmt::SDestructure(d) :
+            {
+                foreach (n in &Box::get(d).names)
+                {
+                    HashSet::insert(out, sprintf("-%s", n));
+                }
+                ff_binders_expr(&Box::get(d).init, out);
+            },
+            Stmt::SExpr(e)        : ff_binders_expr(Box::get(e), out),
+            Stmt::SBlockLike(e)   : ff_binders_expr(Box::get(e), out),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : ff_binders_expr(Box::get(t), out),
+        None    : {},
+    }
+}
+
+fn ff_binders_expr(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EMatch(m)   :
+        {
+            foreach (a in &Box::get(m).arms)
+            {
+                match (&a.binder)
+                {
+                    Some(n) :
+                    {
+                        HashSet::insert(out, sprintf("-%s", n));
+                    },
+                    None    : {},
+                }
+            }
+        },
+        ExprKind::EClosure(c) :
+        {
+            foreach (pd in &Box::get(c).params)
+            {
+                HashSet::insert(out, sprintf("-%s", &pd.name));
+            }
+        },
+        _                     : {},
+    }
+    each_child(e, out, ff_binders_expr, ff_binders_block);
+}
+
+fn ff_is_closure(ref<Expr, shared> e) : bool
+{
+    match (&e.kind)
+    {
+        ExprKind::EClosure(_) : true,
+        ExprKind::EParen(x)   : ff_is_closure(Box::get(x)),
+        _                     : false,
+    }
+}
+
+fn ff_seed_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    foreach (s in &b.stmts)
+    {
+        match (s)
+        {
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) :
+                    {
+                        if (Option::is_some(&Box::get(l).ty))
+                        {
+                            ff_value_of(e, out);
+                        }
+                        ff_seed_expr(e, out);
+                    },
+                    None    : {},
+                }
+            },
+            Stmt::SDestructure(d) : ff_seed_expr(&Box::get(d).init, out),
+            Stmt::SExpr(e)        : ff_seed_expr(Box::get(e), out),
+            Stmt::SBlockLike(e)   : ff_seed_expr(Box::get(e), out),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : ff_seed_expr(Box::get(t), out),
+        None    : {},
+    }
+}
+
+fn ff_seed_expr(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EAssign(p)  : pin_root(&Box::get(p).a, out),
+        ExprKind::EBorrow(bb) :
+        {
+            if (Box::get(bb).mode == Mode::Exclusive)
+            {
+                pin_root(&Box::get(bb).e, out);
+            }
+        },
+        ExprKind::ESliceOf(s) :
+        {
+            if (Box::get(s).mode == Mode::Exclusive)
+            {
+                pin_root(&Box::get(s).base, out);
+            }
+        },
+        ExprKind::EReturn(r)  :
+        {
+            match (r)
+            {
+                Some(x) : ff_value_of(Box::get(x), out),
+                None    : {},
+            }
+        },
+        ExprKind::EClosure(c) :
+        {
+            foreach (n in &Box::get(c).captures)
+            {
+                HashSet::insert(out, String::clone(n));
+            }
+            ff_value_of_block(&Box::get(c).body, out);
+        },
+        ExprKind::ECall(c)    :
+        {
+            foreach (a in &Box::get(c).args)
+            {
+                ff_given(a, out);
+            }
+        },
+        _                     : {},
+    }
+    each_child(e, out, ff_seed_expr, ff_seed_block);
+}
+
+// The names an argument gives to its call: its value's (`ff_value_of`), and
+// what it lends (`&x`, `&mut x.f`, `&x[a .. b]`).
+fn ff_given(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EBorrow(bb) : pin_root(&Box::get(bb).e, out),
+        ExprKind::ESliceOf(s) : pin_root(&Box::get(s).base, out),
+        ExprKind::EParen(x)   : ff_given(Box::get(x), out),
+        _                     : ff_value_of(e, out),
+    }
+}
+
+// The names whose values are the value of `e`: itself, a part of it, a
+// branch's, a field's or an element's of a literal. Not a call's arguments.
+fn ff_value_of(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EPath(_)      : pin_root(e, out),
+        ExprKind::EField(_)     : pin_root(e, out),
+        ExprKind::EIndex(_)     : pin_root(e, out),
+        ExprKind::EParen(x)     : ff_value_of(Box::get(x), out),
+        ExprKind::EBlock(b)     : ff_value_of_block(b, out),
+        ExprKind::EUnsafe(b)    : ff_value_of_block(b, out),
+        ExprKind::EIf(i)        :
+        {
+            ff_value_of_block(&Box::get(i).then_, out);
+            match (&Box::get(i).else_)
+            {
+                Some(x) : ff_value_of(x, out),
+                None    : {},
+            }
+        },
+        ExprKind::EMatch(m)     :
+        {
+            foreach (a in &Box::get(m).arms)
+            {
+                ff_value_of(Box::get(&a.body), out);
+            }
+        },
+        ExprKind::EStructLit(s) :
+        {
+            foreach (f in &Box::get(s).fields)
+            {
+                ff_value_of(&f.value, out);
+            }
+        },
+        ExprKind::EArrayLit(es) :
+        {
+            foreach (x in es)
+            {
+                ff_value_of(x, out);
+            }
+        },
+        _                       : {},
+    }
+}
+
+fn ff_value_of_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    match (&b.tail)
+    {
+        Some(t) : ff_value_of(Box::get(t), out),
+        None    : {},
+    }
+}
+
+// Every name `e` mentions, in its blocks and closures too.
+fn ff_mentions(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    match (&e.kind)
+    {
+        ExprKind::EPath(p) :
+        {
+            if (Vec::len(&Box::get(p).segs) == 1)
+            {
+                HashSet::insert(out, String::clone(&Box::get(p).segs[0]));
+            }
+        },
+        _                  : {},
+    }
+    each_child(e, out, ff_mentions, ff_mentions_block);
+}
+
+fn ff_mentions_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    foreach (s in &b.stmts)
+    {
+        match (s)
+        {
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) : ff_mentions(e, out),
+                    None    : {},
+                }
+            },
+            Stmt::SDestructure(d) : ff_mentions(&Box::get(d).init, out),
+            Stmt::SExpr(e)        : ff_mentions(Box::get(e), out),
+            Stmt::SBlockLike(e)   : ff_mentions(Box::get(e), out),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : ff_mentions(Box::get(t), out),
+        None    : {},
+    }
+}
+
+// One unit, the names `e` mentions and `bound` (the names it binds), but
+// the closure-literal names: all of them once one of them is in `out`.
+fn ff_unit(ref<Expr, shared> e, ref<Vec<String>, shared> bound, ref<HashSet<String>, exclusive> out)
+{
+    HashSet<String> all = HashSet::new();
+    ff_mentions(e, &mut all);
+    foreach (n in bound)
+    {
+        HashSet::insert(&mut all, String::clone(n));
+    }
+    // Without the closure-literal names (`!x` in `out`).
+    Vec<String> m = Vec::new();
+    for (usize i = 0; i < HashSet::len(&all); i += 1)
+    {
+        ref<String, shared> k = HashSet::key_at(&all, i);
+        if (!HashSet::contains(out, &sprintf("!%s", k)))
+        {
+            Vec::push(&mut m, String::clone(k));
+        }
+    }
+    bool hit = false;
+    for (usize i = 0; i < Vec::len(&m) && !hit; i += 1)
+    {
+        hit = HashSet::contains(out, &m[i]);
+    }
+    if (hit)
+    {
+        foreach (k in &m)
+        {
+            HashSet::insert(out, String::clone(k));
+        }
+    }
+}
+
+// The blocks inside a unit (a block as a value, a closure's body): their
+// statements are units of their own as well.
+fn ff_inner(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    each_child(e, out, ff_inner, ff_flow_block);
+}
+
+fn ff_flow_block(ref<Block, shared> b, ref<HashSet<String>, exclusive> out)
+{
+    foreach (s in &b.stmts)
+    {
+        match (s)
+        {
+            Stmt::SLet(l)         :
+            {
+                match (&Box::get(l).init)
+                {
+                    Some(e) :
+                    {
+                        Vec<String> one = Vec::new();
+                        Vec::push(&mut one, String::clone(&Box::get(l).name));
+                        ff_unit(e, &one, out);
+                        ff_inner(e, out);
+                    },
+                    None    : {},
+                }
+            },
+            Stmt::SDestructure(d) :
+            {
+                ff_unit(&Box::get(d).init, &Box::get(d).names, out);
+                ff_inner(&Box::get(d).init, out);
+            },
+            Stmt::SExpr(e)        : ff_flow_stmt(Box::get(e), out),
+            Stmt::SBlockLike(e)   : ff_flow_stmt(Box::get(e), out),
+        }
+    }
+    match (&b.tail)
+    {
+        Some(t) : ff_flow_stmt(Box::get(t), out),
+        None    : {},
+    }
+}
+
+// A statement: an `if`, a loop, a `match` or a block by its parts (a
+// `match`'s scrutinee with the names its arms bind), anything else one unit.
+fn ff_flow_stmt(ref<Expr, shared> e, ref<HashSet<String>, exclusive> out)
+{
+    Vec<String> none = Vec::new();
+    match (&e.kind)
+    {
+        ExprKind::EIf(i)     :
+        {
+            ff_unit(&Box::get(i).cond, &none, out);
+            ff_inner(&Box::get(i).cond, out);
+            ff_flow_block(&Box::get(i).then_, out);
+            match (&Box::get(i).else_)
+            {
+                Some(x) : ff_flow_stmt(x, out),
+                None    : {},
+            }
+        },
+        ExprKind::EWhile(w)  :
+        {
+            ff_unit(&Box::get(w).cond, &none, out);
+            ff_inner(&Box::get(w).cond, out);
+            ff_flow_block(&Box::get(w).body, out);
+            match (&Box::get(w).step)
+            {
+                Some(x) : ff_flow_stmt(x, out),
+                None    : {},
+            }
+        },
+        ExprKind::EMatch(m)  :
+        {
+            Vec<String> binders = Vec::new();
+            foreach (a in &Box::get(m).arms)
+            {
+                match (&a.binder)
+                {
+                    Some(n) : Vec::push(&mut binders, String::clone(n)),
+                    None    : {},
+                }
+            }
+            ff_unit(&Box::get(m).scrut, &binders, out);
+            ff_inner(&Box::get(m).scrut, out);
+            foreach (a in &Box::get(m).arms)
+            {
+                ff_flow_stmt(Box::get(&a.body), out);
+            }
+        },
+        ExprKind::EBlock(b)  : ff_flow_block(b, out),
+        ExprKind::EUnsafe(b) : ff_flow_block(b, out),
+        ExprKind::EParen(x)  : ff_flow_stmt(Box::get(x), out),
+        _                    :
+        {
+            ff_unit(e, &none, out);
+            ff_inner(e, out);
+        },
+    }
+}

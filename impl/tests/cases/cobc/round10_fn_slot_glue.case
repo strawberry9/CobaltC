@@ -1,0 +1,2448 @@
+# D-0355 (finding 095-1): a decided program ends, copies and moves values that
+# hold `fn` values by each type's own glue (`cb_fe_…`, `cb_fs_…`, `cb_fm_…`),
+# with no walk of the type's descriptor where every slot is empty or a fn
+# item (`cb_fn_quiet`), and `Vec::push`/`Vec::pop` of such elements move
+# their bytes. A value holding closures that own resources is given to the
+# runtime whole, so a destructor that faults leaves the rest of the value to
+# the unwind ([Fault-Unwind]). Run decided, with the record kept
+# (`COBALTC_DECIDED=0`) and with every check: the same output.
+# D-0355 (finding 016-2): noted values assigned whole and destructured end in
+# the order of the record-keeping form (noted.cb), and a whole write over a
+# noted local that may still be live faults (over.cb); a value built where it
+# is borrowed ends with its statement (borrowed.cb).
+file glue.cb
+import std;
+
+fn hello(u64 x) : u64
+{
+    x + 1
+}
+
+enum WithFn
+{
+    A(u64),
+    C(fn(u64) : u64),
+}
+
+struct F
+{
+    u64 id;
+    WithFn a;
+}
+
+fn call(ref<F, shared> f, u64 x) : u64
+{
+    match (&f.a)
+    {
+        WithFn::A(n) : *n + x,
+        WithFn::C(g) : g(x),
+    }
+}
+
+fn main()
+{
+    u64 acc = 0;
+    Vec<F> v = Vec::new();
+    foreach (i in 0..100: u64)
+    {
+        Vec::push(&mut v, F { .id = i, .a = WithFn::A(i) });
+        Vec::push(&mut v, F { .id = i, .a = WithFn::C(hello) });
+        String tag = sprintf("t%v", i);
+        Vec::push(&mut v, F { .id = i, .a = WithFn::C(move [tag](u64 x) : u64 { x + widen<u64>(StringView::len(&tag)) }) });
+        F p = Option::unwrap(Vec::pop(&mut v));
+        acc += call(&p, i) + p.id;
+    }
+    foreach (f in &v)
+    {
+        acc += call(f, 1);
+    }
+    printf("%v %v\n", acc, Vec::len(&v));
+}
+end
+file rest.cb
+// A value holding two closures, each owning a resource whose destructor
+// prints, ends as a parameter; the first one's destructor faults: the
+// second still ends in the unwind ([Fault-Unwind]'s rest).
+import std;
+
+resource struct Loud
+{
+    u64 id;
+}
+
+fn Loud::drop(ref<Loud, exclusive> l)
+{
+    printf("drop %v\n", l.id);
+    if (l.id == 2)
+    {
+        assert(false, "boom");
+    }
+}
+
+struct Two
+{
+    fn(u64) : u64 a;
+    fn(u64) : u64 b;
+}
+
+fn mk(u64 i) : fn(u64) : u64
+{
+    Loud l = Loud { .id = i };
+    move [l](u64 x) : u64 { x + l.id }
+}
+
+fn consume(Two t) : u64
+{
+    (t.a)(10) + (t.b)(20)
+}
+
+fn main()
+{
+    Vec<Two> v = Vec::new();
+    Vec::push(&mut v, Two { .a = mk(1), .b = mk(2) });
+    Two t = Option::unwrap(Vec::pop(&mut v));
+    printf("%v\n", consume(t));
+}
+end
+file noted.cb
+// D-0355 (finding 016-2): noted values (a destructor inside) assigned whole
+// and destructured, decided: a part `..` passes over ends before the
+// named parts bound ahead of it ([Let-Destructure]).
+import std;
+
+resource struct Tag
+{
+    u64 id;
+}
+
+fn Tag::drop(ref<Tag, exclusive> t)
+{
+    printf("end %v\n", t.id);
+}
+
+enum Term
+{
+    Int(u64),
+    Pair(Rc<Vec<Term>>),
+}
+
+struct Node
+{
+    Tag t;
+    Rc<u64> r;
+}
+
+struct Choice
+{
+    Term goal;
+    Option<Rc<Node>> cont;
+    Tag extra;
+    u64 n;
+}
+
+fn mk(u64 i) : Node
+{
+    Node { .t = Tag { .id = i }, .r = Rc::new(i * 10) }
+}
+
+fn next(Node old, u64 i) : Node
+{
+    printf("from %v\n", old.t.id);
+    mk(i)
+}
+
+fn pair(Term a, Term b) : Term
+{
+    Vec<Term> v = Vec::new();
+    Vec::push(&mut v, a);
+    Vec::push(&mut v, b);
+    Term::Pair(Rc::new(v))
+}
+
+fn size(ref<Term, shared> t) : u64
+{
+    match (t)
+    {
+        Term::Int(_)  : 1,
+        Term::Pair(p) :
+        {
+            u64 s = 0;
+            foreach (e in Rc::get(p))
+            {
+                s += size(e);
+            }
+            s
+        },
+    }
+}
+
+fn main()
+{
+    Node n = mk(1);
+    for (u64 i = 2; i < 4; i += 1)
+    {
+        n = next(n, i);
+        printf("now %v\n", *Rc::get(&n.r));
+    }
+    Term lhs = Term::Int(0);
+    for (u64 i = 1; i < 5; i += 1)
+    {
+        lhs = pair(lhs, Term::Int(i));
+    }
+    printf("size %v\n", size(&lhs));
+    Choice ch = Choice { .goal = lhs, .cont = Some(Rc::new(mk(7))), .extra = Tag { .id = 8 }, .n = 3 };
+    Choice { goal, cont, .. } = ch;
+    printf("goal %v cont %v\n", size(&goal), Option::is_some(&cont));
+}
+end
+file over.cb
+// D-0355 (finding 016-2): a noted local assigned whole while it may still be
+// live: `diag.overwrite-of-live-resource`, the new value ended first.
+import std;
+
+resource struct Tag
+{
+    u64 id;
+}
+
+fn Tag::drop(ref<Tag, exclusive> t)
+{
+    printf("end %v\n", t.id);
+}
+
+struct Node
+{
+    Tag t;
+    Rc<u64> r;
+}
+
+fn mk(u64 i) : Node
+{
+    Node { .t = Tag { .id = i }, .r = Rc::new(i * 10) }
+}
+
+fn keep(Node n) : u64
+{
+    *Rc::get(&n.r)
+}
+
+fn main()
+{
+    bool c = arg_count() < 100;
+    Node n = mk(1);
+    if (!c)
+    {
+        printf("%v\n", keep(n));
+    }
+    n = mk(2);
+    printf("not reached %v\n", n.t.id);
+}
+end
+file params.cb
+// D-0355 (finding 042): `fn` parameters of functions that call themselves,
+// only called or passed on, are noted (no object); a self tail call keeps
+// its parameter's object; a closure owning a resource passed down a
+// recursion ends in the unwind of a fault at its bottom.
+import std;
+
+resource struct Tag
+{
+    u64 id;
+}
+
+fn Tag::drop(ref<Tag, exclusive> t)
+{
+    printf("end %v\n", t.id);
+}
+
+fn walk(u64 n, fn(u64) : u64 f) : u64
+{
+    if (n == 0)
+    {
+        return f(0);
+    }
+    u64 a = walk(n - 1, f);
+    a + f(n) + count(f)
+}
+
+fn count(fn(u64) : u64 f) : u64
+{
+    f(100)
+}
+
+fn tail(u64 n, u64 acc, fn(u64) : u64 f) : u64
+{
+    if (n == 0)
+    {
+        return acc;
+    }
+    tail(n - 1, acc + f(n), f)
+}
+
+fn boom(u64 n, fn(u64) : u64 f) : u64
+{
+    if (n == 0)
+    {
+        assert(f(0) == 1, "boom");
+        return 0;
+    }
+    boom(n - 1, f) + 1
+}
+
+fn main()
+{
+    Tag t = Tag { .id = 1 };
+    u64 k = t.id + 6;
+    u64 r = walk(5, [k](u64 x) : u64 { x + k });
+    printf("walk %v\n", r);
+    Tag t2 = Tag { .id = 2 };
+    u64 k2 = t2.id;
+    printf("tail %v\n", tail(100000, 0, [k2](u64 x) : u64 { x * k2 }));
+    printf("item %v\n", walk(3, [](u64 x) : u64 { x }));
+    Tag t3 = Tag { .id = 3 };
+    handle<u64> h = spawn(boom, 50, move [t3](u64 x) : u64 { x + t3.id });
+    match (try_join(h))
+    {
+        Ok(v)  : printf("ok %v\n", v),
+        Err(e) : printf("failed %v\n", &ThreadFailure::diagnostic(&e)),
+    }
+}
+end
+file moved.cb
+// The same with a closure that owns a resource: a pass moves it, and a
+// call of the moved parameter faults.
+import std;
+
+resource struct Tag
+{
+    u64 id;
+}
+
+fn Tag::drop(ref<Tag, exclusive> t)
+{
+    printf("end %v\n", t.id);
+}
+
+fn walk(u64 n, fn(u64) : u64 f) : u64
+{
+    if (n == 0)
+    {
+        return f(0);
+    }
+    u64 a = walk(n - 1, f);
+    a + f(n) + count(f)
+}
+
+fn count(fn(u64) : u64 f) : u64
+{
+    f(100)
+}
+
+fn tail(u64 n, u64 acc, fn(u64) : u64 f) : u64
+{
+    if (n == 0)
+    {
+        return acc;
+    }
+    tail(n - 1, acc + f(n), f)
+}
+
+fn boom(u64 n, fn(u64) : u64 f) : u64
+{
+    if (n == 0)
+    {
+        assert(f(0) == 1, "boom");
+        return 0;
+    }
+    boom(n - 1, f) + 1
+}
+
+fn main()
+{
+    Tag t = Tag { .id = 1 };
+    u64 r = walk(5, move [t](u64 x) : u64 { x + t.id });
+    printf("walk %v\n", r);
+    Tag t2 = Tag { .id = 2 };
+    printf("tail %v\n", tail(100000, 0, move [t2](u64 x) : u64 { x * t2.id }));
+    printf("item %v\n", walk(3, [](u64 x) : u64 { x }));
+    Tag t3 = Tag { .id = 3 };
+    handle<u64> h = spawn(boom, 50, move [t3](u64 x) : u64 { x + t3.id });
+    match (try_join(h))
+    {
+        Ok(v)  : printf("ok %v\n", v),
+        Err(e) : printf("failed %v\n", &ThreadFailure::diagnostic(&e)),
+    }
+}
+end
+file borrowed.cb
+// D-0355 (finding 016-2): a value built where it is borrowed (`&Term::Int(i)`),
+// of a type with a destructor inside, is the statement's own with no object:
+// it ends where the statement ends, before the next, and in a fault's unwind.
+import std;
+
+resource struct Tag
+{
+    u64 id;
+}
+
+fn Tag::drop(ref<Tag, exclusive> t)
+{
+    printf("end %v\n", t.id);
+}
+
+enum Term
+{
+    Int(u64),
+    Tagged(Rc<Tag>),
+    Pair(Rc<Vec<Term>>),
+}
+
+struct Box2
+{
+    Term t;
+    u64 n;
+}
+
+fn size(ref<Term, shared> t) : u64
+{
+    match (t)
+    {
+        Term::Int(n)    : *n,
+        Term::Tagged(r) : Rc::get(r).id * 100,
+        Term::Pair(p)   :
+        {
+            u64 s = 0;
+            foreach (e in Rc::get(p))
+            {
+                s += size(e);
+            }
+            s
+        },
+    }
+}
+
+fn two(ref<Term, shared> a, ref<Term, shared> b) : u64
+{
+    printf("two\n");
+    size(a) + size(b)
+}
+
+fn boom(ref<Term, shared> a, u64 k) : u64
+{
+    assert(k != 3, "boom");
+    size(a)
+}
+
+fn check(u64 k) : Result<u64, u64>
+{
+    if (k == 2)
+    {
+        return Ok(two(&Term::Tagged(Rc::new(Tag { .id = 20 })), &Term::Tagged(Rc::new(Tag { .id = 21 }))));
+    }
+    Ok(size(&Box2 { .t = Term::Int(k), .n = 1 }.t) + 1)
+}
+
+fn main()
+{
+    u64 acc = 0;
+    for (u64 i = 0; i < 4; i += 1)
+    {
+        acc += size(&Term::Int(i)) + two(&Term::Tagged(Rc::new(Tag { .id = i })), &Term::Int(5));
+        printf("acc %v\n", acc);
+    }
+    printf("check %v\n", Result::unwrap(check(2)));
+    printf("check %v\n", Result::unwrap(check(7)));
+    printf("last %v\n", boom(&Term::Tagged(Rc::new(Tag { .id = 9 })), 3));
+}
+end
+run $COBC --cc $CC --run glue.cb
+status 0
+stdout-is 15440 200\n
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run glue.cb
+status 0
+stdout-is 15440 200\n
+run $COBC --cc $CC --all-checks --run glue.cb
+status 0
+stdout-is 15440 200\n
+run $COBC --cc $CC --run rest.cb
+status 1
+stdout-is drop 2\ndrop 1\n
+stderr-has diag.assert-failed
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run rest.cb
+status 1
+stdout-is drop 2\ndrop 1\n
+stderr-has diag.assert-failed
+run $COBC --cc $CC --run noted.cb
+status 0
+stdout-is from 1\nend 1\nnow 20\nfrom 2\nend 2\nnow 30\nsize 5\ngoal 5 cont true\nend 8\nend 7\nend 3\n
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run noted.cb
+status 0
+stdout-is from 1\nend 1\nnow 20\nfrom 2\nend 2\nnow 30\nsize 5\ngoal 5 cont true\nend 8\nend 7\nend 3\n
+run $COBC --cc $CC --run over.cb
+status 1
+stdout-is end 2\nend 1\n
+stderr-has diag.overwrite-of-live-resource
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run over.cb
+status 1
+stdout-is end 2\nend 1\n
+stderr-has diag.overwrite-of-live-resource
+run $COBC --cc $CC --run params.cb
+status 0
+stdout-is walk 592\ntail 10000100000\nitem 306\nend 3\nfailed diag.assert-failed\nend 2\nend 1\n
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run params.cb
+status 0
+stdout-is walk 592\ntail 10000100000\nitem 306\nend 3\nfailed diag.assert-failed\nend 2\nend 1\n
+run $COBC --cc $CC --run moved.cb
+status 1
+stdout-is end 1\n
+stderr-has diag.stale-binding
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run moved.cb
+status 1
+stdout-is end 1\n
+stderr-has diag.stale-binding
+run $COBC --cc $CC --run borrowed.cb
+status 1
+stdout-is two\nend 0\nacc 5\ntwo\nend 1\nacc 111\ntwo\nend 2\nacc 318\ntwo\nend 3\nacc 626\ntwo\nend 21\nend 20\ncheck 4100\ncheck 8\nend 9\n
+stderr-has diag.assert-failed
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run borrowed.cb
+status 1
+stdout-is two\nend 0\nacc 5\ntwo\nend 1\nacc 111\ntwo\nend 2\nacc 318\ntwo\nend 3\nacc 626\ntwo\nend 21\nend 20\ncheck 4100\ncheck 8\nend 9\n
+stderr-has diag.assert-failed
+
+# Review R2-1 and review 3: the parts of a destructuring end in the reverse
+# order of binding ([Let-Destructure], [Block-Exit]): the named parts in the
+# order written, then the parts `..` passes over in field order, each a
+# binding of its own; and a value whose end runs code of the program (a
+# struct with a destructor not declared `resource`) bound before them ends
+# after them. The same decided, with the record kept and with every check.
+# order_mix.cb is generated by stress/round10/fix/F/r3/gen4.py (seed 11,
+# 20 tests) with its expected output computed from the spec order, not by a
+# compiler: every mix of a resource, a closure owning one, a struct holding
+# such a closure, a fn item, a value holding a `Vec`, a plain struct with a
+# destructor and plain data; `..` first, between and last; a part moved out
+# before the block ends; a `let` before and after; in a block, a match arm,
+# nested, and left by `return`, `break` and `?`. (Update 227 ended a
+# passed-over part bound after a `fn` part before it; order_c1.cb.)
+file order_mix.cb
+import std;
+
+fn item() : u64
+{
+    7
+}
+
+fn fails(bool b) : Result<u64, String>
+{
+    if (b)
+    {
+        return Err(sprintf("e"));
+    }
+    Ok(1)
+}
+
+resource struct D0
+{
+    u64 id;
+    String tag;
+}
+
+fn D0::drop(ref<D0, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d0(D0 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf0(u64 id) : fn() : u64
+{
+    D0 d = D0 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f0(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct K0
+{
+    u64 id;
+    String tag;
+}
+
+fn K0::drop(ref<K0, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k0(K0 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+resource struct LV0
+{
+    Vec<u64> xs;
+    u64 id;
+}
+
+fn LV0::drop(ref<LV0, exclusive> self)
+{
+    printf("dropv %v\n", self.id);
+}
+
+fn eat_v0(LV0 v)
+{
+    printf("eat %v\n", v.id);
+}
+
+struct S0
+{
+    LV0 p0;
+    K0 p1;
+    fn() : u64 p2;
+}
+
+enum E0
+{
+    Nop,
+    One(S0),
+}
+
+struct N0
+{
+    S0 m;
+    D0 z;
+}
+
+fn t0()
+{
+    printf("t0\n");
+    {
+        fn() : u64 w = mkf0(160);
+        S0 { .. } = S0 { .p0 = LV0 { .xs = Vec::new(), .id = 100 }, .p1 = K0 { .id = 101, .tag = sprintf("k") }, .p2 = mkf0(102) };
+        fn() : u64 y = mkf0(150);
+        if (0 + y() + w() == 999999999) { printf("never\n"); }
+        printf("u\n");
+    }
+}
+
+resource struct D1
+{
+    u64 id;
+    String tag;
+}
+
+fn D1::drop(ref<D1, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d1(D1 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf1(u64 id) : fn() : u64
+{
+    D1 d = D1 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f1(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct K1
+{
+    u64 id;
+    String tag;
+}
+
+fn K1::drop(ref<K1, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k1(K1 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+resource struct LV1
+{
+    Vec<u64> xs;
+    u64 id;
+}
+
+fn LV1::drop(ref<LV1, exclusive> self)
+{
+    printf("dropv %v\n", self.id);
+}
+
+fn eat_v1(LV1 v)
+{
+    printf("eat %v\n", v.id);
+}
+
+struct S1
+{
+    LV1 p0;
+    K1 p1;
+    fn() : u64 p2;
+}
+
+enum E1
+{
+    Nop,
+    One(S1),
+}
+
+struct N1
+{
+    S1 m;
+    D1 z;
+}
+
+fn t1()
+{
+    printf("t1\n");
+    {
+        fn() : u64 w = mkf1(260);
+        S1 { p2 : x2, .. } = S1 { .p0 = LV1 { .xs = Vec::new(), .id = 200 }, .p1 = K1 { .id = 201, .tag = sprintf("k") }, .p2 = mkf1(202) };
+        eat_f1(x2);
+        if (0 + w() == 999999999) { printf("never\n"); }
+        printf("u\n");
+    }
+}
+
+resource struct D2
+{
+    u64 id;
+    String tag;
+}
+
+fn D2::drop(ref<D2, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d2(D2 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf2(u64 id) : fn() : u64
+{
+    D2 d = D2 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f2(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W2
+{
+    fn() : u64 g;
+}
+
+fn eat_w2(W2 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct K2
+{
+    u64 id;
+    String tag;
+}
+
+fn K2::drop(ref<K2, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k2(K2 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+struct S2
+{
+    K2 p0;
+    D2 p1;
+    fn() : u64 p2;
+}
+
+enum E2
+{
+    Nop,
+    One(S2),
+}
+
+struct N2
+{
+    S2 m;
+    D2 z;
+}
+
+fn t2()
+{
+    printf("t2\n");
+    match (E2::One(S2 { .p0 = K2 { .id = 300, .tag = sprintf("k") }, .p1 = D2 { .id = 301, .tag = sprintf("t") }, .p2 = mkf2(302) }))
+    {
+        E2::One(s) :
+        {
+            S2 { p2 : x2, p0 : x0, .. } = s;
+            W2 y = W2 { .g = mkf2(350) };
+            if (x2() + x0.id + (y.g)() == 999999999) { printf("never\n"); }
+            printf("u\n");
+        },
+        E2::Nop    : {},
+    }
+}
+
+resource struct D3
+{
+    u64 id;
+    String tag;
+}
+
+fn D3::drop(ref<D3, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d3(D3 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf3(u64 id) : fn() : u64
+{
+    D3 d = D3 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f3(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W3
+{
+    fn() : u64 g;
+}
+
+fn eat_w3(W3 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct K3
+{
+    u64 id;
+    String tag;
+}
+
+fn K3::drop(ref<K3, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k3(K3 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+resource struct LV3
+{
+    Vec<u64> xs;
+    u64 id;
+}
+
+fn LV3::drop(ref<LV3, exclusive> self)
+{
+    printf("dropv %v\n", self.id);
+}
+
+fn eat_v3(LV3 v)
+{
+    printf("eat %v\n", v.id);
+}
+
+struct S3
+{
+    LV3 p0;
+    K3 p1;
+    fn() : u64 p2;
+}
+
+enum E3
+{
+    Nop,
+    One(S3),
+}
+
+struct N3
+{
+    S3 m;
+    D3 z;
+}
+
+fn t3()
+{
+    printf("t3\n");
+    {
+        S3 { p0, p1, .. } = S3 { .p0 = LV3 { .xs = Vec::new(), .id = 400 }, .p1 = K3 { .id = 401, .tag = sprintf("k") }, .p2 = mkf3(402) };
+        eat_v3(p0);
+        W3 y = W3 { .g = mkf3(450) };
+        if (p1.id + (y.g)() == 999999999) { printf("never\n"); }
+        printf("u\n");
+    }
+}
+
+resource struct D4
+{
+    u64 id;
+    String tag;
+}
+
+fn D4::drop(ref<D4, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d4(D4 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf4(u64 id) : fn() : u64
+{
+    D4 d = D4 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f4(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct K4
+{
+    u64 id;
+    String tag;
+}
+
+fn K4::drop(ref<K4, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k4(K4 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+struct S4
+{
+    D4 p0;
+    fn() : u64 p1;
+    D4 p2;
+}
+
+enum E4
+{
+    Nop,
+    One(S4),
+}
+
+struct N4
+{
+    S4 m;
+    D4 z;
+}
+
+fn t4()
+{
+    printf("t4\n");
+    match (E4::One(S4 { .p0 = D4 { .id = 500, .tag = sprintf("t") }, .p1 = mkf4(501), .p2 = D4 { .id = 502, .tag = sprintf("t") } }))
+    {
+        E4::One(s) :
+        {
+            K4 w = K4 { .id = 560, .tag = sprintf("k") };
+            S4 { p1 : x1, p2 : x2, .. } = s;
+            D4 y = D4 { .id = 550, .tag = sprintf("t") };
+            if (x1() + x2.id + y.id + w.id == 999999999) { printf("never\n"); }
+            printf("u\n");
+        },
+        E4::Nop    : {},
+    }
+}
+
+resource struct D5
+{
+    u64 id;
+    String tag;
+}
+
+fn D5::drop(ref<D5, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d5(D5 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf5(u64 id) : fn() : u64
+{
+    D5 d = D5 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f5(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W5
+{
+    fn() : u64 g;
+}
+
+fn eat_w5(W5 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct K5
+{
+    u64 id;
+    String tag;
+}
+
+fn K5::drop(ref<K5, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k5(K5 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+struct S5
+{
+    W5 p0;
+    D5 p1;
+    fn() : u64 p2;
+}
+
+enum E5
+{
+    Nop,
+    One(S5),
+}
+
+struct N5
+{
+    S5 m;
+    D5 z;
+}
+
+fn t5()
+{
+    printf("t5\n");
+    match (E5::One(S5 { .p0 = W5 { .g = mkf5(600) }, .p1 = D5 { .id = 601, .tag = sprintf("t") }, .p2 = mkf5(602) }))
+    {
+        E5::One(s) :
+        {
+            D5 w = D5 { .id = 660, .tag = sprintf("t") };
+            S5 { p2 : x2, .. } = s;
+            K5 y = K5 { .id = 650, .tag = sprintf("k") };
+            if (x2() + y.id + w.id == 999999999) { printf("never\n"); }
+            printf("u\n");
+        },
+        E5::Nop    : {},
+    }
+}
+
+resource struct D6
+{
+    u64 id;
+    String tag;
+}
+
+fn D6::drop(ref<D6, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d6(D6 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf6(u64 id) : fn() : u64
+{
+    D6 d = D6 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f6(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct K6
+{
+    u64 id;
+    String tag;
+}
+
+fn K6::drop(ref<K6, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k6(K6 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+struct S6
+{
+    D6 p0;
+    fn() : u64 p1;
+    D6 p2;
+}
+
+enum E6
+{
+    Nop,
+    One(S6),
+}
+
+struct N6
+{
+    S6 m;
+    D6 z;
+}
+
+fn t6()
+{
+    printf("t6\n");
+    match (E6::One(S6 { .p0 = D6 { .id = 700, .tag = sprintf("t") }, .p1 = mkf6(701), .p2 = D6 { .id = 702, .tag = sprintf("t") } }))
+    {
+        E6::One(s) :
+        {
+            fn() : u64 w = mkf6(760);
+            S6 { p1 : x1, p0 : x0, p2 : x2 } = s;
+            K6 y = K6 { .id = 750, .tag = sprintf("k") };
+            if (x1() + x0.id + x2.id + y.id + w() == 999999999) { printf("never\n"); }
+            printf("u\n");
+        },
+        E6::Nop    : {},
+    }
+}
+
+resource struct D7
+{
+    u64 id;
+    String tag;
+}
+
+fn D7::drop(ref<D7, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d7(D7 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf7(u64 id) : fn() : u64
+{
+    D7 d = D7 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f7(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct K7
+{
+    u64 id;
+    String tag;
+}
+
+fn K7::drop(ref<K7, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k7(K7 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+resource struct LV7
+{
+    Vec<u64> xs;
+    u64 id;
+}
+
+fn LV7::drop(ref<LV7, exclusive> self)
+{
+    printf("dropv %v\n", self.id);
+}
+
+fn eat_v7(LV7 v)
+{
+    printf("eat %v\n", v.id);
+}
+
+struct S7
+{
+    LV7 p0;
+    K7 p1;
+    fn() : u64 p2;
+}
+
+enum E7
+{
+    Nop,
+    One(S7),
+}
+
+struct N7
+{
+    S7 m;
+    D7 z;
+}
+
+fn t7()
+{
+    printf("t7\n");
+    for (u64 i = 0; i < 3; i += 1)
+    {
+        S7 { p0 : x0, p2 : x2, .. } = S7 { .p0 = LV7 { .xs = Vec::new(), .id = 800 }, .p1 = K7 { .id = 801, .tag = sprintf("k") }, .p2 = mkf7(802) };
+        eat_v7(x0);
+        if (x2() == 999999999) { printf("never\n"); }
+        printf("u\n");
+        if (i == 1)
+        {
+            break;
+        }
+    }
+}
+
+resource struct D8
+{
+    u64 id;
+    String tag;
+}
+
+fn D8::drop(ref<D8, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d8(D8 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf8(u64 id) : fn() : u64
+{
+    D8 d = D8 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f8(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+resource struct L8
+{
+    u64 id;
+}
+
+fn L8::drop(ref<L8, exclusive> self)
+{
+    printf("dropl %v\n", self.id);
+}
+
+fn eat_l8(L8 l)
+{
+    printf("eat %v\n", l.id);
+}
+
+struct S8
+{
+    fn() : u64 p0;
+    fn() : u64 p1;
+    fn() : u64 p2;
+}
+
+enum E8
+{
+    Nop,
+    One(S8),
+}
+
+struct N8
+{
+    S8 m;
+    D8 z;
+}
+
+fn t8()
+{
+    printf("t8\n");
+    {
+        D8 w = D8 { .id = 960, .tag = sprintf("t") };
+        N8 { m, .. } = N8 { .m = S8 { .p0 = mkf8(900), .p1 = mkf8(901), .p2 = mkf8(902) }, .z = D8 { .id = 990, .tag = sprintf("z") } };
+        S8 { p1, .. } = m;
+        eat_f8(p1);
+        L8 y = L8 { .id = 950 };
+        if (0 + y.id + w.id == 999999999) { printf("never\n"); }
+        printf("u\n");
+    }
+}
+
+resource struct D9
+{
+    u64 id;
+    String tag;
+}
+
+fn D9::drop(ref<D9, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d9(D9 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf9(u64 id) : fn() : u64
+{
+    D9 d = D9 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f9(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct K9
+{
+    u64 id;
+    String tag;
+}
+
+fn K9::drop(ref<K9, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k9(K9 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+resource struct LV9
+{
+    Vec<u64> xs;
+    u64 id;
+}
+
+fn LV9::drop(ref<LV9, exclusive> self)
+{
+    printf("dropv %v\n", self.id);
+}
+
+fn eat_v9(LV9 v)
+{
+    printf("eat %v\n", v.id);
+}
+
+struct S9
+{
+    LV9 p0;
+    K9 p1;
+    fn() : u64 p2;
+}
+
+enum E9
+{
+    Nop,
+    One(S9),
+}
+
+struct N9
+{
+    S9 m;
+    D9 z;
+}
+
+fn t9()
+{
+    printf("t9\n");
+    for (u64 i = 0; i < 3; i += 1)
+    {
+        fn() : u64 w = mkf9(1060);
+        S9 { p1 : x1, .. } = S9 { .p0 = LV9 { .xs = Vec::new(), .id = 1000 }, .p1 = K9 { .id = 1001, .tag = sprintf("k") }, .p2 = mkf9(1002) };
+        D9 y = D9 { .id = 1050, .tag = sprintf("t") };
+        if (x1.id + y.id + w() == 999999999) { printf("never\n"); }
+        printf("u\n");
+        if (i == 1)
+        {
+            break;
+        }
+    }
+}
+
+resource struct D10
+{
+    u64 id;
+    String tag;
+}
+
+fn D10::drop(ref<D10, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d10(D10 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf10(u64 id) : fn() : u64
+{
+    D10 d = D10 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f10(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+resource struct L10
+{
+    u64 id;
+}
+
+fn L10::drop(ref<L10, exclusive> self)
+{
+    printf("dropl %v\n", self.id);
+}
+
+fn eat_l10(L10 l)
+{
+    printf("eat %v\n", l.id);
+}
+
+struct S10
+{
+    fn() : u64 p0;
+    D10 p1;
+    L10 p2;
+    fn() : u64 p3;
+}
+
+enum E10
+{
+    Nop,
+    One(S10),
+}
+
+struct N10
+{
+    S10 m;
+    D10 z;
+}
+
+fn t10()
+{
+    printf("t10\n");
+    for (u64 i = 0; i < 2; i += 1)
+    {
+        fn() : u64 w = mkf10(1160);
+        S10 { p2, p1, p3, .. } = S10 { .p0 = mkf10(1100), .p1 = D10 { .id = 1101, .tag = sprintf("t") }, .p2 = L10 { .id = 1102 }, .p3 = mkf10(1103) };
+        if (p2.id + p1.id + p3() + w() == 999999999) { printf("never\n"); }
+        printf("u\n");
+        if (i == 0)
+        {
+            return;
+        }
+    }
+}
+
+resource struct D11
+{
+    u64 id;
+    String tag;
+}
+
+fn D11::drop(ref<D11, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d11(D11 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf11(u64 id) : fn() : u64
+{
+    D11 d = D11 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f11(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+resource struct L11
+{
+    u64 id;
+}
+
+fn L11::drop(ref<L11, exclusive> self)
+{
+    printf("dropl %v\n", self.id);
+}
+
+fn eat_l11(L11 l)
+{
+    printf("eat %v\n", l.id);
+}
+
+struct S11
+{
+    fn() : u64 p0;
+    D11 p1;
+    L11 p2;
+    fn() : u64 p3;
+}
+
+enum E11
+{
+    Nop,
+    One(S11),
+}
+
+struct N11
+{
+    S11 m;
+    D11 z;
+}
+
+fn t11()
+{
+    printf("t11\n");
+    match (E11::One(S11 { .p0 = mkf11(1200), .p1 = D11 { .id = 1201, .tag = sprintf("t") }, .p2 = L11 { .id = 1202 }, .p3 = mkf11(1203) }))
+    {
+        E11::One(s) :
+        {
+            S11 { p3 : x3, p1 : x1, p2 : x2, .. } = s;
+            fn() : u64 y = mkf11(1250);
+            if (x3() + x1.id + x2.id + y() == 999999999) { printf("never\n"); }
+            printf("u\n");
+        },
+        E11::Nop    : {},
+    }
+}
+
+resource struct D12
+{
+    u64 id;
+    String tag;
+}
+
+fn D12::drop(ref<D12, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d12(D12 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf12(u64 id) : fn() : u64
+{
+    D12 d = D12 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f12(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+resource struct L12
+{
+    u64 id;
+}
+
+fn L12::drop(ref<L12, exclusive> self)
+{
+    printf("dropl %v\n", self.id);
+}
+
+fn eat_l12(L12 l)
+{
+    printf("eat %v\n", l.id);
+}
+
+struct S12
+{
+    fn() : u64 p0;
+    D12 p1;
+    L12 p2;
+    fn() : u64 p3;
+}
+
+enum E12
+{
+    Nop,
+    One(S12),
+}
+
+struct N12
+{
+    S12 m;
+    D12 z;
+}
+
+fn t12()
+{
+    printf("t12\n");
+    {
+        D12 w = D12 { .id = 1360, .tag = sprintf("t") };
+        S12 { p2, p3, .. } = S12 { .p0 = mkf12(1300), .p1 = D12 { .id = 1301, .tag = sprintf("t") }, .p2 = L12 { .id = 1302 }, .p3 = mkf12(1303) };
+        eat_f12(p3);
+        D12 y = D12 { .id = 1350, .tag = sprintf("t") };
+        if (p2.id + y.id + w.id == 999999999) { printf("never\n"); }
+        printf("u\n");
+    }
+}
+
+resource struct D13
+{
+    u64 id;
+    String tag;
+}
+
+fn D13::drop(ref<D13, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d13(D13 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf13(u64 id) : fn() : u64
+{
+    D13 d = D13 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f13(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W13
+{
+    fn() : u64 g;
+}
+
+fn eat_w13(W13 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct S13
+{
+    D13 p0;
+    fn() : u64 p1;
+    D13 p2;
+}
+
+enum E13
+{
+    Nop,
+    One(S13),
+}
+
+struct N13
+{
+    S13 m;
+    D13 z;
+}
+
+fn t13()
+{
+    printf("t13\n");
+    for (u64 i = 0; i < 2; i += 1)
+    {
+        W13 w = W13 { .g = mkf13(1460) };
+        S13 { p2, p0, .. } = S13 { .p0 = D13 { .id = 1400, .tag = sprintf("t") }, .p1 = mkf13(1401), .p2 = D13 { .id = 1402, .tag = sprintf("t") } };
+        D13 y = D13 { .id = 1450, .tag = sprintf("t") };
+        if (p2.id + p0.id + y.id + (w.g)() == 999999999) { printf("never\n"); }
+        printf("u\n");
+        if (i == 0)
+        {
+            return;
+        }
+    }
+}
+
+resource struct D14
+{
+    u64 id;
+    String tag;
+}
+
+fn D14::drop(ref<D14, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d14(D14 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf14(u64 id) : fn() : u64
+{
+    D14 d = D14 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f14(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W14
+{
+    fn() : u64 g;
+}
+
+fn eat_w14(W14 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+resource struct L14
+{
+    u64 id;
+}
+
+fn L14::drop(ref<L14, exclusive> self)
+{
+    printf("dropl %v\n", self.id);
+}
+
+fn eat_l14(L14 l)
+{
+    printf("eat %v\n", l.id);
+}
+
+struct S14
+{
+    fn() : u64 p0;
+    D14 p1;
+    L14 p2;
+    fn() : u64 p3;
+}
+
+enum E14
+{
+    Nop,
+    One(S14),
+}
+
+struct N14
+{
+    S14 m;
+    D14 z;
+}
+
+fn t14()
+{
+    printf("t14\n");
+    for (u64 i = 0; i < 2; i += 1)
+    {
+        W14 w = W14 { .g = mkf14(1560) };
+        S14 { p3 : x3, p1 : x1, .. } = S14 { .p0 = mkf14(1500), .p1 = D14 { .id = 1501, .tag = sprintf("t") }, .p2 = L14 { .id = 1502 }, .p3 = mkf14(1503) };
+        fn() : u64 y = mkf14(1550);
+        if (x3() + x1.id + y() + (w.g)() == 999999999) { printf("never\n"); }
+        printf("u\n");
+        if (i == 0)
+        {
+            return;
+        }
+    }
+}
+
+resource struct D15
+{
+    u64 id;
+    String tag;
+}
+
+fn D15::drop(ref<D15, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d15(D15 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf15(u64 id) : fn() : u64
+{
+    D15 d = D15 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f15(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W15
+{
+    fn() : u64 g;
+}
+
+fn eat_w15(W15 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct S15
+{
+    u64 p0;
+    fn() : u64 p1;
+    fn() : u64 p2;
+    W15 p3;
+}
+
+enum E15
+{
+    Nop,
+    One(S15),
+}
+
+struct N15
+{
+    S15 m;
+    D15 z;
+}
+
+fn t15() : Result<u64, String>
+{
+    printf("t15\n");
+    W15 w = W15 { .g = mkf15(1660) };
+    S15 { p3, p0, .. } = S15 { .p0 = 1600, .p1 = mkf15(1601), .p2 = item, .p3 = W15 { .g = mkf15(1603) } };
+    eat_w15(p3);
+    fn() : u64 y = mkf15(1650);
+    if (p0 + y() + (w.g)() == 999999999) { printf("never\n"); }
+    printf("u\n");
+    u64 k = fails(true)?;
+    Ok(k)
+}
+
+resource struct D16
+{
+    u64 id;
+    String tag;
+}
+
+fn D16::drop(ref<D16, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d16(D16 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf16(u64 id) : fn() : u64
+{
+    D16 d = D16 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f16(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W16
+{
+    fn() : u64 g;
+}
+
+fn eat_w16(W16 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct S16
+{
+    fn() : u64 p0;
+    fn() : u64 p1;
+    fn() : u64 p2;
+}
+
+enum E16
+{
+    Nop,
+    One(S16),
+}
+
+struct N16
+{
+    S16 m;
+    D16 z;
+}
+
+fn t16()
+{
+    printf("t16\n");
+    {
+        W16 w = W16 { .g = mkf16(1760) };
+        S16 { p1, p2, .. } = S16 { .p0 = mkf16(1700), .p1 = mkf16(1701), .p2 = mkf16(1702) };
+        eat_f16(p2);
+        if (p1() + (w.g)() == 999999999) { printf("never\n"); }
+        printf("u\n");
+    }
+}
+
+resource struct D17
+{
+    u64 id;
+    String tag;
+}
+
+fn D17::drop(ref<D17, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d17(D17 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf17(u64 id) : fn() : u64
+{
+    D17 d = D17 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f17(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W17
+{
+    fn() : u64 g;
+}
+
+fn eat_w17(W17 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct K17
+{
+    u64 id;
+    String tag;
+}
+
+fn K17::drop(ref<K17, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k17(K17 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+struct S17
+{
+    K17 p0;
+    K17 p1;
+}
+
+enum E17
+{
+    Nop,
+    One(S17),
+}
+
+struct N17
+{
+    S17 m;
+    D17 z;
+}
+
+fn t17() : Result<u64, String>
+{
+    printf("t17\n");
+    S17 { p0 : x0, .. } = S17 { .p0 = K17 { .id = 1800, .tag = sprintf("k") }, .p1 = K17 { .id = 1801, .tag = sprintf("k") } };
+    W17 y = W17 { .g = mkf17(1850) };
+    if (x0.id + (y.g)() == 999999999) { printf("never\n"); }
+    printf("u\n");
+    u64 k = fails(true)?;
+    Ok(k)
+}
+
+resource struct D18
+{
+    u64 id;
+    String tag;
+}
+
+fn D18::drop(ref<D18, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d18(D18 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf18(u64 id) : fn() : u64
+{
+    D18 d = D18 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f18(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct K18
+{
+    u64 id;
+    String tag;
+}
+
+fn K18::drop(ref<K18, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k18(K18 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+resource struct LV18
+{
+    Vec<u64> xs;
+    u64 id;
+}
+
+fn LV18::drop(ref<LV18, exclusive> self)
+{
+    printf("dropv %v\n", self.id);
+}
+
+fn eat_v18(LV18 v)
+{
+    printf("eat %v\n", v.id);
+}
+
+struct S18
+{
+    LV18 p0;
+    K18 p1;
+    fn() : u64 p2;
+}
+
+enum E18
+{
+    Nop,
+    One(S18),
+}
+
+struct N18
+{
+    S18 m;
+    D18 z;
+}
+
+fn t18() : Result<u64, String>
+{
+    printf("t18\n");
+    K18 w = K18 { .id = 1960, .tag = sprintf("k") };
+    S18 { .. } = S18 { .p0 = LV18 { .xs = Vec::new(), .id = 1900 }, .p1 = K18 { .id = 1901, .tag = sprintf("k") }, .p2 = mkf18(1902) };
+    if (0 + w.id == 999999999) { printf("never\n"); }
+    printf("u\n");
+    u64 k = fails(true)?;
+    Ok(k)
+}
+
+resource struct D19
+{
+    u64 id;
+    String tag;
+}
+
+fn D19::drop(ref<D19, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn eat_d19(D19 d)
+{
+    printf("eat %v\n", d.id);
+}
+
+fn mkf19(u64 id) : fn() : u64
+{
+    D19 d = D19 { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+fn eat_f19(fn() : u64 f)
+{
+    printf("eat %v\n", f());
+}
+
+struct W19
+{
+    fn() : u64 g;
+}
+
+fn eat_w19(W19 w)
+{
+    printf("eat %v\n", (w.g)());
+}
+
+struct K19
+{
+    u64 id;
+    String tag;
+}
+
+fn K19::drop(ref<K19, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+fn eat_k19(K19 k)
+{
+    printf("eat %v\n", k.id);
+}
+
+struct S19
+{
+    K19 p0;
+    fn() : u64 p1;
+    fn() : u64 p2;
+    W19 p3;
+}
+
+enum E19
+{
+    Nop,
+    One(S19),
+}
+
+struct N19
+{
+    S19 m;
+    D19 z;
+}
+
+fn t19()
+{
+    printf("t19\n");
+    for (u64 i = 0; i < 3; i += 1)
+    {
+        K19 w = K19 { .id = 2060, .tag = sprintf("k") };
+        S19 { p3 : x3, p1 : x1, p2 : x2, .. } = S19 { .p0 = K19 { .id = 2000, .tag = sprintf("k") }, .p1 = item, .p2 = mkf19(2002), .p3 = W19 { .g = mkf19(2003) } };
+        eat_f19(x2);
+        if ((x3.g)() + x1() + w.id == 999999999) { printf("never\n"); }
+        printf("u\n");
+        if (i == 1)
+        {
+            break;
+        }
+    }
+}
+
+fn main()
+{
+    t0();
+    t1();
+    t2();
+    t3();
+    t4();
+    t5();
+    t6();
+    t7();
+    t8();
+    t9();
+    t10();
+    t11();
+    t12();
+    t13();
+    t14();
+    match (t15())
+    {
+        Ok(_)  : {},
+        Err(_) : {},
+    }
+    t16();
+    match (t17())
+    {
+        Ok(_)  : {},
+        Err(_) : {},
+    }
+    match (t18())
+    {
+        Ok(_)  : {},
+        Err(_) : {},
+    }
+    t19();
+    printf("end\n");
+}
+end
+run $COBC --cc $CC --run order_mix.cb
+status 0
+stdout-is t0\nu\ndrop 150\ndrop 102\ndropk 101\ndropv 100\ndrop 160\nt1\neat 202\ndrop 202\nu\ndropk 201\ndropv 200\ndrop 260\nt2\nu\ndrop 350\ndrop 301\ndropk 300\ndrop 302\nt3\neat 400\ndropv 400\nu\ndrop 450\ndrop 402\ndropk 401\nt4\nu\ndrop 550\ndrop 500\ndrop 502\ndrop 501\ndropk 560\nt5\nu\ndropk 650\ndrop 601\ndrop 600\ndrop 602\ndrop 660\nt6\nu\ndropk 750\ndrop 702\ndrop 700\ndrop 701\ndrop 760\nt7\neat 800\ndropv 800\nu\ndropk 801\ndrop 802\neat 800\ndropv 800\nu\ndropk 801\ndrop 802\nt8\neat 901\ndrop 901\nu\ndropl 950\ndrop 902\ndrop 900\ndrop 990\ndrop 960\nt9\nu\ndrop 1050\ndrop 1002\ndropv 1000\ndropk 1001\ndrop 1060\nu\ndrop 1050\ndrop 1002\ndropv 1000\ndropk 1001\ndrop 1060\nt10\nu\ndrop 1100\ndrop 1103\ndrop 1101\ndropl 1102\ndrop 1160\nt11\nu\ndrop 1250\ndrop 1200\ndropl 1202\ndrop 1201\ndrop 1203\nt12\neat 1303\ndrop 1303\nu\ndrop 1350\ndrop 1301\ndrop 1300\ndropl 1302\ndrop 1360\nt13\nu\ndrop 1450\ndrop 1401\ndrop 1400\ndrop 1402\ndrop 1460\nt14\nu\ndrop 1550\ndropl 1502\ndrop 1500\ndrop 1501\ndrop 1503\ndrop 1560\nt15\neat 1603\ndrop 1603\nu\ndrop 1650\ndrop 1601\ndrop 1660\nt16\neat 1702\ndrop 1702\nu\ndrop 1700\ndrop 1701\ndrop 1760\nt17\nu\ndrop 1850\ndropk 1801\ndropk 1800\nt18\nu\ndrop 1902\ndropk 1901\ndropv 1900\ndropk 1960\nt19\neat 2002\ndrop 2002\nu\ndropk 2000\ndrop 2003\ndropk 2060\neat 2002\ndrop 2002\nu\ndropk 2000\ndrop 2003\ndropk 2060\nend\n
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run order_mix.cb
+status 0
+stdout-is t0\nu\ndrop 150\ndrop 102\ndropk 101\ndropv 100\ndrop 160\nt1\neat 202\ndrop 202\nu\ndropk 201\ndropv 200\ndrop 260\nt2\nu\ndrop 350\ndrop 301\ndropk 300\ndrop 302\nt3\neat 400\ndropv 400\nu\ndrop 450\ndrop 402\ndropk 401\nt4\nu\ndrop 550\ndrop 500\ndrop 502\ndrop 501\ndropk 560\nt5\nu\ndropk 650\ndrop 601\ndrop 600\ndrop 602\ndrop 660\nt6\nu\ndropk 750\ndrop 702\ndrop 700\ndrop 701\ndrop 760\nt7\neat 800\ndropv 800\nu\ndropk 801\ndrop 802\neat 800\ndropv 800\nu\ndropk 801\ndrop 802\nt8\neat 901\ndrop 901\nu\ndropl 950\ndrop 902\ndrop 900\ndrop 990\ndrop 960\nt9\nu\ndrop 1050\ndrop 1002\ndropv 1000\ndropk 1001\ndrop 1060\nu\ndrop 1050\ndrop 1002\ndropv 1000\ndropk 1001\ndrop 1060\nt10\nu\ndrop 1100\ndrop 1103\ndrop 1101\ndropl 1102\ndrop 1160\nt11\nu\ndrop 1250\ndrop 1200\ndropl 1202\ndrop 1201\ndrop 1203\nt12\neat 1303\ndrop 1303\nu\ndrop 1350\ndrop 1301\ndrop 1300\ndropl 1302\ndrop 1360\nt13\nu\ndrop 1450\ndrop 1401\ndrop 1400\ndrop 1402\ndrop 1460\nt14\nu\ndrop 1550\ndropl 1502\ndrop 1500\ndrop 1501\ndrop 1503\ndrop 1560\nt15\neat 1603\ndrop 1603\nu\ndrop 1650\ndrop 1601\ndrop 1660\nt16\neat 1702\ndrop 1702\nu\ndrop 1700\ndrop 1701\ndrop 1760\nt17\nu\ndrop 1850\ndropk 1801\ndropk 1800\nt18\nu\ndrop 1902\ndropk 1901\ndropv 1900\ndropk 1960\nt19\neat 2002\ndrop 2002\nu\ndropk 2000\ndrop 2003\ndropk 2060\neat 2002\ndrop 2002\nu\ndropk 2000\ndrop 2003\ndropk 2060\nend\n
+run $COBC --cc $CC --all-checks --run order_mix.cb
+status 0
+stdout-is t0\nu\ndrop 150\ndrop 102\ndropk 101\ndropv 100\ndrop 160\nt1\neat 202\ndrop 202\nu\ndropk 201\ndropv 200\ndrop 260\nt2\nu\ndrop 350\ndrop 301\ndropk 300\ndrop 302\nt3\neat 400\ndropv 400\nu\ndrop 450\ndrop 402\ndropk 401\nt4\nu\ndrop 550\ndrop 500\ndrop 502\ndrop 501\ndropk 560\nt5\nu\ndropk 650\ndrop 601\ndrop 600\ndrop 602\ndrop 660\nt6\nu\ndropk 750\ndrop 702\ndrop 700\ndrop 701\ndrop 760\nt7\neat 800\ndropv 800\nu\ndropk 801\ndrop 802\neat 800\ndropv 800\nu\ndropk 801\ndrop 802\nt8\neat 901\ndrop 901\nu\ndropl 950\ndrop 902\ndrop 900\ndrop 990\ndrop 960\nt9\nu\ndrop 1050\ndrop 1002\ndropv 1000\ndropk 1001\ndrop 1060\nu\ndrop 1050\ndrop 1002\ndropv 1000\ndropk 1001\ndrop 1060\nt10\nu\ndrop 1100\ndrop 1103\ndrop 1101\ndropl 1102\ndrop 1160\nt11\nu\ndrop 1250\ndrop 1200\ndropl 1202\ndrop 1201\ndrop 1203\nt12\neat 1303\ndrop 1303\nu\ndrop 1350\ndrop 1301\ndrop 1300\ndropl 1302\ndrop 1360\nt13\nu\ndrop 1450\ndrop 1401\ndrop 1400\ndrop 1402\ndrop 1460\nt14\nu\ndrop 1550\ndropl 1502\ndrop 1500\ndrop 1501\ndrop 1503\ndrop 1560\nt15\neat 1603\ndrop 1603\nu\ndrop 1650\ndrop 1601\ndrop 1660\nt16\neat 1702\ndrop 1702\nu\ndrop 1700\ndrop 1701\ndrop 1760\nt17\nu\ndrop 1850\ndropk 1801\ndropk 1800\nt18\nu\ndrop 1902\ndropk 1901\ndropv 1900\ndropk 1960\nt19\neat 2002\ndrop 2002\nu\ndropk 2000\ndrop 2003\ndropk 2060\neat 2002\ndrop 2002\nu\ndropk 2000\ndrop 2003\ndropk 2060\nend\n
+
+file order_c1.cb
+import std;
+
+// `..` passes over a resource struct part (b) and a fn part whose closure owns a resource (c).
+struct D
+{
+    u64 id;
+    String tag;
+}
+
+fn D::drop(ref<D, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn mkf(u64 id) : fn() : u64
+{
+    D d = D { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+struct S
+{
+    fn() : u64 a;
+    D b;
+    fn() : u64 c;
+}
+
+fn main()
+{
+    {
+        S { a, .. } = S { .a = mkf(1), .b = D { .id = 2, .tag = sprintf("b") }, .c = mkf(3) };
+        printf("got %v\n", a());
+    }
+    printf("end\n");
+}
+end
+run $COBC --cc $CC --run order_c1.cb
+status 0
+stdout-is got 1\ndrop 3\ndrop 2\ndrop 1\nend\n
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run order_c1.cb
+status 0
+stdout-is got 1\ndrop 3\ndrop 2\ndrop 1\nend\n
+run $COBC --cc $CC --all-checks --run order_c1.cb
+status 0
+stdout-is got 1\ndrop 3\ndrop 2\ndrop 1\nend\n
+
+file order_let.cb
+import std;
+
+struct K
+{
+    u64 id;
+    String tag;
+}
+
+fn K::drop(ref<K, exclusive> self)
+{
+    printf("dropk %v\n", self.id);
+}
+
+resource struct D
+{
+    u64 id;
+    String tag;
+}
+
+fn D::drop(ref<D, exclusive> self)
+{
+    printf("drop %v\n", self.id);
+}
+
+fn mkf(u64 id) : fn() : u64
+{
+    D d = D { .id = id, .tag = sprintf("f") };
+    move [d]() : u64 { d.id }
+}
+
+struct S
+{
+    fn() : u64 a;
+    D b;
+}
+
+fn main()
+{
+    {
+        K w = K { .id = 1, .tag = sprintf("w") };
+        fn() : u64 g = mkf(2);
+        printf("u %v %v\n", g(), w.id);
+    }
+    {
+        K w = K { .id = 3, .tag = sprintf("w") };
+        S s = S { .a = mkf(4), .b = D { .id = 5, .tag = sprintf("b") } };
+        printf("u %v %v\n", (s.a)(), w.id);
+    }
+    {
+        K w = K { .id = 6, .tag = sprintf("w") };
+        S { a, .. } = S { .a = mkf(7), .b = D { .id = 8, .tag = sprintf("b") } };
+        printf("u %v %v\n", a(), w.id);
+    }
+    printf("end\n");
+}
+end
+run $COBC --cc $CC --run order_let.cb
+status 0
+stdout-is u 2 1\ndrop 2\ndropk 1\nu 4 3\ndrop 5\ndrop 4\ndropk 3\nu 7 6\ndrop 8\ndrop 7\ndropk 6\nend\n
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run order_let.cb
+status 0
+stdout-is u 2 1\ndrop 2\ndropk 1\nu 4 3\ndrop 5\ndrop 4\ndropk 3\nu 7 6\ndrop 8\ndrop 7\ndropk 6\nend\n
+run $COBC --cc $CC --all-checks --run order_let.cb
+status 0
+stdout-is u 2 1\ndrop 2\ndropk 1\nu 4 3\ndrop 5\ndrop 4\ndropk 3\nu 7 6\ndrop 8\ndrop 7\ndropk 6\nend\n
+file arr.cb
+// D-0355 (finding 095-1): an array of structs holding `fn` values, one of fn
+// items only (quiet) and one with a closure owning a String, ended, copied
+// into a Vec and moved out by the array type's own glue (`.a[i]` of the C
+// array struct).
+import std;
+
+struct Codec
+{
+    str name;
+    fn(u64) : u64 enc;
+    fn(u64) : u64 dec;
+}
+
+fn up(u64 x) : u64
+{
+    x + 1
+}
+
+fn down(u64 x) : u64
+{
+    x - 1
+}
+
+fn twice(u64 x) : u64
+{
+    x * 2
+}
+
+fn half(u64 x) : u64
+{
+    x / 2
+}
+
+fn total(ref<array<Codec, 3>, shared> t, u64 x) : u64
+{
+    u64 acc = 0;
+    foreach (c in t)
+    {
+        acc += (c.dec)((c.enc)(x)) + widen<u64>(StringView::len(c.name));
+    }
+    acc
+}
+
+fn main()
+{
+    array<Codec, 3> quiet = [
+        Codec { .name = "up", .enc = up, .dec = down },
+        Codec { .name = "twice", .enc = twice, .dec = half },
+        Codec { .name = "same", .enc = up, .dec = up },
+    ];
+    printf("%v\n", total(&quiet, 10));
+    String tag = sprintf("tag");
+    array<Codec, 3> loud = [
+        Codec { .name = "a", .enc = up, .dec = down },
+        Codec { .name = "b", .enc = move [tag](u64 x) : u64 { x + widen<u64>(StringView::len(&tag)) }, .dec = down },
+        Codec { .name = "c", .enc = twice, .dec = half },
+    ];
+    printf("%v\n", total(&loud, 10));
+    Vec<array<Codec, 3>> v = Vec::new();
+    Vec::push(&mut v, quiet);
+    Vec::push(&mut v, loud);
+    array<Codec, 3> back = Option::unwrap(Vec::pop(&mut v));
+    printf("%v %v %v\n", total(&back, 4), total(&v[0], 4), Vec::len(&v));
+}
+end
+run $COBC --cc $CC --run arr.cb
+status 0
+stdout-is 43\n35\n17 25 1\n
+run env COBALTC_DECIDED=0 $COBC --cc $CC --run arr.cb
+status 0
+stdout-is 43\n35\n17 25 1\n
+run $COBC --cc $CC --all-checks --run arr.cb
+status 0
+stdout-is 43\n35\n17 25 1\n

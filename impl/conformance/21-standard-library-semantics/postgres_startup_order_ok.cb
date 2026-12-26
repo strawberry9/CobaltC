@@ -1,0 +1,167 @@
+// CONFORMANCE-CASE
+// spec: 21-standard-library-semantics
+// facility: rule.stdlib.postgres [Pg-Connect] [Pg-Auth] (D-0355, finding 112-1); conf.postgres-startup-order
+// kind: positive
+// expect: ok
+// expect-stdout-hex: 72656164792066697273743a20746865207365727665722773206d657373616765206973206d616c666f726d65640a706172616d657465722066697273743a20746865207365727665722773206d657373616765206973206d616c666f726d65640a6b65792066697273743a20746865207365727665722773206d657373616765206973206d616c666f726d65640a6f6b2074776963653a20746865207365727665722773206d657373616765206973206d616c666f726d65640a72657175657374206166746572206f6b3a20746865207365727665722773206d657373616765206973206d616c666f726d65640a726566757365643a2061757468656e7469636174696f6e206661696c65643a20746865207365727665722072656675736564207468652075736572206e616d65206f72207468652070617373776f72640a706c61696e206f726465723a20636f6e6e65637465640a6f6b20616e642072656164793a20636f6e6e65637465640a
+//
+// The startup is a state machine: before AuthenticationOk the server may send authentication requests,
+// notices and an error, and nothing else; after it, no authentication message. A mock backend on a
+// loopback port answers the StartupMessage with a script of messages for each of eight attempts: a
+// ReadyForQuery, a ParameterStatus and a BackendKeyData before any authentication are
+// `ProtocolViolation` (the client never believes it logged in), as is a second AuthenticationOk and a
+// request for a password after the first; a refused password (SQLSTATE 28P01) is `AuthFailed`; and the
+// plain order (AuthenticationOk, ParameterStatus, BackendKeyData, ReadyForQuery) connects.
+
+import std;
+
+fn msg(u8 kind, slice<u8, shared> body) : Vec<u8>
+{
+    Vec<u8> out = Vec::new();
+    Vec::push(&mut out, kind);
+    Vec::push_be(&mut out, narrow<u32>(slice_len(body) + 4));
+    Vec::extend_from(&mut out, body);
+    out
+}
+
+fn auth(u32 code) : Vec<u8>
+{
+    Vec<u8> b = Vec::new();
+    Vec::push_be(&mut b, code);
+    msg(b'R', &b)
+}
+
+fn ready() : Vec<u8>
+{
+    msg(b'Z', b"I")
+}
+
+fn param() : Vec<u8>
+{
+    msg(b'S', b"TimeZone\x00UTC\x00")
+}
+
+fn key() : Vec<u8>
+{
+    msg(b'K', b"\x00\x00\x00\x01\x00\x00\x00\x02")
+}
+
+fn refused() : Vec<u8>
+{
+    msg(b'E', b"SFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00")
+}
+
+// The messages the server sends for attempt `n`.
+fn script(usize n) : Vec<u8>
+{
+    Vec<u8> out = Vec::new();
+    if (n == 0)
+    {
+        Vec::append(&mut out, ready());
+    }
+    else if (n == 1)
+    {
+        Vec::append(&mut out, param());
+        Vec::append(&mut out, auth(0));
+        Vec::append(&mut out, ready());
+    }
+    else if (n == 2)
+    {
+        Vec::append(&mut out, key());
+        Vec::append(&mut out, auth(0));
+        Vec::append(&mut out, ready());
+    }
+    else if (n == 3)
+    {
+        Vec::append(&mut out, auth(0));
+        Vec::append(&mut out, auth(0));
+        Vec::append(&mut out, ready());
+    }
+    else if (n == 4)
+    {
+        Vec::append(&mut out, auth(0));
+        Vec::append(&mut out, auth(3));
+        Vec::append(&mut out, ready());
+    }
+    else if (n == 5)
+    {
+        Vec::append(&mut out, refused());
+    }
+    else if (n == 6)
+    {
+        Vec::append(&mut out, auth(0));
+        Vec::append(&mut out, param());
+        Vec::append(&mut out, key());
+        Vec::append(&mut out, ready());
+    }
+    else
+    {
+        Vec::append(&mut out, auth(0));
+        Vec::append(&mut out, ready());
+    }
+    out
+}
+
+fn session(ref<TcpStream, exclusive> t, usize n)
+{
+    Vec<u8> head = Vec::new();
+    if (Result::is_err(&TcpStream::read_exact(t, &mut head, 4)))
+    {
+        return;
+    }
+    usize len = widen<usize>(read_be<u32>(&head, 0));
+    Vec<u8> rest = Vec::new();
+    if (len < 8 || Result::is_err(&TcpStream::read_exact(t, &mut rest, len - 4)))
+    {
+        return;
+    }
+    _ = TcpStream::write(t, &script(n));
+    // Keeps the connection open until the client has read, or gone.
+    Vec<u8> more = Vec::new();
+    _ = TcpStream::read_exact(t, &mut more, 1);
+}
+
+fn serve(TcpListener l)
+{
+    for (usize i = 0; i < 8; i += 1)
+    {
+        TcpStream t = match (TcpListener::accept(&mut l))
+        {
+            Ok(t)  : t,
+            Err(_) : return,
+        };
+        TcpStream::set_read_timeout_ms(&mut t, 20000);
+        session(&mut t, i);
+    }
+}
+
+fn attempt(str label, ref<String, shared> url)
+{
+    match (PgConnection::connect(url))
+    {
+        Ok(c)  :
+        {
+            printf("%s: connected\n", label);
+            PgConnection::close(&mut c);
+        },
+        Err(e) : printf("%s: %s\n", label, &PgError::text(&e)),
+    }
+}
+
+fn main() : u8
+{
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr at = TcpListener::local_addr(&l);
+    auto server = spawn(serve, l);
+    String url = sprintf("postgres://user:pencil@127.0.0.1:%u/db?sslmode=disable", at.port);
+    attempt("ready first", &url);
+    attempt("parameter first", &url);
+    attempt("key first", &url);
+    attempt("ok twice", &url);
+    attempt("request after ok", &url);
+    attempt("refused", &url);
+    attempt("plain order", &url);
+    attempt("ok and ready", &url);
+    join(server);
+    0
+}

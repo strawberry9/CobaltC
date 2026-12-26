@@ -1,0 +1,860 @@
+// Fuzz rounds for the post-quantum parts of std::crypto and for std::x509's revocation and ML-DSA
+// parsers (D-0348), in the style of fuzz.cb (whose Tally, mutate and note_fault this copies). Each
+// input runs in its own thread, so a fault is counted, not fatal; the expected outcome of every
+// input is Ok or Err, never a fault.
+//   pqfuzz PARSER SECONDS SEED CERTS EXTRA
+// PARSER: mlkem, mldsa, lms, crl, ocsp, der, pem, status. CERTS and EXTRA are the directories
+// interop/prepare.sh makes (mkcerts.sh and mint_b.sh), the source of the seed inputs; mlkem, mldsa
+// and lms read nothing. Runs until SECONDS have passed. Prints a tally; exit status 1 when a fault
+// was seen. A mutated input that is still believed is a fault too (a changed signature or public
+// key that verifies; a changed expanded private key that is accepted, other than in its K field,
+// which nothing can check; a changed CRL, or OCSP response carrying no certificate, that still
+// gives a status; a changed ML-KEM ciphertext that gives the same secret). `skipped` counts what
+// may be believed though changed: an OCSP response whose carried certificates (not signed, and not
+// needed when the issuer signed) took the edit, and for pem the inputs that are not UTF-8.
+
+import std;
+
+struct Tally
+{
+    usize ok;
+    usize err;
+    usize fault;
+    usize skipped;
+}
+
+fn tally_new() : Tally
+{
+    Tally { .ok = 0, .err = 0, .fault = 0, .skipped = 0 }
+}
+
+fn show(str parser, ref<Tally, shared> t)
+{
+    printf("%v: ok %v, err %v, fault %v, skipped %v\n", parser, t.ok, t.err, t.fault, t.skipped);
+}
+
+fn below(ref<Rng, exclusive> g, usize n) : usize
+{
+    narrow<usize>(Rng::below(g, widen<u64>(n)))
+}
+
+fn note_fault(ref<Tally, exclusive> t, ref<ThreadFailure, shared> f, slice<u8, shared> input, str parser, usize i)
+{
+    t.fault += 1;
+    if (t.fault <= 5)
+    {
+        printf("FAULT %v #%v: %v\n", parser, i, &ThreadFailure::diagnostic(f));
+        String path = "fault_";
+        String::append(&mut path, parser);
+        String::append(&mut path, "_");
+        String::append(&mut path, i);
+        String::append(&mut path, ".hex");
+        _ = write_file(&path, &to_hex(input));
+    }
+}
+
+// ---- mutations ----
+
+fn rand_byte(ref<Rng, exclusive> g) : u8
+{
+    narrow<u8>(Rng::below(g, 256))
+}
+
+// One to three edits: a bit flip, a byte set to 0 or 255, a truncation, an
+// insertion, a deletion, a 2- or 4-byte field zeroed or saturated, a run
+// of 0xFF, a region duplicated.
+fn mutate(ref<Rng, exclusive> g, ref<Vec<u8>, exclusive> v)
+{
+    usize edits = 1 + below(g, 3);
+    for (usize k = 0; k < edits; k += 1)
+    {
+        if (Vec::len(v) == 0)
+        {
+            Vec::push(v, rand_byte(g));
+            continue;
+        }
+        usize at = below(g, Vec::len(v));
+        match (below(g, 9))
+        {
+            0 : v[at] = v[at] ^ narrow<u8>(1 << narrow<u32>(below(g, 8))),
+            1 : v[at] = 0,
+            2 : v[at] = 255,
+            3 : Vec::truncate(v, at),
+            4 : Vec::insert(v, at, rand_byte(g)),
+            5 : { _ = Vec::remove(v, at); },
+            6 :
+            {
+                usize w = if (below(g, 2) == 0) { 2 } else { 4 };
+                u8 fill = if (below(g, 2) == 0) { 0 } else { 255 };
+                for (usize j = 0; j < w && at + j < Vec::len(v); j += 1)
+                {
+                    v[at + j] = fill;
+                }
+            },
+            7 :
+            {
+                usize n = 1 + below(g, 64);
+                for (usize j = 0; j < n && at + j < Vec::len(v); j += 1)
+                {
+                    v[at + j] = 255;
+                }
+            },
+            _ :
+            {
+                usize n = 1 + below(g, 32);
+                if (at + n > Vec::len(v))
+                {
+                    n = Vec::len(v) - at;
+                }
+                Vec<u8> copy = Vec::from_slice(&v[at..at + n]);
+                usize to = below(g, Vec::len(v) + 1);
+                for (usize j = 0; j < n; j += 1)
+                {
+                    Vec::insert(v, to + j, copy[j]);
+                }
+            },
+        }
+    }
+}
+
+fn file_bytes(StringView dir, StringView name) : Vec<u8>
+{
+    String p = String::copy(dir);
+    String::append(&mut p, "/");
+    String::append(&mut p, name);
+    match (read_bytes(&p))
+    {
+        Ok(b)  : b,
+        Err(_) :
+        {
+            eprintf("cannot read %v\n", &p);
+            exit(2);
+            Vec::new()
+        },
+    }
+}
+
+// The DER of the first PEM block of a file.
+fn file_der(StringView dir, StringView name) : Vec<u8>
+{
+    Vec<u8> text = file_bytes(dir, name);
+    String b64 = String::new();
+    bool inside = false;
+    foreach (line in StringView::lines(Result::unwrap(StringView::from_utf8(&text))))
+    {
+        if (StringView::starts_with(line, "-----BEGIN"))
+        {
+            inside = true;
+        }
+        else if (StringView::starts_with(line, "-----END"))
+        {
+            break;
+        }
+        else if (inside)
+        {
+            String::append(&mut b64, StringView::trim(line));
+        }
+    }
+    Result::unwrap(base64_decode(&b64))
+}
+
+struct Clock
+{
+    i64 until;
+}
+
+fn running(ref<Clock, shared> c) : bool
+{
+    unix_seconds() < c.until
+}
+
+// ---- ML-KEM: a mutated ciphertext, encapsulation key or seed ----
+
+fn kem_params(usize set) : MlKemParams
+{
+    if (set == 0) { MlKem768 } else { MlKem1024 }
+}
+
+fn kem_key(usize set) : MlKemKey
+{
+    array<u8, 64> seed = [0; 64];
+    for (usize i = 0; i < 64; i += 1)
+    {
+        seed[i] = narrow<u8>(i * 3 + set);
+    }
+    Option::unwrap(MlKemKey::from_seed(kem_params(set), &seed))
+}
+
+// kind 0: `input` is a ciphertext for the fixed key, `other` the secret it carried: 0 when the key gives
+// that secret, 1 when it gives another or refuses. 1: an encapsulation key: 0 when it is accepted, 1 when
+// refused. 2: a seed.
+fn run_mlkem(Vec<u8> input, Vec<u8> other, usize set, usize kind) : u8
+{
+    MlKemParams p = kem_params(set);
+    match (kind)
+    {
+        0 :
+        {
+            MlKemKey k = kem_key(set);
+            match (MlKemKey::decapsulate(&k, &input))
+            {
+                Some(s) : if (slice_eq(SecretBytes::as_slice(&s), &other)) { 0 } else { 1 },
+                None    : 1,
+            }
+        },
+        1 : match (ml_kem_encapsulate(p, &input))
+        {
+            Some(_) : 0,
+            None    : 1,
+        },
+        _ : match (MlKemKey::from_seed(p, &input))
+        {
+            Some(_) : 0,
+            None    : 1,
+        },
+    }
+}
+
+fn round_mlkem(ref<Clock, shared> clock, u64 seed) : Tally
+{
+    Rng g = Rng::new(seed);
+    Vec<Vec<u8>> publics = Vec::new();
+    Vec<Vec<u8>> ciphertexts = Vec::new();
+    Vec<Vec<u8>> secrets = Vec::new();
+    for (usize set = 0; set < 2; set += 1)
+    {
+        MlKemKey k = kem_key(set);
+        Vec<u8> ek = MlKemKey::encapsulation_key(&k);
+        MlKemEncapsulation e = Option::unwrap(ml_kem_encapsulate(kem_params(set), &ek));
+        Vec::push(&mut publics, ek);
+        Vec::push(&mut secrets, Vec::from_slice(SecretBytes::as_slice(&e.shared_secret)));
+        Vec::push(&mut ciphertexts, Vec::clone(&e.ciphertext));
+    }
+    Tally t = tally_new();
+    usize i = 0;
+    while (running(clock))
+    {
+        usize set = below(&mut g, 2);
+        usize kind = below(&mut g, 3);
+        Vec<u8> input = match (kind)
+        {
+            0 : Vec::clone(&ciphertexts[set]),
+            1 : Vec::clone(&publics[set]),
+            _ : Vec::from_slice(&publics[set][0..64]),
+        };
+        Vec<u8> base = Vec::clone(&input);
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        bool same = slice_eq(&base, &input);
+        auto h = spawn(run_mlkem, Vec::clone(&input), Vec::clone(&secrets[set]), set, kind);
+        match (try_join(h))
+        {
+            Ok(0)  :
+            {
+                // A changed ciphertext that still gives the secret: a fault (implicit rejection gives
+                // another). A changed key or seed may be a valid one.
+                if (!same && kind == 0)
+                {
+                    t.fault += 1;
+                    if (t.fault <= 3)
+                    {
+                        printf("ACCEPTED mlkem #%v: set %v\n", i, set);
+                    }
+                }
+                else
+                {
+                    t.ok += 1;
+                }
+            },
+            Ok(_)  :
+            {
+                // The unchanged ciphertext must give the secret.
+                if (same && kind == 0)
+                {
+                    t.fault += 1;
+                    printf("REFUSED mlkem #%v: set %v\n", i, set);
+                }
+                else
+                {
+                    t.err += 1;
+                }
+            },
+            Err(f) : note_fault(&mut t, &f, &input, "mlkem", i),
+        }
+        i += 1;
+    }
+    t
+}
+
+// ---- LMS/HSS: verification of a mutated signature, key or message ----
+
+const str LMS_KEY = "000000010000000a00000008202122232425262728292a2b2c2d2e2f2c571450aed99cfb4f4ac285da14882796618314508b12d2";
+const str LMS_MESSAGE = "54657374206d65737361676520666f72205348413235362d3139320a";
+const str LMS_SIGNATURE = "0000000000000005000000080b5040a18c1b5cabcbc85b047402ec6294a30dd8da8fc3dae13b9f0875f09361dc77fcc4481ea463c073716249719193614b835b4694c059f12d3aedd34f3db93f3580fb88743b8b3d0648c0537b7a50e433d7ea9d6672fffc5f42770feab4f98eb3f3b23fd2061e4d0b38f832860ae76673ad1a1a52a9005dcf1bfb56fe16ff723627612f9a48f790f3c47a67f870b81e919d99919c8db48168838cece0abfb683da48b9209868be8ec10c63d8bf80d36498dfc205dc45d0dd870572d6d8f1d90177cf5137b8bbf7bcb67a46f86f26cfa5a44cbcaa4e18da099a98b0b3f96d5ac8ac375d8da2a7c248004ba11d7ac775b9218359cddab4cf8ccc6d54cb7e1b35a36ddc9265c087063d2fc6742a7177876476a324b03295bfed99f2eaf1f38970583c1b2b616aad0f31cd7a4b1bb0a51e477e94a01bbb4d6f8866e2528a159df3d6ce244d2b6518d1f0212285a3c2d4a927054a1e1620b5b02aab0c8c10ed48ae518ea73cba81fcfff88bff461dac51e7ab4ca75f47a6259d24820b9995792d139f61ae2a8186ae4e3c9bfe0af2cc717f424f41aa67f03faedb0665115f2067a46843a4cbbd297d5e83bc1aafc18d1d03b3d894e8595a6526073f02ab0f08b99fd9eb208b59ff6317e5545e6f9ad5f9c183abd043d5acd6eb2dd4da3f02dbc3167b468720a4b8b92ddfe7960998bb7a0ecf2a26a37598299413f7b2aecd39a30cec527b4d9710c4473639022451f50d01c0457125da0fa4429c07dad859c846cbbd93ab5b91b01bc770b089cfede6f651e86dd7c15989c8b5321dea9ca608c71fd862323072b827cee7a7e28e4e2b999647233c3456944bb7aef9187c96b3f5b79fb98bc76c3574dd06f0e95685e5b3aef3a54c4155fe3ad817749629c30adbe897c4f4454c86c490000000ae9ca10eaa811b22ae07fb195e3590a334ea64209942fbae338d19f152182c807d3c40b189d3fcbea942f44682439b191332d33ae0b761a2a8f984b56b2ac2fd4ab08223a69ed1f7719c7aa7e9eee96504b0e60c6bb5c942d695f0493eb25f80a5871cffd131d0e04ffe5065bc7875e82d34b40b69dd9f3c1";
+
+fn run_lms(Vec<u8> key, Vec<u8> message, Vec<u8> signature) : u8
+{
+    if (lms_verify(&key, &message, &signature)) { 0 } else { 1 }
+}
+
+fn round_lms(ref<Clock, shared> clock, u64 seed) : Tally
+{
+    Rng g = Rng::new(seed);
+    Vec<u8> key = Result::unwrap(from_hex(StringView::of(LMS_KEY)));
+    Vec<u8> message = Result::unwrap(from_hex(StringView::of(LMS_MESSAGE)));
+    Vec<u8> signature = Result::unwrap(from_hex(StringView::of(LMS_SIGNATURE)));
+    Tally t = tally_new();
+    usize i = 0;
+    while (running(clock))
+    {
+        Vec<u8> k = Vec::clone(&key);
+        Vec<u8> m = Vec::clone(&message);
+        Vec<u8> s = Vec::clone(&signature);
+        usize kind = below(&mut g, 20);
+        if (kind < 12)
+        {
+            mutate(&mut g, &mut s);
+        }
+        else if (kind < 16)
+        {
+            mutate(&mut g, &mut k);
+        }
+        else if (kind < 19)
+        {
+            mutate(&mut g, &mut m);
+        }
+        bool same = slice_eq(&k, &key) && slice_eq(&m, &message) && slice_eq(&s, &signature);
+        auto h = spawn(run_lms, k, m, Vec::clone(&s));
+        match (try_join(h))
+        {
+            Ok(0)  :
+            {
+                if (same)
+                {
+                    t.ok += 1;
+                }
+                else
+                {
+                    t.fault += 1;
+                    if (t.fault <= 3)
+                    {
+                        printf("ACCEPTED lms #%v\n", i);
+                    }
+                }
+            },
+            Ok(_)  :
+            {
+                if (same)
+                {
+                    t.fault += 1;
+                    printf("REFUSED lms #%v\n", i);
+                }
+                else
+                {
+                    t.err += 1;
+                }
+            },
+            Err(f) : note_fault(&mut t, &f, &s, "lms", i),
+        }
+        i += 1;
+    }
+    t
+}
+
+// ---- ML-DSA: verification of a mutated signature or under a mutated key; keys from mutated encodings ----
+
+fn params_of(usize set) : MlDsaParams
+{
+    match (set)
+    {
+        0 : MlDsaParams::MlDsa44,
+        1 : MlDsaParams::MlDsa65,
+        _ : MlDsaParams::MlDsa87,
+    }
+}
+
+fn fixed_key(usize set) : MlDsaKey
+{
+    array<u8, 32> seed = [0; 32];
+    for (usize i = 0; i < 32; i += 1)
+    {
+        seed[i] = narrow<u8>(i * 7 + set);
+    }
+    Option::unwrap(MlDsaKey::from_seed(params_of(set), &seed))
+}
+
+// kind 0: `input` is a signature of "fuzz" by the fixed key; 1: a public key, for the fixed signature in
+// `other`; 2: an expanded private key; 3: a seed. 0: accepted, 1: refused.
+fn run_mldsa(Vec<u8> input, Vec<u8> other, usize set, usize kind) : u8
+{
+    MlDsaParams p = params_of(set);
+    Vec<u8> none = Vec::new();
+    match (kind)
+    {
+        0 : if (ml_dsa_verify(p, &other, b"fuzz", &none, &input)) { 0 } else { 1 },
+        1 : if (ml_dsa_verify(p, &input, b"fuzz", &none, &other)) { 0 } else { 1 },
+        2 : match (MlDsaKey::from_expanded(p, &input))
+        {
+            Some(k) :
+            {
+                _ = MlDsaKey::sign_deterministic(&k, b"fuzz", &none);
+                0
+            },
+            None    : 1,
+        },
+        _ : match (MlDsaKey::from_seed(p, &input))
+        {
+            Some(_) : 0,
+            None    : 1,
+        },
+    }
+}
+
+fn round_mldsa(ref<Clock, shared> clock, u64 seed) : Tally
+{
+    Rng g = Rng::new(seed);
+    Vec<u8> none = Vec::new();
+    Vec<Vec<u8>> publics = Vec::new();
+    Vec<Vec<u8>> signatures = Vec::new();
+    Vec<Vec<u8>> expanded = Vec::new();
+    for (usize set = 0; set < 3; set += 1)
+    {
+        MlDsaKey k = fixed_key(set);
+        Vec::push(&mut publics, MlDsaKey::public_key(&k));
+        Vec::push(&mut signatures, Option::unwrap(MlDsaKey::sign_deterministic(&k, b"fuzz", &none)));
+        Vec::push(&mut expanded, Vec::from_slice(SecretBytes::as_slice(&MlDsaKey::expanded(&k))));
+    }
+    Tally t = tally_new();
+    usize i = 0;
+    while (running(clock))
+    {
+        usize set = below(&mut g, 3);
+        usize kind = below(&mut g, 4);
+        Vec<u8> input = match (kind)
+        {
+            0 : Vec::clone(&signatures[set]),
+            1 : Vec::clone(&publics[set]),
+            2 : Vec::clone(&expanded[set]),
+            _ : Vec::from_slice(&publics[set][0..32]),
+        };
+        Vec<u8> other = if (kind == 0) { Vec::clone(&publics[set]) } else { Vec::clone(&signatures[set]) };
+        Vec<u8> base = Vec::clone(&input);
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        bool same = slice_eq(&base, &input);
+        auto h = spawn(run_mldsa, Vec::clone(&input), other, set, kind);
+        match (try_join(h))
+        {
+            Ok(0)  :
+            {
+                // A changed signature, public key or expanded key that is still accepted: a fault, but for
+                // an expanded key that differs in K alone (bytes 32 to 63), a value nothing constrains.
+                bool k_only = kind == 2 && Vec::len(&base) == Vec::len(&input) && slice_eq(&base[0..32], &input[0..32]) && slice_eq(&base[64..$], &input[64..$]);
+                if (!same && kind < 3 && !k_only)
+                {
+                    t.fault += 1;
+                    if (t.fault <= 3)
+                    {
+                        printf("ACCEPTED mldsa #%v: set %v kind %v\n", i, set, kind);
+                    }
+                }
+                else
+                {
+                    t.ok += 1;
+                }
+            },
+            Ok(_)  : t.err += 1,
+            Err(f) : note_fault(&mut t, &f, &input, "mldsa", i),
+        }
+        i += 1;
+    }
+    t
+}
+
+// ---- CRLs and OCSP responses ----
+
+fn status_code(RevocationStatus s) : u8
+{
+    match (s)
+    {
+        RevocationStatus::StatusGood    : 3,
+        RevocationStatus::StatusRevoked : 3,
+        RevocationStatus::StatusAbsent  : 0,
+    }
+}
+
+// 0: parsed, gives no status; 1: refused; 3: parsed and believed.
+fn run_crl(Vec<u8> input, Vec<u8> cert_der, Vec<u8> issuer_der) : u8
+{
+    Certificate cert = Result::unwrap(Certificate::parse(&cert_der));
+    Certificate issuer = Result::unwrap(Certificate::parse(&issuer_der));
+    CertPolicy policy = CertPolicy::standard();
+    DateTime now = DateTime::now();
+    match (Crl::parse(&input))
+    {
+        Ok(crl) :
+        {
+            CrlStore store = CrlStore::new();
+            u8 r = status_code(Crl::status(&crl, &cert, &issuer, &policy, &now));
+            CrlStore::add(&mut store, crl);
+            _ = CrlStore::status(&store, &cert, &issuer, &policy, &now);
+            r
+        },
+        Err(_)  : 1,
+    }
+}
+
+fn run_ocsp(Vec<u8> input, Vec<u8> cert_der, Vec<u8> issuer_der) : u8
+{
+    Certificate cert = Result::unwrap(Certificate::parse(&cert_der));
+    Certificate issuer = Result::unwrap(Certificate::parse(&issuer_der));
+    CertPolicy policy = CertPolicy::standard();
+    DateTime now = DateTime::now();
+    match (OcspResponse::parse(&input))
+    {
+        Ok(r)  : status_code(OcspResponse::status(&r, &cert, &issuer, &policy, &now)),
+        Err(_) : 1,
+    }
+}
+
+// A seed input with the certificate it is about and that certificate's issuer.
+struct Seed
+{
+    Vec<u8> input;
+    Vec<u8> cert;
+    Vec<u8> issuer;
+    // Whether every byte is signed or checked, so that no changed copy may be believed.
+    bool strict;
+}
+
+fn seed_of(StringView dir, StringView input, StringView certs, StringView fam, StringView cert) : Seed
+{
+    String cert_name = sprintf("%v/%v", fam, cert);
+    String root_name = sprintf("%v/root.pem", fam);
+    Seed {
+        .input = if (StringView::ends_with(input, ".pem")) { file_der(dir, input) } else { file_bytes(dir, input) },
+        .cert = file_der(certs, &cert_name),
+        .issuer = file_der(certs, &root_name),
+        .strict = !StringView::contains(input, "ocsp") || StringView::contains(input, "nocerts"),
+    }
+}
+
+fn round_status(ref<Clock, shared> clock, u64 seed, ref<Vec<Seed>, shared> seeds, bool crl) : Tally
+{
+    Rng g = Rng::new(seed);
+    Tally t = tally_new();
+    usize i = 0;
+    str name = if (crl) { "crl" } else { "ocsp" };
+    while (running(clock))
+    {
+        ref<Seed, shared> s = &seeds[below(&mut g, Vec::len(seeds))];
+        Vec<u8> input = Vec::clone(&s.input);
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        bool same = slice_eq(&s.input, &input);
+        Result<u8, ThreadFailure> r = if (crl)
+        {
+            try_join(spawn(run_crl, Vec::clone(&input), Vec::clone(&s.cert), Vec::clone(&s.issuer)))
+        }
+        else
+        {
+            try_join(spawn(run_ocsp, Vec::clone(&input), Vec::clone(&s.cert), Vec::clone(&s.issuer)))
+        };
+        match (r)
+        {
+            Ok(1)  : t.err += 1,
+            Ok(3)  :
+            {
+                if (same)
+                {
+                    t.ok += 1;
+                }
+                else if (s.strict)
+                {
+                    t.fault += 1;
+                    if (t.fault <= 3)
+                    {
+                        printf("BELIEVED %v #%v: %v\n", name, i, &to_hex(&input));
+                    }
+                }
+                else
+                {
+                    t.skipped += 1;
+                }
+            },
+            Ok(_)  : t.ok += 1,
+            Err(f) : note_fault(&mut t, &f, &input, name, i),
+        }
+        i += 1;
+    }
+    t
+}
+
+fn round_crl(ref<Clock, shared> clock, u64 seed, StringView certs, StringView extra) : Tally
+{
+    Vec<Seed> seeds = Vec::new();
+    Vec::push(&mut seeds, seed_of(certs, "p384/crl.der", certs, "p384", "revoked.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "rsa3072/crl.der", certs, "rsa3072", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "mldsa87/crl.der", certs, "mldsa87", "revoked.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "crl_p384/go.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "crl_p384/scope_user.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "crl_p384/entry_issuer.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "crl_p384/indirect.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "crl_p384/delta.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "crl_p384/list_crit.der", certs, "p384", "leaf.pem"));
+    round_status(clock, seed, &seeds, true)
+}
+
+fn round_ocsp(ref<Clock, shared> clock, u64 seed, StringView certs, StringView extra) : Tally
+{
+    Vec<Seed> seeds = Vec::new();
+    Vec::push(&mut seeds, seed_of(certs, "p384/ocsp_good.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "p384/ocsp_good_sha256.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "p384/ocsp_revoked.der", certs, "p384", "revoked.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "p384/ocsp_delegated.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "p384/ocsp_noeku.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "rsa3072/ocsp_delegated.der", certs, "rsa3072", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(certs, "mldsa87/ocsp_good.der", certs, "mldsa87", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "ocsp_p384/bykey.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "ocsp_p384/nocerts.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "ocsp_mldsa87/nocerts.der", certs, "mldsa87", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "ocsp_p384/two.der", certs, "p384", "leaf.pem"));
+    Vec::push(&mut seeds, seed_of(extra, "ocsp_p384/unknown.der", certs, "p384", "leaf.pem"));
+    round_status(clock, seed, &seeds, false)
+}
+
+// ---- the x509 additions: ML-DSA certificates and keys, the new certificate fields, PEM text of CRLs ----
+
+fn run_der(Vec<u8> input) : u8
+{
+    u8 r = 1;
+    if (Ok(c) = Certificate::parse(&input))
+    {
+        _ = Vec::len(&c.crl_urls) + Vec::len(&c.ocsp_urls) + Vec::len(&c.serial);
+        r = 0;
+    }
+    if (Ok(k) = CertKey::from_der(&input))
+    {
+        _ = CertKey::to_der(&k);
+        r = 0;
+    }
+    if (Ok(k) = PrivateKey::from_der(&input))
+    {
+        _ = PrivateKey::to_der(&k);
+        r = 0;
+    }
+    r
+}
+
+fn round_der(ref<Clock, shared> clock, u64 seed, StringView certs, StringView extra) : Tally
+{
+    Rng g = Rng::new(seed);
+    Vec<Vec<u8>> bases = Vec::new();
+    foreach (name in ["mldsa44/leaf.pem", "mldsa65/leaf.pem", "mldsa87/root.pem", "mixed/leaf.pem", "mldsa44/leaf.key", "mldsa44/leaf.seed.key", "mldsa44/leaf.priv.key", "mldsa65/leaf.key", "mldsa87/leaf.seed.key", "p384/responder.pem"])
+    {
+        Vec::push(&mut bases, file_der(certs, name));
+    }
+    foreach (name in ["urls/leaf.pem", "mlnc/int1.pem", "mlku/leaf.pem", "params/null.pem", "go87/full.pem"])
+    {
+        Vec::push(&mut bases, file_der(extra, name));
+    }
+    foreach (name in ["spki/mldsa44.der", "spki/mldsa65.der", "spki/mldsa87.der"])
+    {
+        Vec::push(&mut bases, file_bytes(extra, name));
+    }
+    Tally t = tally_new();
+    usize i = 0;
+    while (running(clock))
+    {
+        Vec<u8> input = Vec::clone(&bases[below(&mut g, Vec::len(&bases))]);
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        auto h = spawn(run_der, Vec::clone(&input));
+        match (try_join(h))
+        {
+            Ok(0)  : t.ok += 1,
+            Ok(_)  : t.err += 1,
+            Err(f) : note_fault(&mut t, &f, &input, "der", i),
+        }
+        i += 1;
+    }
+    t
+}
+
+fn run_pem(Vec<u8> input) : u8
+{
+    match (StringView::from_utf8(&input))
+    {
+        Ok(v)  :
+        {
+            u8 r = 1;
+            if (Vec::len(&crls_from_pem(v)) > 0)
+            {
+                r = 0;
+            }
+            if (Vec::len(&certificates_from_pem(v)) > 0)
+            {
+                r = 0;
+            }
+            if (Ok(_) = PrivateKey::from_pem(v))
+            {
+                r = 0;
+            }
+            r
+        },
+        Err(_) : 2,
+    }
+}
+
+fn round_pem(ref<Clock, shared> clock, u64 seed, StringView certs) : Tally
+{
+    Rng g = Rng::new(seed);
+    Vec<Vec<u8>> bases = Vec::new();
+    foreach (name in ["p384/crl.pem", "mldsa87/crl.pem", "p384/crl_expired.pem", "mldsa44/leaf.pem", "mldsa44/leaf.seed.key", "mldsa65/leaf.key"])
+    {
+        Vec::push(&mut bases, file_bytes(certs, name));
+    }
+    Tally t = tally_new();
+    usize i = 0;
+    while (running(clock))
+    {
+        Vec<u8> input = Vec::clone(&bases[below(&mut g, Vec::len(&bases))]);
+        if (below(&mut g, 20) != 0)
+        {
+            mutate(&mut g, &mut input);
+        }
+        auto h = spawn(run_pem, Vec::clone(&input));
+        match (try_join(h))
+        {
+            Ok(0)  : t.ok += 1,
+            Ok(1)  : t.err += 1,
+            Ok(_)  : t.skipped += 1,
+            Err(f) : note_fault(&mut t, &f, &input, "pem", i),
+        }
+        i += 1;
+    }
+    t
+}
+
+// ---- verify_chain_with given a mutated staple and a mutated CRL ----
+
+// 0: the chain verifies; 1: it does not.
+fn run_chain(Vec<u8> staple, Vec<u8> crl, Vec<u8> cert_der, Vec<u8> issuer_der, bool required) : u8
+{
+    Certificate cert = Result::unwrap(Certificate::parse(&cert_der));
+    TrustStore roots = TrustStore::new();
+    TrustStore::add(&mut roots, Result::unwrap(Certificate::parse(&issuer_der)));
+    CertPolicy policy = CertPolicy::standard();
+    policy.require_status = required;
+    DateTime now = DateTime::now();
+    Option<CrlStore> crls = None;
+    if (Ok(c) = Crl::parse(&crl))
+    {
+        CrlStore store = CrlStore::new();
+        CrlStore::add(&mut store, c);
+        crls = Some(store);
+    }
+    Vec<Certificate> none = Vec::new();
+    match (verify_chain_with(&cert, &none, &roots, "localhost", &now, &policy, CertUsage::ServerAuth, &crls, &staple))
+    {
+        Ok(_)  : 0,
+        Err(_) : 1,
+    }
+}
+
+fn round_chain(ref<Clock, shared> clock, u64 seed, StringView certs) : Tally
+{
+    Rng g = Rng::new(seed);
+    Vec<Seed> staples = Vec::new();
+    Vec<Vec<u8>> crls = Vec::new();
+    foreach (fam in ["p384", "mldsa87"])
+    {
+        Vec::push(&mut staples, seed_of(certs, &sprintf("%v/ocsp_good.der", fam), certs, fam, "leaf.pem"));
+        Vec::push(&mut crls, file_bytes(certs, &sprintf("%v/crl.der", fam)));
+    }
+    Tally t = tally_new();
+    usize i = 0;
+    while (running(clock))
+    {
+        usize which = below(&mut g, Vec::len(&staples));
+        ref<Seed, shared> s = &staples[which];
+        Vec<u8> staple = Vec::clone(&s.input);
+        Vec<u8> crl = Vec::clone(&crls[which]);
+        bool both = below(&mut g, 20) == 0;
+        bool on_staple = below(&mut g, 2) == 0;
+        if (!both)
+        {
+            // The other one is left out, so that the outcome rests on the mutated one alone.
+            if (on_staple)
+            {
+                mutate(&mut g, &mut staple);
+                Vec::clear(&mut crl);
+            }
+            else
+            {
+                mutate(&mut g, &mut crl);
+                Vec::clear(&mut staple);
+            }
+        }
+        bool changed = !both && !slice_eq(if (on_staple) { &staple } else { &crl }, if (on_staple) { &s.input } else { &crls[which] });
+        auto h = spawn(run_chain, Vec::clone(&staple), Vec::clone(&crl), Vec::clone(&s.cert), Vec::clone(&s.issuer), true);
+        match (try_join(h))
+        {
+            Ok(0)  :
+            {
+                // Status was required: a changed staple or list that still establishes it.
+                if (changed)
+                {
+                    t.skipped += 1;
+                }
+                else
+                {
+                    t.ok += 1;
+                }
+            },
+            Ok(_)  : t.err += 1,
+            Err(f) : note_fault(&mut t, &f, if (on_staple) { &staple } else { &crl }, "status", i),
+        }
+        i += 1;
+    }
+    t
+}
+
+fn main() : u8
+{
+    if (arg_count() < 5)
+    {
+        eprintf("usage: pqfuzz PARSER SECONDS SEED CERTS EXTRA\n");
+        return 2;
+    }
+    String parser = Result::unwrap(arg(0));
+    i64 seconds = Result::unwrap(StringView::parse<i64>(&Result::unwrap(arg(1))));
+    u64 seed = Result::unwrap(StringView::parse<u64>(&Result::unwrap(arg(2))));
+    String certs = Result::unwrap(arg(3));
+    String extra = Result::unwrap(arg(4));
+    Clock clock = Clock { .until = unix_seconds() + seconds };
+    Tally t;
+    if (parser == "mlkem") { t = round_mlkem(&clock, seed); }
+    else if (parser == "lms") { t = round_lms(&clock, seed); }
+    else if (parser == "mldsa") { t = round_mldsa(&clock, seed); }
+    else if (parser == "crl") { t = round_crl(&clock, seed, &certs, &extra); }
+    else if (parser == "ocsp") { t = round_ocsp(&clock, seed, &certs, &extra); }
+    else if (parser == "der") { t = round_der(&clock, seed, &certs, &extra); }
+    else if (parser == "pem") { t = round_pem(&clock, seed, &certs); }
+    else if (parser == "status") { t = round_chain(&clock, seed, &certs); }
+    else
+    {
+        eprintf("unknown parser\n");
+        return 2;
+    }
+    show("tally", &t);
+    if (t.fault > 0) { 1 } else { 0 }
+}

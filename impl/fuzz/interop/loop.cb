@@ -1,0 +1,485 @@
+// Loopback tests of std::tls with itself: a server thread and a client, each
+// under a configuration; every case prints `ok` or `FAIL` with what both sides saw.
+// Usage: loop CERTS-DIR ITEM...   (ITEM: t2 t3 t6 t4 t5 x)
+import std;
+
+fn group_name(TlsGroup g) : str
+{
+    match (g)
+    {
+        GroupX25519         : "x25519",
+        GroupP256           : "p256",
+        GroupP384           : "p384",
+        GroupX25519MlKem768 : "x25519mlkem768",
+        GroupP256MlKem768   : "secp256r1mlkem768",
+        GroupP384MlKem1024  : "secp384r1mlkem1024",
+        GroupMlKem768       : "mlkem768",
+        GroupMlKem1024      : "mlkem1024",
+    }
+}
+
+fn suite_name(TlsSuite s) : str
+{
+    match (s)
+    {
+        SuiteAes256GcmSha384        : "aes256",
+        SuiteAes128GcmSha256        : "aes128",
+        SuiteChaCha20Poly1305Sha256 : "chacha20",
+    }
+}
+
+// What one side saw: "ok GROUP SUITE pq=B status=B peer=CN|-" or "err TEXT".
+fn describe(ref<Result<TlsStream, TlsError>, shared> r) : String
+{
+    String out = String::new();
+    match (r)
+    {
+        Ok(s)  :
+        {
+            TlsInfo i = TlsStream::info(s);
+            String::append(&mut out, "ok ");
+            String::append(&mut out, group_name(i.group));
+            String::append(&mut out, " ");
+            String::append(&mut out, suite_name(i.suite));
+            String::append(&mut out, match (&i.scheme)
+            {
+                RsaPss(_) : " rsa_pss",
+                Ecdsa(_)  : " ecdsa",
+                Ed25519   : " ed25519",
+                MlDsa(p) : match (p)
+                {
+                    MlDsaParams::MlDsa44 : " mldsa44",
+                    MlDsaParams::MlDsa65 : " mldsa65",
+                    MlDsaParams::MlDsa87 : " mldsa87",
+                },
+                _         : " ?",
+            });
+            String::append(&mut out, if (i.post_quantum) { " pq=true" } else { " pq=false" });
+            String::append(&mut out, if (i.status_checked) { " status=true" } else { " status=false" });
+            String::append(&mut out, " peer=");
+            match (TlsStream::peer_certificate(s))
+            {
+                Some(c) : String::append(&mut out, &c.common_name[0..$]),
+                None    : String::append(&mut out, "-"),
+            }
+        },
+        Err(e) :
+        {
+            String::append(&mut out, "err ");
+            String::append(&mut out, TlsError::text(e));
+        },
+    }
+    out
+}
+
+fn serve(TcpListener l, PrivateKey key, Vec<Certificate> chain, TlsConfig config) : String
+{
+    TcpStream tcp = Result::unwrap(TcpListener::accept(&mut l));
+    TcpStream::set_read_timeout_ms(&mut tcp, 20000);
+    Result<TlsStream, TlsError> r = TlsStream::server(tcp, &key, &chain, &config);
+    String seen = describe(&r);
+    if (Ok(s) = r)
+    {
+        if (Ok(Some(line)) = TlsStream::read_line(&mut s))
+        {
+            _ = TlsStream::write_text(&mut s, &line);
+            _ = TlsStream::write_text(&mut s, "\n");
+        }
+        _ = TlsStream::close(&mut s);
+    }
+    seen
+}
+
+struct Tally
+{
+    usize passed;
+    usize failed;
+}
+
+fn file(StringView dir, StringView family, StringView name) : String
+{
+    String p = String::copy(dir);
+    String::append(&mut p, "/");
+    String::append(&mut p, family);
+    String::append(&mut p, "/");
+    String::append(&mut p, name);
+    Result::unwrap(read_file(&p))
+}
+
+// One handshake and an echoed line between a server and a client. `want_client` and
+// `want_server` are texts the two descriptions must contain.
+fn run(
+    ref<Tally, exclusive> t,
+    StringView name,
+    StringView dir,
+    StringView family,
+    TlsConfig server_config,
+    TlsConfig client_config,
+    StringView want_client,
+    StringView want_server,
+)
+{
+    run_auth(t, name, dir, family, "", server_config, client_config, want_client, want_server);
+}
+
+// The same with client authentication: when `client_family` is not empty the server asks for a
+// client certificate under that family's root; the client's identity is whatever its
+// configuration already holds.
+fn run_auth(
+    ref<Tally, exclusive> t,
+    StringView name,
+    StringView dir,
+    StringView family,
+    StringView client_family,
+    TlsConfig server_config,
+    TlsConfig client_config,
+    StringView want_client,
+    StringView want_server,
+)
+{
+    run_files(t, name, dir, family, "leaf.key", "full.pem", "", client_family, server_config, client_config, want_client, want_server);
+}
+
+// The same with the server's files named: its key, its chain, and an OCSP response to staple
+// (`staple`, a file of the family; none when empty).
+fn run_files(
+    ref<Tally, exclusive> t,
+    StringView name,
+    StringView dir,
+    StringView family,
+    StringView key_name,
+    StringView chain_name,
+    StringView staple,
+    StringView client_family,
+    TlsConfig server_config,
+    TlsConfig client_config,
+    StringView want_client,
+    StringView want_server,
+)
+{
+    if (StringView::len(client_family) != 0)
+    {
+        Vec<Certificate> client_root = certificates_from_pem(&file(dir, client_family, "root.pem"));
+        TrustStore client_roots = TrustStore::new();
+        TrustStore::add(&mut client_roots, Certificate::clone(&client_root[0]));
+        overwrite(&mut server_config.client_roots, Some(client_roots));
+    }
+    if (StringView::len(staple) != 0)
+    {
+        String path = String::copy(dir);
+        String::append(&mut path, "/");
+        String::append(&mut path, family);
+        String::append(&mut path, "/");
+        String::append(&mut path, staple);
+        overwrite(&mut server_config.staple, Some(Result::unwrap(read_bytes(&path))));
+    }
+    PrivateKey key = Result::unwrap(PrivateKey::from_pem(&file(dir, family, key_name)));
+    Vec<Certificate> chain = certificates_from_pem(&file(dir, family, chain_name));
+    Vec<Certificate> root = certificates_from_pem(&file(dir, family, "root.pem"));
+    TrustStore roots = TrustStore::new();
+    TrustStore::add(&mut roots, Certificate::clone(&root[0]));
+    TcpListener l = Result::unwrap(TcpListener::bind(SocketAddr::new(IpAddr::localhost_v4(), 0)));
+    SocketAddr addr = TcpListener::local_addr(&l);
+    auto server = spawn(serve, l, key, chain, server_config);
+    TcpStream tcp = Result::unwrap(TcpStream::connect(addr));
+    TcpStream::set_read_timeout_ms(&mut tcp, 20000);
+    Result<TlsStream, TlsError> r = TlsStream::client(tcp, "localhost", &roots, &client_config);
+    String seen = describe(&r);
+    bool echoed = true;
+    match (r)
+    {
+        Ok(s)  :
+        {
+            _ = TlsStream::write_text(&mut s, "ping\n");
+            // In TLS 1.3 a client is done before the server has judged its flight: a refusal of
+            // the client's certificate arrives with the first read.
+            match (TlsStream::read_line(&mut s))
+            {
+                Ok(Some(line)) : echoed = line == "ping",
+                Ok(None)       : echoed = false,
+                Err(e)         :
+                {
+                    String::append(&mut seen, ", then ");
+                    String::append(&mut seen, TlsError::text(&e));
+                },
+            }
+            _ = TlsStream::close(&mut s);
+        },
+        Err(_) : {},
+    }
+    String served = join(server);
+    bool good = echoed && StringView::contains(&seen, want_client) && StringView::contains(&served, want_server);
+    if (good)
+    {
+        t.passed += 1;
+    }
+    else
+    {
+        t.failed += 1;
+    }
+    printf("%s %v: client [%v] server [%v]\n", if (good) { "ok  " } else { "FAIL" }, name, &seen, &served);
+    flush_stdout();
+}
+
+fn classical() : TlsConfig
+{
+    TlsConfig c = TlsConfig::standard();
+    overwrite(&mut c.groups, Vec::from_slice(&[GroupX25519, GroupP384, GroupP256]));
+    overwrite(&mut c.key_shares, Vec::from_slice(&[GroupX25519]));
+    c
+}
+
+fn t2(ref<Tally, exclusive> t, StringView dir)
+{
+    run(t, "classical standard both sides", dir, "p256", classical(), classical(), "ok x25519 aes256", "ok x25519 aes256");
+    run(t, "cnsa1 both sides", dir, "p384", TlsConfig::cnsa1(), TlsConfig::cnsa1(), "ok p384 aes256 ecdsa pq=false status=false peer=p384 leaf", "ok p384 aes256");
+    run(t, "cnsa1 client, standard server", dir, "rsa3072", classical(), TlsConfig::cnsa1(), "ok p384 aes256", "ok p384 aes256");
+    run(t, "standard client, cnsa1 server (a retry)", dir, "p384", TlsConfig::cnsa1(), classical(), "ok p384 aes256", "ok p384 aes256");
+    TlsConfig chacha = classical();
+    overwrite(&mut chacha.suites, Vec::from_slice(&[SuiteChaCha20Poly1305Sha256]));
+    run(t, "cnsa1 client, ChaCha20-only server", dir, "p384", chacha, TlsConfig::cnsa1(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+    TlsConfig x = classical();
+    overwrite(&mut x.groups, Vec::from_slice(&[GroupX25519]));
+    run(t, "cnsa1 client, X25519-only server", dir, "p384", x, TlsConfig::cnsa1(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+    run(t, "cnsa1 client, RSA-2048 chain: refused by the policy", dir, "rsa2048", classical(), TlsConfig::cnsa1(), "err ", "err the peer does not support a certificate's algorithms (alert 43)");
+    run(t, "cnsa1 client, P-256 chain", dir, "p256", classical(), TlsConfig::cnsa1(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+    TlsConfig empty = classical();
+    overwrite(&mut empty.suites, Vec::new());
+    run(t, "client with no suites: PolicyRefused, nothing sent", dir, "p256", classical(), empty, "err the TLS configuration permits nothing", "err");
+    TlsConfig twice = classical();
+    overwrite(&mut twice.groups, Vec::from_slice(&[GroupX25519, GroupX25519]));
+    run(t, "client with a group twice: PolicyRefused", dir, "p256", classical(), twice, "err the TLS configuration permits nothing", "err");
+    TlsConfig stray = classical();
+    overwrite(&mut stray.key_shares, Vec::from_slice(&[GroupP256MlKem768]));
+    overwrite(&mut stray.groups, Vec::from_slice(&[GroupX25519]));
+    run(t, "client with a share outside its groups: PolicyRefused", dir, "p256", classical(), stray, "err the TLS configuration permits nothing", "err");
+    TlsConfig p384_first = classical();
+    overwrite(&mut p384_first.groups, Vec::from_slice(&[GroupP384, GroupX25519]));
+    run(t, "server prefers P-384, client's share is X25519: no retry", dir, "p256", p384_first, classical(), "ok x25519", "ok x25519");
+    TlsConfig p256_share = classical();
+    overwrite(&mut p256_share.key_shares, Vec::from_slice(&[GroupP256]));
+    TlsConfig no_p256 = classical();
+    overwrite(&mut no_p256.groups, Vec::from_slice(&[GroupP384, GroupX25519]));
+    run(t, "no share for a common group: retry to the server's first", dir, "p256", no_p256, p256_share, "ok p384", "ok p384");
+    TlsConfig aes128 = classical();
+    overwrite(&mut aes128.suites, Vec::from_slice(&[SuiteAes128GcmSha256, SuiteAes256GcmSha384]));
+    run(t, "the server's suite order decides", dir, "ed25519", aes128, classical(), "ok x25519 aes128", "ok x25519 aes128");
+}
+
+fn only(TlsGroup g) : TlsConfig
+{
+    TlsConfig c = TlsConfig::standard();
+    overwrite(&mut c.groups, Vec::from_slice(&[g]));
+    overwrite(&mut c.key_shares, Vec::from_slice(&[g]));
+    c
+}
+
+fn t3(ref<Tally, exclusive> t, StringView dir)
+{
+    run(t, "standard both sides", dir, "p256", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768 aes256", "ok x25519mlkem768 aes256");
+    run(t, "ism both sides", dir, "p384", TlsConfig::ism(), TlsConfig::ism(), "ok mlkem1024 aes256", "ok mlkem1024 aes256");
+    run(t, "only X25519MLKEM768", dir, "p256", only(GroupX25519MlKem768), only(GroupX25519MlKem768), "ok x25519mlkem768 aes256", "ok x25519mlkem768");
+    run(t, "only SecP256r1MLKEM768", dir, "p256", only(GroupP256MlKem768), only(GroupP256MlKem768), "ok secp256r1mlkem768 aes256", "ok secp256r1mlkem768");
+    run(t, "only SecP384r1MLKEM1024", dir, "p256", only(GroupP384MlKem1024), only(GroupP384MlKem1024), "ok secp384r1mlkem1024 aes256", "ok secp384r1mlkem1024");
+    run(t, "only MLKEM768", dir, "p256", only(GroupMlKem768), only(GroupMlKem768), "ok mlkem768 aes256", "ok mlkem768");
+    run(t, "only MLKEM1024", dir, "p256", only(GroupMlKem1024), only(GroupMlKem1024), "ok mlkem1024 aes256", "ok mlkem1024");
+    run(t, "ism client, standard server: its ML-KEM-1024 share is taken", dir, "p384", TlsConfig::standard(), TlsConfig::ism(), "ok mlkem1024 aes256", "ok mlkem1024");
+    run(t, "standard client, ism server: its hybrid share is taken, no retry between post-quantum groups", dir, "p384", TlsConfig::ism(), TlsConfig::standard(), "ok x25519mlkem768 aes256", "ok x25519mlkem768");
+    TlsConfig x_share = TlsConfig::standard();
+    overwrite(&mut x_share.key_shares, Vec::from_slice(&[GroupX25519]));
+    run(t, "a classical share, a post-quantum group in common: retry into it", dir, "p256", TlsConfig::standard(), x_share, "ok x25519mlkem768 aes256", "ok x25519mlkem768");
+    TlsConfig pq_share = TlsConfig::standard();
+    overwrite(&mut pq_share.groups, Vec::from_slice(&[GroupMlKem768, GroupP256]));
+    overwrite(&mut pq_share.key_shares, Vec::from_slice(&[GroupMlKem768]));
+    run(t, "a post-quantum share, a classical server: retry out of it", dir, "p256", only(GroupP256), pq_share, "ok p256 aes256", "ok p256");
+    run(t, "cnsa1 client, standard server: P-384, no post-quantum", dir, "p384", TlsConfig::standard(), TlsConfig::cnsa1(), "ok p384 aes256", "ok p384");
+    run(t, "ism client, classical-X25519 server: nothing in common", dir, "p384", only(GroupX25519), TlsConfig::ism(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+}
+
+fn with_identity(TlsConfig c, StringView dir, StringView family) : TlsConfig
+{
+    PrivateKey key = Result::unwrap(PrivateKey::from_pem(&file(dir, family, "client.key")));
+    Vec<Certificate> chain = certificates_from_pem(&file(dir, family, "client_full.pem"));
+    overwrite(&mut c.identity, Some(ClientIdentity { .key = key, .chain = chain }));
+    c
+}
+
+fn requiring(TlsConfig c) : TlsConfig
+{
+    c.require_client_certificate = true;
+    c
+}
+
+fn t6(ref<Tally, exclusive> t, StringView dir)
+{
+    run_auth(t, "a client certificate asked for and sent", dir, "p256", "p384", TlsConfig::standard(), with_identity(TlsConfig::standard(), dir, "p384"), "ok x25519mlkem768", "peer=p384 client");
+    run_auth(t, "required and sent, RSA", dir, "p256", "rsa3072", requiring(TlsConfig::standard()), with_identity(TlsConfig::standard(), dir, "rsa3072"), "ok x25519mlkem768", "peer=rsa3072 client");
+    run_auth(t, "required and sent, Ed25519", dir, "p256", "ed25519", requiring(TlsConfig::standard()), with_identity(TlsConfig::standard(), dir, "ed25519"), "ok x25519mlkem768", "peer=ed25519 client");
+    run_auth(t, "required and sent, RSA-2048", dir, "p256", "rsa2048", requiring(TlsConfig::standard()), with_identity(TlsConfig::standard(), dir, "rsa2048"), "ok x25519mlkem768", "peer=rsa2048 client");
+    run_auth(t, "asked for, none to send: the handshake goes on without", dir, "p256", "p384", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768", "peer=-");
+    run_auth(t, "required, none sent: alert 116", dir, "p256", "p384", requiring(TlsConfig::standard()), TlsConfig::standard(), "then the peer requires a client certificate", "err TLS handshake failed");
+    run_auth(t, "a client that must answer has no identity: PolicyRefused", dir, "p256", "p384", TlsConfig::standard(), requiring(TlsConfig::standard()), "err the TLS configuration permits nothing", "err the peer refused the handshake (alert 40)");
+    run_auth(t, "the client's chain is from another root: alert 48", dir, "p256", "p384", requiring(TlsConfig::standard()), with_identity(TlsConfig::standard(), dir, "p256"), "then the peer does not trust the certificate's authority (alert 48)", "err certificate signed by an unknown authority");
+    run_auth(t, "cnsa1 server, a P-256 identity cannot sign what it accepts: none sent, alert 116", dir, "p384", "p256", requiring(TlsConfig::cnsa1()), with_identity(classical(), dir, "p256"), "then the peer requires a client certificate", "err TLS handshake failed");
+    run_auth(t, "cnsa1 both sides, P-384 identity", dir, "p384", "p384", requiring(TlsConfig::cnsa1()), with_identity(TlsConfig::cnsa1(), dir, "p384"), "ok p384 aes256", "peer=p384 client");
+    run(t, "an identity nobody asks for is not sent", dir, "p256", TlsConfig::standard(), with_identity(TlsConfig::standard(), dir, "p384"), "ok x25519mlkem768", "peer=-");
+}
+
+// cnsa2 without the status requirement, which needs T5's stapling to be met.
+fn cnsa2_no_status() : TlsConfig
+{
+    TlsConfig c = TlsConfig::cnsa2();
+    c.certificates.require_status = false;
+    c
+}
+
+fn t4(ref<Tally, exclusive> t, StringView dir)
+{
+    run(t, "ML-DSA-44 key and chain", dir, "mldsa44", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768 aes256 mldsa44 pq=true status=false peer=mldsa44 leaf", "ok x25519mlkem768 aes256 mldsa44");
+    run(t, "ML-DSA-65 key and chain", dir, "mldsa65", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768 aes256 mldsa65", "ok x25519mlkem768 aes256 mldsa65");
+    run(t, "ML-DSA-87 key and chain", dir, "mldsa87", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768 aes256 mldsa87", "ok x25519mlkem768 aes256 mldsa87");
+    run(t, "ML-DSA-87, two intermediates", dir, "mldsa87x2", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768 aes256 mldsa87", "ok x25519mlkem768 aes256 mldsa87");
+    run(t, "ML-DSA-87 leaf under a P-384 root", dir, "mldsa87ec", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768 aes256 mldsa87", "ok");
+    run(t, "a mixed chain", dir, "mixed", TlsConfig::standard(), TlsConfig::standard(), "ok x25519mlkem768 aes256", "ok");
+    run(t, "ism both sides, ML-DSA-87", dir, "mldsa87", TlsConfig::ism(), TlsConfig::ism(), "ok mlkem1024 aes256 mldsa87 pq=true", "ok mlkem1024 aes256 mldsa87");
+    run(t, "ism client, an ML-DSA-44 server: no scheme in common", dir, "mldsa44", TlsConfig::standard(), TlsConfig::ism(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+    run(t, "cnsa2 both sides (status not required)", dir, "mldsa87", cnsa2_no_status(), cnsa2_no_status(), "ok mlkem1024 aes256 mldsa87 pq=true", "ok mlkem1024 aes256 mldsa87 pq=true");
+    run(t, "cnsa2 client, standard server with ML-DSA-87", dir, "mldsa87", TlsConfig::standard(), cnsa2_no_status(), "ok mlkem1024 aes256 mldsa87", "ok mlkem1024 aes256 mldsa87");
+    run(t, "cnsa2 client, an ML-DSA-65 server: refused", dir, "mldsa65", TlsConfig::standard(), cnsa2_no_status(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+    run(t, "cnsa2 client, a P-384 server: refused", dir, "p384", TlsConfig::standard(), cnsa2_no_status(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+    run(t, "cnsa2 client, an ML-DSA-87 leaf under a P-384 root: the chain is refused", dir, "mldsa87ec", TlsConfig::standard(), cnsa2_no_status(), "err unsupported key or signature algorithm", "err");
+    run(t, "cnsa2 client, a cnsa1 server: nothing in common", dir, "p384", TlsConfig::cnsa1(), cnsa2_no_status(), "err the peer refused the handshake (alert 40)", "err TLS handshake failed");
+    run(t, "standard client, cnsa2 server: a retry to ML-KEM-1024", dir, "mldsa87", cnsa2_no_status(), TlsConfig::standard(), "ok mlkem1024 aes256 mldsa87", "ok mlkem1024 aes256 mldsa87");
+    run_auth(t, "cnsa2 both sides, the client's ML-DSA-87 identity required and sent", dir, "mldsa87", "mldsa87", cnsa2_no_status(), with_identity(cnsa2_no_status(), dir, "mldsa87"), "ok mlkem1024 aes256 mldsa87", "peer=mldsa87 client");
+    run_auth(t, "cnsa2 client without an identity is asked for one: PolicyRefused", dir, "mldsa87", "mldsa87", cnsa2_no_status(), cnsa2_no_status(), "err the TLS configuration permits nothing", "err the peer refused the handshake (alert 40)");
+    run_auth(t, "cnsa2 server, a P-384 identity: nothing it can sign with, alert 116", dir, "mldsa87", "p384", cnsa2_no_status(), with_identity(TlsConfig::standard(), dir, "p384"), "then the peer requires a client certificate", "err TLS handshake failed");
+    run_auth(t, "an ML-DSA-65 identity under standard", dir, "p256", "mldsa65", requiring(TlsConfig::standard()), with_identity(TlsConfig::standard(), dir, "mldsa65"), "ok x25519mlkem768", "peer=mldsa65 client");
+    run_auth(t, "an ML-DSA-87 identity with intermediates", dir, "p256", "mldsa87x2", requiring(TlsConfig::standard()), with_identity(TlsConfig::standard(), dir, "mldsa87x2"), "ok x25519mlkem768", "peer=mldsa87x2 client");
+}
+
+fn stapled(
+    ref<Tally, exclusive> t,
+    StringView name,
+    StringView dir,
+    StringView family,
+    StringView staple,
+    TlsConfig server_config,
+    TlsConfig client_config,
+    StringView want_client,
+    StringView want_server,
+)
+{
+    run_files(t, name, dir, family, "leaf.key", "full.pem", staple, "", server_config, client_config, want_client, want_server);
+}
+
+fn not_asking(TlsConfig c) : TlsConfig
+{
+    c.request_status = false;
+    c
+}
+
+fn t5(ref<Tally, exclusive> t, StringView dir)
+{
+    stapled(t, "a good staple: the status is established", dir, "p384", "ocsp_good.der", TlsConfig::standard(), TlsConfig::standard(), "status=true", "ok");
+    stapled(t, "a good staple, SHA-256 CertID", dir, "p384", "ocsp_good_sha256.der", TlsConfig::standard(), TlsConfig::standard(), "status=true", "ok");
+    stapled(t, "a good staple, RSA", dir, "rsa3072", "ocsp_good.der", TlsConfig::standard(), TlsConfig::standard(), "status=true", "ok");
+    stapled(t, "a good staple, ML-DSA-87 (about 12 kB)", dir, "mldsa87", "ocsp_good.der", TlsConfig::standard(), TlsConfig::standard(), "status=true", "ok");
+    stapled(t, "no staple: the handshake goes on, status not established", dir, "p384", "", TlsConfig::standard(), TlsConfig::standard(), "status=false", "ok");
+    stapled(t, "a client that does not ask gets none", dir, "p384", "ocsp_good.der", TlsConfig::standard(), not_asking(TlsConfig::standard()), "status=false", "ok");
+    stapled(t, "a staple for another certificate is passed over when status is not required", dir, "p384", "ocsp_wrong.der", TlsConfig::standard(), TlsConfig::standard(), "status=false", "ok");
+    stapled(t, "a stale staple is passed over when status is not required", dir, "p384", "ocsp_stale.der", TlsConfig::standard(), TlsConfig::standard(), "status=false", "ok");
+    run_files(t, "a staple that says revoked: refused, alert 44", dir, "p384", "revoked.key", "revoked_full.pem", "ocsp_revoked.der", "", TlsConfig::standard(), TlsConfig::standard(), "err certificate revoked", "err");
+    stapled(t, "cnsa2 both sides with a good staple", dir, "mldsa87", "ocsp_good.der", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "ok mlkem1024 aes256 mldsa87 pq=true status=true", "ok mlkem1024 aes256 mldsa87");
+    stapled(t, "cnsa2 client, no staple: status unknown", dir, "mldsa87", "", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "err certificate status could not be established", "err");
+    stapled(t, "cnsa2 client, a staple for another certificate: alert 113", dir, "mldsa87", "ocsp_wrong.der", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "err certificate status could not be established", "err");
+    stapled(t, "cnsa2 client, a stale staple: alert 113", dir, "mldsa87", "ocsp_stale.der", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "err certificate status could not be established", "err");
+    run_files(t, "cnsa2 client, a staple that says revoked", dir, "mldsa87", "revoked.key", "revoked_full.pem", "ocsp_revoked.der", "", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "err certificate revoked", "err the peer found a certificate revoked (alert 44)");
+    run_files(t, "cnsa2 client with its identity, staple; the server does not require the client's status", dir, "mldsa87", "leaf.key", "full.pem", "ocsp_good.der", "mldsa87", cnsa2_no_status(), with_identity(TlsConfig::cnsa2(), dir, "mldsa87"), "status=true", "peer=mldsa87 client");
+    // A client staples nothing: a server that requires status and has no CRL for the client's
+    // issuer cannot establish the certificate's status and refuses it (alert 46).
+    run_files(t, "cnsa2 server requires the client certificate's status: not established, refused", dir, "mldsa87", "leaf.key", "full.pem", "ocsp_good.der", "mldsa87", TlsConfig::cnsa2(), with_identity(TlsConfig::cnsa2(), dir, "mldsa87"), "then the peer could not accept a certificate (alert 46)", "err certificate status could not be established");
+    TlsConfig floor = TlsConfig::standard();
+    floor.certificates.min_rsa_bits = 3072;
+    stapled(t, "an RSA-2048 chain under a 3072-bit floor: WeakKey", dir, "rsa2048", "", TlsConfig::standard(), floor, "err a key in the certificate path is too short", "err");
+    TlsConfig floor2 = TlsConfig::standard();
+    floor2.certificates.min_rsa_bits = 3072;
+    stapled(t, "an RSA-3072 chain under a 3072-bit floor", dir, "rsa3072", "", TlsConfig::standard(), floor2, "ok x25519mlkem768", "ok");
+}
+
+fn with_crls(TlsConfig c, StringView dir, StringView family, StringView name) : TlsConfig
+{
+    CrlStore store = if (StringView::ends_with(name, ".der"))
+    {
+        String path = String::copy(dir);
+        String::append(&mut path, "/");
+        String::append(&mut path, family);
+        String::append(&mut path, "/");
+        String::append(&mut path, name);
+        CrlStore one = CrlStore::new();
+        if (Ok(crl) = Crl::parse(&Result::unwrap(read_bytes(&path))))
+        {
+            CrlStore::add(&mut one, crl);
+        }
+        one
+    }
+    else
+    {
+        CrlStore::from_pem(&file(dir, family, name))
+    };
+    overwrite(&mut c.crls, Some(store));
+    c
+}
+
+// Status as std::x509 establishes it: a stapled response it verifies (signature, responder,
+// issuer), CRLs from the configuration's store, and the whole path, not the leaf alone.
+fn x(ref<Tally, exclusive> t, StringView dir)
+{
+    stapled(t, "cnsa2 client with the issuer's CRL and no staple: status established", dir, "mldsa87", "", TlsConfig::cnsa2(), with_crls(TlsConfig::cnsa2(), dir, "mldsa87", "crl.pem"), "ok mlkem1024 aes256 mldsa87 pq=true status=true", "ok");
+    run_files(t, "cnsa2 client with the CRL, a revoked certificate: alert 44", dir, "mldsa87", "revoked.key", "revoked_full.pem", "", "", TlsConfig::cnsa2(), with_crls(TlsConfig::cnsa2(), dir, "mldsa87", "crl.pem"), "err certificate revoked", "err the peer found a certificate revoked (alert 44)");
+    run_files(t, "a client that does not require status, the CRL lists the certificate: still revoked", dir, "p384", "revoked.key", "revoked_full.pem", "", "", TlsConfig::standard(), with_crls(TlsConfig::standard(), dir, "p384", "crl.pem"), "err certificate revoked", "err the peer found a certificate revoked (alert 44)");
+    stapled(t, "cnsa2 client with an expired CRL: status unknown", dir, "mldsa87", "", TlsConfig::cnsa2(), with_crls(TlsConfig::cnsa2(), dir, "mldsa87", "crl_expired.pem"), "err certificate status could not be established", "err the peer could not accept a certificate (alert 46)");
+    stapled(t, "cnsa2 client with a CRL whose signature is wrong: status unknown", dir, "mldsa87", "", TlsConfig::cnsa2(), with_crls(TlsConfig::cnsa2(), dir, "mldsa87", "crl_badsig.der"), "err certificate status could not be established", "err the peer could not accept a certificate (alert 46)");
+    stapled(t, "cnsa2 client with another issuer's CRL: status unknown", dir, "mldsa87", "", TlsConfig::cnsa2(), with_crls(TlsConfig::cnsa2(), dir, "p384", "crl.pem"), "err certificate status could not be established", "err the peer could not accept a certificate (alert 46)");
+    stapled(t, "cnsa2 client, a staple from a delegated responder: status established", dir, "mldsa87", "ocsp_delegated.der", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "status=true", "ok");
+    stapled(t, "cnsa2 client, a staple signed by a certificate without the OCSP-signing usage: alert 113", dir, "mldsa87", "ocsp_noeku.der", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "err certificate status could not be established", "err the peer could not use the stapled certificate status (alert 113)");
+    stapled(t, "a staple signed without the OCSP-signing usage is passed over when status is not required", dir, "p384", "ocsp_noeku.der", TlsConfig::standard(), TlsConfig::standard(), "status=false", "ok");
+    stapled(t, "a path with two intermediates and no revocation data, status required: unknown", dir, "mldsa87x2", "", TlsConfig::cnsa2(), TlsConfig::cnsa2(), "err certificate status could not be established", "err the peer could not accept a certificate (alert 46)");
+    stapled(t, "the same path, status not required", dir, "mldsa87x2", "", cnsa2_no_status(), cnsa2_no_status(), "ok mlkem1024 aes256 mldsa87 pq=true status=false", "ok");
+    run_files(t, "cnsa2 server requires the client certificate's status and has the CRL: accepted", dir, "mldsa87", "leaf.key", "full.pem", "ocsp_good.der", "mldsa87", with_crls(TlsConfig::cnsa2(), dir, "mldsa87", "crl.pem"), with_identity(TlsConfig::cnsa2(), dir, "mldsa87"), "status=true", "peer=mldsa87 client");
+}
+
+fn main() : u8
+{
+    String dir = Result::unwrap(arg(0));
+    Tally t = Tally { .passed = 0, .failed = 0 };
+    for (usize i = 1; i < arg_count(); i += 1)
+    {
+        String item = Result::unwrap(arg(i));
+        if (item == "t2")
+        {
+            t2(&mut t, &dir);
+        }
+        if (item == "x")
+        {
+            x(&mut t, &dir);
+        }
+        if (item == "t3")
+        {
+            t3(&mut t, &dir);
+        }
+        if (item == "t6")
+        {
+            t6(&mut t, &dir);
+        }
+        if (item == "t4")
+        {
+            t4(&mut t, &dir);
+        }
+        if (item == "t5")
+        {
+            t5(&mut t, &dir);
+        }
+    }
+    printf("loop: %v passed, %v failed\n", t.passed, t.failed);
+    if (t.failed == 0) { 0 } else { 1 }
+}
